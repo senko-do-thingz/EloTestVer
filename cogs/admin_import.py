@@ -12,6 +12,7 @@ from utils import (
     sync_discord_ids_to_lb_archives,
     get_lb_root,
 )
+from utils.private_guard import can_target_guild, send_cross_server_denied
 
 
 class AdminImportCog(commands.Cog):
@@ -49,17 +50,26 @@ class AdminImportCog(commands.Cog):
         help="Sync all registered players' Discord IDs into archived lb/<server_id>/ files."
     )
     @commands.check(is_admin)
-    async def set_id(self, ctx: commands.Context, server_id: str):
-        try:
-            guild_id = int(server_id)
-        except ValueError:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Invalid Server ID",
-                    description="Please provide a valid numeric server (guild) ID.",
-                    color=discord.Color.red(),
+    async def set_id(self, ctx: commands.Context, server_id: str | None = None):
+        if server_id is None:
+            if ctx.guild is None:
+                return
+            guild_id = ctx.guild.id
+        else:
+            try:
+                guild_id = int(server_id)
+            except ValueError:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Invalid Server ID",
+                        description="Please provide a valid numeric server (guild) ID.",
+                        color=discord.Color.red(),
+                    )
                 )
-            )
+                return
+
+        if not can_target_guild(ctx.guild, guild_id):
+            await send_cross_server_denied(ctx)
             return
 
         lb_root = get_lb_root(guild_id)
@@ -120,7 +130,31 @@ class AdminImportCog(commands.Cog):
         help="Calculate and export the total leaderboard for a specific season from a given server's lb/ folder."
     )
     @commands.check(is_admin)
-    async def sum_lb(self, ctx: commands.Context, server_id: int, season: str):
+    async def sum_lb(
+        self, ctx: commands.Context, arg1: str, arg2: str | None = None
+    ):
+        if arg2 is None:
+            if ctx.guild is None:
+                return
+            server_id = ctx.guild.id
+            season = arg1
+        else:
+            try:
+                server_id = int(arg1)
+            except ValueError:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Invalid Server ID",
+                        description="Please provide a valid numeric server (guild) ID.",
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+            season = arg2
+
+        if not can_target_guild(ctx.guild, server_id):
+            await send_cross_server_denied(ctx)
+            return
         season_match = re.search(r"\d+", season)
         if not season_match:
             await ctx.send(

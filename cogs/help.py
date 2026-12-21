@@ -343,7 +343,7 @@ class HelpCog(commands.Cog):
                 "Set or clear the channel the automatic monthly -decay change log is posted to.",
             ),
             (
-                "-nickname <server_id> <name>",
+                "-nickname <name>",
                 "Assign this server's nickname, used for -get_lb/-sum_lb/-decay file names.",
             ),
             ("-reset_e", "Set **Elo** for all players to 500."),
@@ -398,12 +398,12 @@ class HelpCog(commands.Cog):
         ]
         misc_commands = [
             (
-                "-nickname <server_id> <name>",
+                "-nickname <name>",
                 "Assign this server's nickname, used for -get_lb/-sum_lb/-decay file names.",
             ),
             ("-devmode", "Toggle dev mode (adds a formula comparison to -report/-rp)."),
             (
-                "-counting <server_id> <channel_name> <enable|disable>",
+                "-counting <channel_name> <enable|disable>",
                 "Enable or disable the counting game in a channel.",
             ),
             ("-match_ids", "Export every recorded match's ID to an Excel file."),

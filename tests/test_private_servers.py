@@ -8,7 +8,15 @@ from cogs.private import servers as servers_mod
 
 
 def _run(coro):
-    return asyncio.run(coro)
+    """Reuse a synchronous test loop so later test modules still have a current loop."""
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            raise RuntimeError("closed")
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    return loop.run_until_complete(coro)
 
 
 def test_format_guild_lines_sorts_by_members_desc_then_name():
