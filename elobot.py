@@ -335,8 +335,9 @@ async def load_extensions():
 
 async def main():
     seed_existing_elo_servers_on_startup()
-    await load_extensions()
-    await bot.start(get_discord_token())
+    async with bot:
+        await load_extensions()
+        await bot.start(get_discord_token())
 
 
 if __name__ == "__main__":

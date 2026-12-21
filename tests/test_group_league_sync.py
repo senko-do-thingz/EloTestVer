@@ -486,3 +486,97 @@ def test_round3_auto_decay_syncs_inactive_primary_and_start_reconcile_task_is_tr
         assert sec_id not in _secondary_sync_tasks
 
     run(_verify_tracked_reconcile())
+
+
+def test_round4_chained_task_awaits_previous_and_propagate_cancels_inflight(sync_env):
+    from utils.league import register_secondary_sync_task, _secondary_sync_tasks
+
+    events: list[str] = []
+
+    async def _exercise():
+        started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        async def _first():
+            events.append("first_start")
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                # Simulate async cleanup before exit
+                await release_cleanup.wait()
+                events.append("first_cleaned_up")
+                raise
+
+        async def _second():
+            events.append("second_start")
+
+        register_secondary_sync_task(777, _first())
+        await started.wait()
+        t2 = register_secondary_sync_task(777, _second())
+        # Yield briefly: second MUST NOT start until first finishes canceling
+        await asyncio.sleep(0)
+        assert events == ["first_start"]
+        release_cleanup.set()
+        await t2
+        assert events == ["first_start", "first_cleaned_up", "second_start"]
+        assert 777 not in _secondary_sync_tasks
+
+    run(_exercise())
+
+    # Also verify propagate_primary_league_changes cancels an in-flight secondary task
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, True)
+
+    primary_guild = _FakeGuild(primary_id, "Primary", roles=[])
+    sec_guild = _FakeGuild(sec_id, "Secondary", roles=[])
+    bot = SimpleNamespace(get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid))
+
+    async def _verify_propagate_cancels():
+        canceled = False
+
+        async def _inflight():
+            nonlocal canceled
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                canceled = True
+                raise
+
+        register_secondary_sync_task(sec_id, _inflight())
+        await asyncio.sleep(0)
+        await propagate_primary_league_changes(bot, primary_guild, clear_all=True, delay=0.0)
+        assert canceled is True
+
+    run(_verify_propagate_cancels())
+
+
+def test_round4_startup_context_manager_initializes_bot_ready_for_background_loops():
+    import inspect
+    from discord.ext import commands
+    import elobot
+    from cogs.server_groups import ServerGroupsCog
+
+    # Confirm elobot.main() enters `async with bot:` before load_extensions()
+    src = inspect.getsource(elobot.main)
+    assert "async with bot:" in src
+    assert src.index("async with bot:") < src.index("load_extensions()")
+
+    # Smoke test: inside `async with test_bot:`, loading ServerGroupsCog starts
+    # sweep_expired_requests cleanly without RuntimeError in wait_until_ready()
+    async def _smoke():
+        intents = discord.Intents.default()
+        test_bot = commands.Bot(command_prefix="-", intents=intents)
+        async with test_bot:
+            cog = ServerGroupsCog(test_bot)
+            await test_bot.add_cog(cog)
+            await asyncio.sleep(0.05)
+            assert cog.sweep_expired_requests.is_running()
+            task = cog.sweep_expired_requests.get_task()
+            assert task is not None and not task.done()
+            await test_bot.remove_cog(cog.qualified_name)
+
+    run(_smoke())

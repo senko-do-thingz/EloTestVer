@@ -32,17 +32,32 @@ _secondary_sync_tasks: dict[int, asyncio.Task] = {}
 
 
 def register_secondary_sync_task(secondary_guild_id: int, coro) -> asyncio.Task:
-    """Cancel any in-flight provisioning/reconcile task for guild and start a tracked one."""
+    """Cancel and await any in-flight sync task for guild before running *coro*."""
     sid = int(secondary_guild_id)
-    existing = _secondary_sync_tasks.get(sid)
-    if existing is not None and not existing.done():
-        existing.cancel()
-    task = asyncio.create_task(coro)
+    prev = _secondary_sync_tasks.get(sid)
+
+    async def _chained() -> None:
+        if prev is not None and not prev.done():
+            prev.cancel()
+            try:
+                await prev
+            except asyncio.CancelledError:
+                cur = asyncio.current_task()
+                if cur is not None and cur.cancelling():
+                    coro.close()
+                    raise
+            except Exception:
+                pass
+        await coro
+
+    task = asyncio.create_task(_chained())
     _secondary_sync_tasks[sid] = task
 
     def _done(_t: asyncio.Task) -> None:
         if _secondary_sync_tasks.get(sid) is _t:
             _secondary_sync_tasks.pop(sid, None)
+        if getattr(coro, "cr_frame", None) is not None:
+            coro.close()
 
     task.add_done_callback(_done)
     return task
@@ -968,6 +983,7 @@ async def propagate_primary_league_changes(
         if sec_guild is None:
             continue
         try:
+            await cancel_secondary_sync_task(lid)
             if clear_all:
                 await cleanup_secondary_league_roles(
                     bot,
