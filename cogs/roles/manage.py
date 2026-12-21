@@ -14,6 +14,8 @@ from utils import (
     get_league_announce_channel_ids,
     get_leagues,
     is_admin,
+    is_primary_admin,
+    propagate_primary_league_changes,
     remove_league_announce_channel_id,
     set_leagues,
 )
@@ -28,7 +30,7 @@ class RolesManageCog(RolesBaseCog):
         name="ladd",
         help="Create league ranges and sync roles. Usage: -ladd <number>",
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def ladd(self, ctx: commands.Context, number: int) -> None:
         if number <= 0 or number > 50:
             await ctx.send(
@@ -226,6 +228,7 @@ class RolesManageCog(RolesBaseCog):
         _u, assigned_count, missing_from_db, apply_details = await self._apply_leagues(
             ctx.guild
         )
+        await propagate_primary_league_changes(self.bot, ctx.guild)
         active_league_role_ids = {
             rid
             for (_name, _min, _max, _min_k, _max_k, rid, _d) in leagues_to_store
@@ -253,7 +256,7 @@ class RolesManageCog(RolesBaseCog):
         name="lapply",
         help="Re-apply league roles for all registered players based on current Elo.",
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def lapply(self, ctx: commands.Context) -> None:
         leagues = get_leagues(ctx.guild.id)
         if not leagues:
@@ -269,6 +272,7 @@ class RolesManageCog(RolesBaseCog):
         _u, _assigned_count, missing_roles, apply_details = await self._apply_leagues(
             ctx.guild, mark_populated_leagues_discovered=True
         )
+        await propagate_primary_league_changes(self.bot, ctx.guild)
         desc = apply_details
         if missing_roles:
             desc += "\n\nLeague roles not found (skipped):\n" + "\n".join(
@@ -287,7 +291,7 @@ class RolesManageCog(RolesBaseCog):
         name="lcancel",
         help="Cancel any running league task in this channel.",
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def lcancel(self, ctx: commands.Context) -> None:
         key = self._league_task_key(ctx)
         ev = self._pending_league_task.get(key)
@@ -308,7 +312,7 @@ class RolesManageCog(RolesBaseCog):
             "Remove all league roles from players and clear all leagues from the bot data."
         ),
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def lclear(self, ctx: commands.Context) -> None:
         cancel_event = self._try_begin_league_task(ctx)
         if cancel_event is None:
@@ -451,6 +455,7 @@ class RolesManageCog(RolesBaseCog):
             return
 
         set_leagues(ctx.guild.id, [])
+        await propagate_primary_league_changes(self.bot, ctx.guild, clear_all=True)
 
         await ctx.send(
             embed=discord.Embed(

@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands
 
 from db.elo_db import db_connection
-from utils import get_leagues, is_admin, set_leagues
+from utils import get_leagues, is_primary_admin, propagate_primary_league_changes, set_leagues
 
 from .base import RolesBaseCog
 
@@ -18,7 +18,7 @@ class RolesEditCog(RolesBaseCog):
         name="ledit",
         help="Edit league boundaries while keeping leagues non-overlapping (admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def ledit(self, ctx: commands.Context) -> None:
         leagues = get_leagues(ctx.guild.id)
         if len(leagues) < 2:
@@ -274,6 +274,7 @@ class RolesEditCog(RolesBaseCog):
         _u, _assigned_count, missing_from_db, apply_details = await self._apply_leagues(
             ctx.guild
         )
+        await propagate_primary_league_changes(self.bot, ctx.guild)
 
         missing_all = sorted(set(missing_roles + missing_from_db))
         desc = f"Saved **{len(leagues_to_store)}** league(s).\n\n{apply_details}"
@@ -515,6 +516,7 @@ class RolesEditCog(RolesBaseCog):
             prev_high = high
 
         await self._apply_leagues(ctx.guild)
+        await propagate_primary_league_changes(self.bot, ctx.guild)
         await ctx.send(
             embed=discord.Embed(
                 title="League Updated",

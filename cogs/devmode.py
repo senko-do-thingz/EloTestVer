@@ -2,7 +2,7 @@ import discord
 from discord.ext import commands
 
 from db.elo_db import get_dev_mode, set_dev_mode
-from utils import is_admin
+from utils import is_primary_admin, is_special_check_error
 from utils.logger import bot_log
 
 
@@ -11,6 +11,8 @@ class UtilsCog(commands.Cog, name="Utils"):
         self.bot = bot
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(
                 embed=discord.Embed(
@@ -26,7 +28,7 @@ class UtilsCog(commands.Cog, name="Utils"):
         name="devmode",
         help="Toggle dev mode for report formula comparison in -rp (admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def devmode(self, ctx: commands.Context):
         new_state = not get_dev_mode(ctx.guild.id)
         set_dev_mode(ctx.guild.id, new_state)

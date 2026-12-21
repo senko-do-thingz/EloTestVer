@@ -42,7 +42,7 @@ from db.elo_db import (
     get_season_month,
     list_all_guild_ids,
 )
-from utils import sync_league_roles
+from utils import sync_league_roles, sync_league_roles_for_group
 from utils.elo_decay import (
     DECAY_AUTO_RUN_TIME_UTC,
     announce_league_changes,
@@ -160,7 +160,9 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
     os.close(tmp_fd)
     if guild is not None:
         lb_cache_rebuild(bot, guild_id)
-        await sync_league_roles(guild, silent=True, league_changes_file=league_changes_file)
+        await sync_league_roles_for_group(
+            bot, guild, silent=True, league_changes_file=league_changes_file
+        )
         await announce_league_changes(guild, league_changes_file)
     else:
         # No guild available - clean up the unused temp file

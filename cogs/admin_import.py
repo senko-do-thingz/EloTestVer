@@ -6,6 +6,8 @@ from discord.ext import commands
 from db.elo_db import db_connection, get_nickname
 from utils import (
     is_admin,
+    is_primary_admin,
+    is_special_check_error,
     aggregate_season_categories,
     build_leaderboard_categories,
     build_zip_bytes,
@@ -20,6 +22,8 @@ class AdminImportCog(commands.Cog):
         self.bot = bot
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception):
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(
                 embed=discord.Embed(
@@ -49,7 +53,7 @@ class AdminImportCog(commands.Cog):
     @commands.command(
         help="Sync all registered players' Discord IDs into archived lb/<server_id>/ files."
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def set_id(self, ctx: commands.Context, server_id: str | None = None):
         if server_id is None:
             if ctx.guild is None:
@@ -129,7 +133,7 @@ class AdminImportCog(commands.Cog):
     @commands.command(
         help="Calculate and export the total leaderboard for a specific season from a given server's lb/ folder."
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def sum_lb(
         self, ctx: commands.Context, arg1: str, arg2: str | None = None
     ):

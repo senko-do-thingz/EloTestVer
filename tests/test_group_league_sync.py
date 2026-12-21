@@ -1,0 +1,327 @@
+"""Tests for Task 06: cross-server league provisioning, cleanup, reconciliation, secondary display, discovery, and single-server announcements."""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import discord
+import pytest
+
+import db.elo_db as elo_db
+import db.server_control_db as scdb
+from cogs.admin_elo.registration import clear_all_registrations
+from utils.league import (
+    add_league_announce_channel_id,
+    cleanup_secondary_league_roles,
+    format_league_stat_line,
+    get_leagues,
+    get_leagues_for_guild,
+    propagate_primary_league_changes,
+    provision_secondary_league_roles,
+    reconcile_secondary_on_start,
+    set_leagues,
+    sync_league_roles_for_group,
+)
+
+
+def run(coro):
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    return loop.run_until_complete(coro)
+
+
+class _FakeRole:
+    def __init__(self, rid: int, name: str, *, position: int = 5, colour=None, hoist: bool = False):
+        self.id = rid
+        self.name = name
+        self.mention = f"<@&{rid}>"
+        self.position = position
+        self.colour = colour if colour is not None else discord.Colour.blue()
+        self.hoist = hoist
+        self.members = []
+        self.deleted = False
+
+    def __ge__(self, other):
+        return self.position >= other.position
+
+    def __lt__(self, other):
+        return self.position < other.position
+
+    async def delete(self, reason=None):
+        self.deleted = True
+
+    async def edit(self, **kwargs):
+        if "colour" in kwargs:
+            self.colour = kwargs["colour"]
+        if "hoist" in kwargs:
+            self.hoist = kwargs["hoist"]
+
+
+class _FakeMember:
+    def __init__(self, uid: int, name: str, roles=None):
+        self.id = uid
+        self.display_name = name
+        self.mention = f"<@{uid}>"
+        self.roles = list(roles or [])
+
+    async def add_roles(self, *roles, reason=None):
+        for r in roles:
+            if r not in self.roles:
+                self.roles.append(r)
+            if self not in r.members:
+                r.members.append(self)
+
+    async def remove_roles(self, *roles, reason=None):
+        for r in roles:
+            if r in self.roles:
+                self.roles.remove(r)
+            if self in r.members:
+                r.members.remove(self)
+
+
+class _FakeAnnounceChannel(discord.TextChannel):
+    """Subclass TextChannel so isinstance(..., discord.TextChannel) passes in get_league_announce_channels."""
+
+    def __init__(self, cid: int):
+        self.id = cid
+        self.sent = []
+
+    async def send(self, content=None, **kwargs):
+        self.sent.append(content)
+
+
+class _FakeGuild:
+    def __init__(self, gid: int, name: str, *, roles=None, members=None, channels=None):
+        self.id = gid
+        self.name = name
+        self.roles = list(roles or [])
+        self._members = {m.id: m for m in (members or [])}
+        self._channels = {c.id: c for c in (channels or [])}
+        self._next_role_id = gid * 1000 + 100
+        self.me = SimpleNamespace(
+            guild_permissions=SimpleNamespace(manage_roles=True),
+            top_role=_FakeRole(999999, "EloBot", position=100),
+        )
+
+    def get_member(self, uid: int):
+        return self._members.get(uid)
+
+    async def fetch_member(self, uid: int):
+        m = self._members.get(uid)
+        if m is None:
+            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
+        return m
+
+    def get_channel(self, cid: int):
+        return self._channels.get(cid)
+
+    async def create_role(self, *, name: str, colour=None, hoist: bool = False, reason=None):
+        self._next_role_id += 1
+        r = _FakeRole(self._next_role_id, name, position=10, colour=colour, hoist=hoist)
+        self.roles.append(r)
+        return r
+
+
+@pytest.fixture
+def sync_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(elo_db, "DB_FOLDER", str(tmp_path))
+    monkeypatch.setattr(elo_db, "_migrated_dbs", set())
+    monkeypatch.setattr(scdb, "_migrated_control_dbs", set())
+    # Speed up c_reg delay in tests
+    monkeypatch.setattr("cogs.admin_elo.registration._ROLE_REMOVAL_DELAY", 0.0)
+    return tmp_path
+
+
+def test_provision_reuse_silent_backfill_and_created_by_bot_cleanup(sync_env):
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, True)
+
+    p_silver = _FakeRole(1001, "Silver", colour=discord.Colour.light_grey())
+    p_gold = _FakeRole(1002, "Gold", colour=discord.Colour.gold(), hoist=True)
+    primary_guild = _FakeGuild(primary_id, "Primary", roles=[p_silver, p_gold])
+
+    # Secondary already has a pre-existing "silver" role (case-insensitive) -> must reuse (created_by_bot=0)
+    s_preexisting_silver = _FakeRole(2001, "silver", position=5)
+    sec_ch = _FakeAnnounceChannel(8001)
+    m_alice = _FakeMember(10, "Alice")
+    m_bob = _FakeMember(20, "Bob")
+    sec_guild = _FakeGuild(
+        sec_id, "Secondary", roles=[s_preexisting_silver], members=[m_alice, m_bob], channels=[sec_ch]
+    )
+    add_league_announce_channel_id(sec_id, 8001)
+
+    set_leagues(
+        primary_id,
+        [
+            ("Silver", None, 599, "l", "n", 1001, 1),
+            ("Gold", 600, None, "n", "h", 1002, 0),
+        ],
+    )
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('10', 'Alice', 550, 3, 1)"
+        )
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('20', 'Bob', 650, 4, 0)"
+        )
+        conn.commit()
+
+    bot = SimpleNamespace(get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid))
+
+    stats = run(provision_secondary_league_roles(bot, primary_id, sec_guild, delay=0.0))
+    assert stats["reused"] == 1
+    assert stats["created"] == 1
+    # Backfill MUST be completely silent (zero announce messages)
+    assert sec_ch.sent == []
+
+    # Alice got reused silver role; Bob got bot-created Gold role
+    assert s_preexisting_silver in m_alice.roles
+    gold_id = scdb.get_server_league_role_id(sec_id, "Gold")
+    assert gold_id is not None and gold_id != 1002
+    s_gold = next(r for r in sec_guild.roles if r.id == gold_id)
+    assert s_gold in m_bob.roles
+    assert s_gold.colour == discord.Colour.gold()
+
+    # Discovery marked by name even though Bob was synced on Secondary!
+    leagues_after = {row[0]: row[6] for row in get_leagues(primary_id)}
+    assert leagues_after["Gold"] == 1
+
+    # Secondary -stats and -leagues map to Secondary's own role IDs (never Primary's!)
+    sec_leagues = get_leagues_for_guild(sec_id)
+    assert {r[0]: r[5] for r in sec_leagues} == {"Silver": 2001, "Gold": gold_id}
+    with elo_db.db_connection(sec_id) as (_conn, cursor):
+        stat_line = format_league_stat_line(get_leagues(sec_id), 650, 4, 0, cursor, guild_id=sec_id)
+    assert f"<@&{gold_id}>" in stat_line
+    assert "1002" not in stat_line
+
+    # Cleanup on leave: bot-created Gold is DELETED; pre-existing silver is STRIPPED but NOT deleted!
+    run(cleanup_secondary_league_roles(bot, sec_guild, delay=0.0))
+    assert s_gold.deleted is True
+    assert s_preexisting_silver.deleted is False
+    assert s_preexisting_silver not in m_alice.roles
+    assert scdb.get_server_league_roles(sec_id) == []
+
+
+def test_single_server_announcement_first_match_guard_fallback_and_bold_name(sync_env):
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, True)
+
+    p_silver, p_gold = _FakeRole(1001, "Silver"), _FakeRole(1002, "Gold")
+    s_silver, s_gold = _FakeRole(2001, "Silver"), _FakeRole(2002, "Gold")
+    scdb.upsert_server_league_role(sec_id, "Silver", 2001, created_by_bot=True)
+    scdb.upsert_server_league_role(sec_id, "Gold", 2002, created_by_bot=True)
+
+    p_ch = _FakeAnnounceChannel(7001)
+    s_ch = _FakeAnnounceChannel(8001)
+    add_league_announce_channel_id(primary_id, 7001)
+    add_league_announce_channel_id(sec_id, 8001)
+
+    p_alice = _FakeMember(10, "Alice", roles=[p_silver])
+    # Player 10 (Alice) is in Primary ONLY (not in Secondary) -> tests bold-name fallback on Secondary!
+    # Player 20 (Newbie) is playing their very first match (old_games == 0) -> must NOT announce!
+    s_newbie = _FakeMember(20, "Newbie")
+    primary_guild = _FakeGuild(primary_id, "Primary", roles=[p_silver, p_gold], members=[p_alice], channels=[p_ch])
+    sec_guild = _FakeGuild(sec_id, "Secondary", roles=[s_silver, s_gold], members=[s_newbie], channels=[s_ch])
+
+    set_leagues(
+        primary_id,
+        [
+            ("Silver", None, 499, "l", "n", 1001, 1),
+            ("Gold", 500, None, "n", "h", 1002, 1),
+        ],
+    )
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('10', 'Alice', 520, 6, 2)"
+        )
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('20', 'Newbie', 485, 0, 3)"
+        )
+        conn.commit()
+
+    bot = SimpleNamespace(get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid))
+
+    # Match reported on Secondary:
+    # - Alice promotes 490 -> 520 (old_games=5 -> 8): announces ONLY on Secondary with **Alice** (not in Secondary!)
+    # - Primary receives ZERO announcement, but Alice's Primary role silently updates Silver -> Gold!
+    # - Newbie drops 500 -> 485 on first match (old_games=0 -> 3): ZERO announcement!
+    run(
+        sync_league_roles_for_group(
+            bot,
+            sec_guild,
+            player_transitions={
+                10: (490, 5, 520, 8, "Alice"),
+                20: (500, 0, 485, 3, "Newbie"),
+            },
+        )
+    )
+    assert len(s_ch.sent) == 1
+    assert "**Alice**" in s_ch.sent[0]
+    assert "promoted" in s_ch.sent[0]
+    assert p_ch.sent == []  # Single-server rule: Primary stays quiet!
+    assert p_gold in p_alice.roles and p_silver not in p_alice.roles
+
+    # Now remove Secondary's local announce -> fallback to Primary's announce channel (where Alice IS a member -> mention!)
+    scdb.clear_local_announce_channels(sec_id)
+    run(
+        sync_league_roles_for_group(
+            bot,
+            sec_guild,
+            player_transitions={10: (520, 8, 480, 11, "Alice")},
+        )
+    )
+    assert len(p_ch.sent) == 1
+    assert "<@10>" in p_ch.sent[0]
+    assert "demoted" in p_ch.sent[0]
+
+
+def test_shutdown_skips_fanout_reconcile_on_start_and_c_reg_clears_all_active_servers(sync_env):
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, False)  # Shut down during Primary -ladd
+
+    p_gold = _FakeRole(1002, "Gold", colour=discord.Colour.gold())
+    p_alice = _FakeMember(10, "Alice", roles=[p_gold])
+    s_alice = _FakeMember(10, "Alice")
+    primary_guild = _FakeGuild(primary_id, "Primary", roles=[p_gold], members=[p_alice])
+    sec_guild = _FakeGuild(sec_id, "Secondary", roles=[], members=[s_alice])
+
+    set_leagues(primary_id, [("Gold", 500, None, "n", "h", 1002, 1)])
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('10', 'Alice', 600, 3, 0)"
+        )
+        conn.commit()
+
+    bot = SimpleNamespace(get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid))
+
+    # Primary propagates while Secondary is shut down -> Secondary skipped
+    assert run(propagate_primary_league_changes(bot, primary_guild, delay=0.0)) == 0
+    assert scdb.get_server_league_roles(sec_id) == []
+
+    # Secondary runs /start -> reconcile_secondary_on_start provisions Gold & assigns Alice
+    scdb.set_server_active(sec_id, True)
+    rec = run(reconcile_secondary_on_start(bot, sec_guild, delay=0.0))
+    assert rec["created"] == 1
+    s_gold_id = scdb.get_server_league_role_id(sec_id, "Gold")
+    s_gold = next(r for r in sec_guild.roles if r.id == s_gold_id)
+    assert s_gold in s_alice.roles
+
+    # Season-end -c_reg strips Gold from Alice on BOTH Primary and Secondary!
+    res = run(clear_all_registrations(bot, primary_id))
+    assert res.players_cleared == 1
+    assert res.roles.removed == 2
+    assert p_gold not in p_alice.roles
+    assert s_gold not in s_alice.roles

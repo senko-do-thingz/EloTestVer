@@ -24,7 +24,8 @@ from db.elo_db import (
     get_season_month,
     set_decay_log_channel_id,
 )
-from utils import is_admin, sync_league_roles
+from db.server_control_db import resolve_canonical_guild_id
+from utils import is_primary_admin, sync_league_roles, sync_league_roles_for_group
 from utils.elo_decay import (
     announce_league_changes,
     apply_elo_decay_in_transaction,
@@ -69,10 +70,11 @@ class AdminEloDecayCog(AdminEloBaseCog):
         logic exactly so -decay's confirmation prompt can show the admin the
         Season/Month transition before they commit to it. Returns
         (old_season, old_month, new_season, new_month)."""
-        with db_connection(guild_id) as (_conn, cursor):
+        cid = resolve_canonical_guild_id(guild_id)
+        with db_connection(cid) as (_conn, cursor):
             cursor.execute(
                 "SELECT max_month, current_season, current_month FROM settings WHERE guild_id=?",
-                (guild_id,),
+                (cid,),
             )
             row = cursor.fetchone()
 
@@ -122,7 +124,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
             "change log is posted (admin only)."
         )
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def decay_setup(
         self, ctx: commands.Context, *, channel: discord.TextChannel | None = None
     ) -> None:
@@ -206,7 +208,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
             "runs automatically (no separate confirmation) instead."
         )
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def decay(self, ctx: commands.Context) -> None:
         """Show time until the next automatic Elo decay, or (with dev mode
         enabled) manually run Elo decay for all players (admin only).
@@ -450,8 +452,11 @@ class AdminEloDecayCog(AdminEloBaseCog):
         lb_cache_invalidate(ctx.guild.id)
         lb_cache_rebuild(self.bot, ctx.guild.id)
         league_changes_file = _tempfile.mktemp(suffix=".txt", prefix="league_changes_")
-        await sync_league_roles(
-            ctx.guild, silent=True, league_changes_file=league_changes_file
+        await sync_league_roles_for_group(
+            self.bot,
+            ctx.guild,
+            silent=True,
+            league_changes_file=league_changes_file,
         )
         await self._announce_league_changes(ctx.guild, league_changes_file)
 
@@ -491,7 +496,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
             await post_decay_log(self.bot, ctx.guild.id, cont_embed)
 
     @commands.command(help="Reset Elo for all players to 500 (admin only).")
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def reset_e(self, ctx: commands.Context) -> None:
         embed = discord.Embed(
             title="Confirm Elo Reset",
@@ -523,7 +528,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
                     conn.commit()
                 lb_cache_invalidate(ctx.guild.id)
                 lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild, silent=True)
+                await sync_league_roles_for_group(self.bot, ctx.guild, silent=True)
                 embed = discord.Embed(
                     title="Elo Reset Successful",
                     description="All players' Elo has been reset to 500.",

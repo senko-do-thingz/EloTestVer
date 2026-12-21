@@ -4,7 +4,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from db.elo_db import get_season_month
+from db.elo_db import db_exists, get_season_month
+from db.server_control_db import is_server_active, resolve_canonical_guild_id
 from utils.autocomplete import command_name_autocomplete
 from utils.command_registry import (
     CommandHelp,
@@ -13,7 +14,7 @@ from utils.command_registry import (
     private_command_names,
     public_command_names,
 )
-from utils.guards import is_admin
+from utils.guards import is_admin, is_special_check_error, send_special_check_error
 from utils.logger import PRIVATE_GUILD_ID
 
 
@@ -131,6 +132,15 @@ def _general_commands_list(guild_id: int) -> list[tuple[str, str]]:
     return commands_list
 
 
+def _shutdown_banner(guild_id: int | None) -> str:
+    if guild_id is None or is_server_active(guild_id):
+        return ""
+    return (
+        "> **Notice:** EloBot is currently **shut down** on this server. "
+        "An admin must run `/start` or `-start` to activate it.\n\n"
+    )
+
+
 def build_overview_embed(guild_id: int, *, title_suffix: str = "") -> discord.Embed:
     title = "📜 Help - General Commands"
     if guild_id == PRIVATE_GUILD_ID:
@@ -140,6 +150,7 @@ def build_overview_embed(guild_id: int, *, title_suffix: str = "") -> discord.Em
     embed = discord.Embed(
         title=title,
         description=(
+            f"{_shutdown_banner(guild_id)}"
             "Available commands (prefix `-` or slash `/`):\n"
             "Use `-help <command>` or `/help command:<name>` for details."
         ),
@@ -190,6 +201,8 @@ class HelpCog(commands.Cog):
         self.bot = bot
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(
                 embed=discord.Embed(
@@ -210,6 +223,8 @@ class HelpCog(commands.Cog):
         a non-admin user on /adhelp) is never caught, so the interaction is
         left unanswered instead of showing a proper permission-denied message.
         """
+        if await send_special_check_error(interaction, error):
+            return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(
                 title="Permission Denied",
@@ -282,11 +297,18 @@ class HelpCog(commands.Cog):
         embed.add_field(name="Created", value="8 Dec 2024", inline=True)
         embed.add_field(name="Programming Language", value="Python 3.13", inline=True)
         if ctx.guild is not None:
-            season, month = get_season_month(ctx.guild.id)
-            season_text = f"Season: {season}, Month: {month}"
+            canonical_id = resolve_canonical_guild_id(ctx.guild.id)
+            if db_exists(canonical_id):
+                season, month = get_season_month(canonical_id)
+                season_text = f"Season: {season}, Month: {month}"
+            else:
+                season_text = "Not initialized yet"
+            bot_status_text = "Active" if is_server_active(ctx.guild.id) else "Shut down"
         else:
             season_text = "Not available outside a server"
+            bot_status_text = "Direct Message"
         embed.add_field(name="Season", value=season_text, inline=True)
+        embed.add_field(name="Bot Status", value=bot_status_text, inline=True)
         embed.add_field(name="Bot Time (UTC)", value=current_time, inline=True)
         embed.add_field(name="Commands", value=str(command_count), inline=True)
         embed.add_field(
@@ -385,10 +407,6 @@ class HelpCog(commands.Cog):
             ),
         ]
         misc_commands = [
-            (
-                "-nickname <name>",
-                "Assign this server's nickname, used for -get_lb/-sum_lb/-decay file names.",
-            ),
             ("-devmode", "Toggle dev mode (adds a formula comparison to -report/-rp)."),
             (
                 "-counting <channel_name> <enable|disable>",
@@ -404,6 +422,23 @@ class HelpCog(commands.Cog):
             ("-lrannounce <channel>", "Remove a channel from league announcements."),
             ("-ladmin [server_id]", "Admin view: show all leagues (discovered and undiscovered)."),
             ("-lhelp", "Show detailed help for all league-related commands."),
+        ]
+        groups_commands = [
+            ("-start / /start", "Activate EloBot on this server."),
+            ("-shutdown / /shutdown", "Shut down EloBot on this server."),
+            ("-botstate / /botstate", "Show the setup readiness checklist for this server."),
+            ("-group_create <name> <#channel>", "Create a server group with this server as Primary."),
+            ("-group_disband", "Disband this Primary server's group."),
+            ("-group_channel <#channel>", "Update the join-request channel for your group."),
+            ("-group_join <group_name>", "Request to link this server to an existing group."),
+            ("-group_approve <request_id>", "Approve a pending join request by ID."),
+            ("-group_deny <request_id>", "Deny a pending join request by ID."),
+            ("-group_block <server_id>", "Block a server ID from requesting to join."),
+            ("-group_unblock <server_id>", "Unblock a previously blocked server ID."),
+            ("-group_blocks", "List all servers blocked from your group."),
+            ("-group_leave", "Leave the server group this server is linked to."),
+            ("-group_kick <server_id>", "Remove a linked server from your group."),
+            ("-group_info", "Show current server group membership and status."),
         ]
         private_commands = [
             ("-lb_id <server_id>", "View another server's leaderboard."),
@@ -447,12 +482,14 @@ class HelpCog(commands.Cog):
             ],
             "stats": stats_commands,
             "misc": misc_commands,
+            "groups": groups_commands,
         }
-        page_order = ["register", "stats", "misc"]
+        page_order = ["register", "stats", "misc", "groups"]
         page_titles = {
             "register": "📜 Admin Help - Registration Commands",
             "stats": "📜 Admin Help - Stats Commands",
             "misc": "📜 Admin Help - League & Misc Commands",
+            "groups": "📜 Admin Help - Server Control & Groups",
         }
         # The private/management-guild-only commands (lb_id, gld, st, hpbd,
         # log, support, status, ban_msg, unban_msg, lbs_id) only get their
@@ -486,9 +523,11 @@ class HelpCog(commands.Cog):
             def create_embed(self):
                 page_type = page_order[self.page]
                 title = page_titles[page_type]
+                guild_id = ctx.guild.id if ctx.guild else None
                 embed = discord.Embed(
                     title=title,
                     description=(
+                        f"{_shutdown_banner(guild_id)}"
                         "Available commands (prefix `-` or slash `/`):\n"
                         "Use `-adhelp <command>` or `/adhelp command:<name>` for details."
                     ),

@@ -1,0 +1,1313 @@
+"""Self-service Server Groups workflow and restart-safe 24h approval UI."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+
+import discord
+from discord.ext import commands, tasks
+
+from config import NO_EMOJI, YES_EMOJI
+from db.elo_db import db_connection, db_exists
+from db.server_control_db import (
+    block_guild,
+    cancel_pending_requests_for_guild,
+    clear_local_announce_channels,
+    clear_server_league_roles,
+    create_group,
+    create_group_request,
+    disband_group,
+    expire_stale_requests,
+    get_group_by_name,
+    get_group_by_primary,
+    get_group_for_guild,
+    get_group_request,
+    get_linked_guild_ids,
+    get_pending_request_for_pair,
+    is_group_primary,
+    is_guild_blocked,
+    is_linked_secondary,
+    is_server_active,
+    link_guild_to_group,
+    list_blocked_guilds,
+    list_pending_requests_for_primary,
+    set_group_request_message,
+    transition_group_request,
+    unblock_guild,
+    unlink_guild_from_group,
+    update_group_request_channel,
+)
+from utils.guards import is_admin, is_admin_interaction, is_special_check_error
+
+logger = logging.getLogger(__name__)
+
+_GROUP_NAME_RE = re.compile(r"^[\x20-\x7E\u00A0-\u024F\u1E00-\u1EFF]{2,32}$")
+
+_ACTION_STYLES = {
+    "approve": ("Approve", discord.ButtonStyle.success),
+    "deny": ("Deny", discord.ButtonStyle.secondary),
+    "block": ("Deny & Block", discord.ButtonStyle.danger),
+}
+
+
+class GroupApprovalButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"group_req:(?P<action>approve|deny|block):(?P<request_id>\d+)",
+):
+    """Restart-safe persistent approval button backed solely by SQLite request ID."""
+
+    def __init__(self, action: str, request_id: int, *, disabled: bool = False) -> None:
+        label, style = _ACTION_STYLES[action]
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=style,
+                custom_id=f"group_req:{action}:{request_id}",
+                disabled=disabled,
+            )
+        )
+        self.action = action
+        self.request_id = int(request_id)
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "GroupApprovalButton":
+        return cls(match.group("action"), int(match.group("request_id")))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        cog = interaction.client.get_cog("ServerGroupsCog")
+        if cog is None:
+            await interaction.response.send_message(
+                "Server groups module is currently unavailable.",
+                ephemeral=True,
+            )
+            return
+        await cog.handle_approval_button(interaction, self.action, self.request_id)
+
+
+def build_group_approval_view(
+    request_id: int, *, disabled: bool = False
+) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(GroupApprovalButton("approve", request_id, disabled=disabled))
+    view.add_item(GroupApprovalButton("deny", request_id, disabled=disabled))
+    view.add_item(GroupApprovalButton("block", request_id, disabled=disabled))
+    return view
+
+
+def _validate_group_name(name: str) -> str | None:
+    cleaned = name.strip()
+    if len(cleaned) < 2 or len(cleaned) > 32:
+        return "Group name must be between 2 and 32 characters."
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return "Group name cannot contain control characters."
+    if not _GROUP_NAME_RE.match(cleaned):
+        return "Group name contains unsupported characters."
+    return None
+
+
+class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
+    """Self-service Primary + Linked Server Group management commands."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+
+    async def cog_load(self) -> None:
+        if self.bot is not None and hasattr(self.bot, "add_dynamic_items"):
+            self.bot.add_dynamic_items(GroupApprovalButton)
+        if not self.sweep_expired_requests.is_running():
+            self.sweep_expired_requests.start()
+
+    def cog_unload(self) -> None:
+        if self.sweep_expired_requests.is_running():
+            self.sweep_expired_requests.cancel()
+
+    async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
+        if is_special_check_error(error):
+            return
+        if isinstance(error, commands.CheckFailure):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Permission Denied",
+                    description="You do not have permission to use this admin command.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument, commands.ChannelNotFound)):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Arguments",
+                    description=str(error),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        raise error
+
+    # ------------------------------------------------------------------
+    # Internal hooks to Task 06 league provisioning / cleanup
+    # ------------------------------------------------------------------
+
+    async def _run_provision_secondary(
+        self, primary_guild_id: int, secondary_guild: discord.Guild
+    ) -> None:
+        import utils.league as _league_mod
+
+        fn = getattr(_league_mod, "provision_secondary_league_roles", None)
+        if fn is None:
+            return
+        try:
+            await fn(self.bot, primary_guild_id, secondary_guild)
+        except Exception:
+            logger.exception(
+                "Background role provisioning failed for secondary guild %s",
+                secondary_guild.id,
+            )
+
+    async def _run_cleanup_secondary(self, secondary_guild_id: int) -> None:
+        import utils.league as _league_mod
+
+        fn = getattr(_league_mod, "cleanup_secondary_league_roles", None)
+        guild = self.bot.get_guild(secondary_guild_id) if self.bot else None
+        if fn is not None and guild is not None:
+            try:
+                await fn(self.bot, guild)
+                return
+            except Exception:
+                logger.exception(
+                    "Role cleanup failed for secondary guild %s", secondary_guild_id
+                )
+        clear_server_league_roles(secondary_guild_id)
+
+    async def _disable_request_message(
+        self,
+        req: dict,
+        *,
+        status_title: str,
+        status_note: str,
+        color: discord.Color,
+    ) -> None:
+        channel_id = req.get("channel_id")
+        message_id = req.get("message_id")
+        if not channel_id or not message_id or self.bot is None:
+            return
+
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except Exception:
+                return
+        if not hasattr(channel, "fetch_message"):
+            return
+
+        try:
+            msg = await channel.fetch_message(message_id)
+        except Exception:
+            return
+
+        embed = discord.Embed(
+            title=status_title,
+            description=status_note,
+            color=color,
+        )
+        try:
+            await msg.edit(
+                embed=embed,
+                view=build_group_approval_view(req["id"], disabled=True),
+            )
+        except Exception:
+            pass
+
+    async def _notify_requester_dm(self, user_id: int, embed: discord.Embed) -> None:
+        if self.bot is None:
+            return
+        try:
+            user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
+            if user is not None:
+                await user.send(embed=embed)
+        except Exception:
+            pass
+
+    def _guild_label(self, guild_id: int) -> str:
+        guild = self.bot.get_guild(guild_id) if self.bot else None
+        if guild is not None:
+            return f"**{discord.utils.escape_markdown(guild.name)}** (`{guild_id}`)"
+        return f"Server `{guild_id}`"
+
+    async def _remove_bot_reactions(self, message: discord.Message) -> None:
+        bot_user = getattr(self.bot, "user", None)
+        if not bot_user:
+            return
+        for emoji in (YES_EMOJI, NO_EMOJI):
+            try:
+                await message.remove_reaction(emoji, bot_user)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Shared atomic decision processor (buttons + text commands)
+    # ------------------------------------------------------------------
+
+    async def process_request_decision(
+        self,
+        action: str,
+        request_id: int,
+        *,
+        actor_guild_id: int,
+        actor_user_id: int,
+        interaction: discord.Interaction | None = None,
+        now: int | None = None,
+    ) -> tuple[bool, str]:
+        """Atomically approve, deny, or block a join request."""
+        req = get_group_request(request_id)
+        if req is None or req["primary_guild_id"] != int(actor_guild_id):
+            msg = f"No pending join request found with ID `{request_id}` for this server."
+            if interaction is not None:
+                await interaction.response.send_message(msg, ephemeral=True)
+            return False, msg
+
+        ts = int(time.time()) if now is None else int(now)
+
+        # Handle already-expired request before atomic transition
+        if req["status"] == "pending" and req["expires_at"] <= ts:
+            expired = transition_group_request(
+                request_id,
+                "expired",
+                require_unexpired=False,
+                now=ts,
+                handled_by=None,
+            )
+            if expired:
+                await self._disable_request_message(
+                    expired,
+                    status_title=f"Join Request #{request_id} Expired",
+                    status_note=(
+                        f"Request from {self._guild_label(req['requester_guild_id'])} "
+                        "expired after 24 hours."
+                    ),
+                    color=discord.Color.light_grey(),
+                )
+            msg = f"Join request `#{request_id}` has expired."
+            if interaction is not None:
+                await interaction.response.send_message(msg, ephemeral=True)
+            return False, msg
+
+        if req["status"] != "pending":
+            msg = f"Join request `#{request_id}` was already handled (`{req['status']}`)."
+            if interaction is not None:
+                await interaction.response.send_message(msg, ephemeral=True)
+            return False, msg
+
+        requester_guild_id = req["requester_guild_id"]
+        primary_guild_id = req["primary_guild_id"]
+        group = get_group_by_primary(primary_guild_id)
+        group_name = group["group_name"] if group else f"Group {primary_guild_id}"
+
+        if action == "approve":
+            target_guild = self.bot.get_guild(requester_guild_id) if self.bot else None
+            if target_guild is None:
+                msg = (
+                    f"Cannot approve request `#{request_id}`: bot is no longer in "
+                    f"server `{requester_guild_id}`."
+                )
+                if interaction is not None:
+                    await interaction.response.send_message(msg, ephemeral=True)
+                return False, msg
+
+            me = getattr(target_guild, "me", None)
+            if me is None or not getattr(me.guild_permissions, "manage_roles", False):
+                msg = (
+                    f"Cannot approve request `#{request_id}`: bot lacks `Manage Roles` "
+                    f"on {self._guild_label(requester_guild_id)}."
+                )
+                if interaction is not None:
+                    await interaction.response.send_message(msg, ephemeral=True)
+                return False, msg
+
+            if is_group_primary(requester_guild_id) or is_linked_secondary(requester_guild_id):
+                msg = (
+                    f"Cannot approve request `#{request_id}`: "
+                    f"{self._guild_label(requester_guild_id)} is already part of a group."
+                )
+                if interaction is not None:
+                    await interaction.response.send_message(msg, ephemeral=True)
+                return False, msg
+
+            won = transition_group_request(
+                request_id,
+                "approved",
+                require_unexpired=True,
+                now=ts,
+                handled_by=actor_user_id,
+            )
+            if won is None:
+                msg = f"Join request `#{request_id}` is no longer pending."
+                if interaction is not None:
+                    await interaction.response.send_message(msg, ephemeral=True)
+                return False, msg
+
+            try:
+                link_guild_to_group(requester_guild_id, primary_guild_id, now=ts)
+            except ValueError as exc:
+                msg = f"Failed to link server: {exc}"
+                if interaction is not None:
+                    await interaction.response.send_message(msg, ephemeral=True)
+                return False, msg
+
+            # Acknowledge interaction immediately (< 3s Discord deadline) before background backfill
+            ack_msg = (
+                f"Approved request `#{request_id}`! {self._guild_label(requester_guild_id)} "
+                f"is now linked to **{discord.utils.escape_markdown(group_name)}**. "
+                "Provisioning league roles in the background..."
+            )
+            if interaction is not None:
+                await interaction.response.send_message(ack_msg, ephemeral=True)
+
+            await self._disable_request_message(
+                won,
+                status_title=f"Join Request #{request_id} Approved",
+                status_note=(
+                    f"{self._guild_label(requester_guild_id)} was **approved** by "
+                    f"<@{actor_user_id}> and linked to **{discord.utils.escape_markdown(group_name)}**."
+                ),
+                color=discord.Color.green(),
+            )
+            asyncio.create_task(
+                self._run_provision_secondary(primary_guild_id, target_guild)
+            )
+            await self._notify_requester_dm(
+                req["requester_user_id"],
+                discord.Embed(
+                    title="Server Group Request Approved",
+                    description=(
+                        f"Your request (`#{request_id}`) to link {self._guild_label(requester_guild_id)} "
+                        f"to group **{discord.utils.escape_markdown(group_name)}** has been **approved**!\n"
+                        "League roles are being provisioned in the background."
+                    ),
+                    color=discord.Color.green(),
+                ),
+            )
+            return True, ack_msg
+
+        # Deny or Deny & Block
+        new_status = "blocked" if action == "block" else "denied"
+        won = transition_group_request(
+            request_id,
+            new_status,
+            require_unexpired=True,
+            now=ts,
+            handled_by=actor_user_id,
+        )
+        if won is None:
+            msg = f"Join request `#{request_id}` is no longer pending."
+            if interaction is not None:
+                await interaction.response.send_message(msg, ephemeral=True)
+            return False, msg
+
+        if action == "block":
+            block_guild(
+                primary_guild_id,
+                requester_guild_id,
+                now=ts,
+                handled_by=actor_user_id,
+            )
+            verb = "denied and blocked"
+            title = f"Join Request #{request_id} Denied & Blocked"
+        else:
+            verb = "denied"
+            title = f"Join Request #{request_id} Denied"
+
+        summary = (
+            f"Request `#{request_id}` from {self._guild_label(requester_guild_id)} "
+            f"has been **{verb}**."
+        )
+        if interaction is not None:
+            await interaction.response.send_message(summary, ephemeral=True)
+
+        await self._disable_request_message(
+            won,
+            status_title=title,
+            status_note=(
+                f"{self._guild_label(requester_guild_id)} was **{verb}** by <@{actor_user_id}>."
+            ),
+            color=discord.Color.red(),
+        )
+        await self._notify_requester_dm(
+            req["requester_user_id"],
+            discord.Embed(
+                title="Server Group Request Denied",
+                description=(
+                    f"Your request (`#{request_id}`) to link {self._guild_label(requester_guild_id)} "
+                    f"to group **{discord.utils.escape_markdown(group_name)}** was **{verb}**."
+                ),
+                color=discord.Color.red(),
+            ),
+        )
+        return True, summary
+
+    async def handle_approval_button(
+        self, interaction: discord.Interaction, action: str, request_id: int
+    ) -> None:
+        if not is_admin_interaction(interaction) or interaction.guild is None:
+            await interaction.response.send_message(
+                "You need the `Elo Bot Manager` role on this server to handle join requests.",
+                ephemeral=True,
+            )
+            return
+        await self.process_request_decision(
+            action,
+            request_id,
+            actor_guild_id=interaction.guild.id,
+            actor_user_id=interaction.user.id,
+            interaction=interaction,
+        )
+
+    # ------------------------------------------------------------------
+    # Background hourly expiry sweeper
+    # ------------------------------------------------------------------
+
+    @tasks.loop(hours=1)
+    async def sweep_expired_requests(self) -> None:
+        await self.run_expiry_sweep()
+
+    @sweep_expired_requests.before_loop
+    async def before_sweep_expired_requests(self) -> None:
+        if self.bot is not None:
+            await self.bot.wait_until_ready()
+
+    async def run_expiry_sweep(self, *, now: int | None = None) -> int:
+        expired_rows = expire_stale_requests(now=now)
+        for req in expired_rows:
+            await self._disable_request_message(
+                req,
+                status_title=f"Join Request #{req['id']} Expired",
+                status_note=(
+                    f"Request from {self._guild_label(req['requester_guild_id'])} "
+                    "expired after 24 hours."
+                ),
+                color=discord.Color.light_grey(),
+            )
+        return len(expired_rows)
+
+    # ------------------------------------------------------------------
+    # on_guild_remove cleanup
+    # ------------------------------------------------------------------
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        gid = guild.id
+        if is_linked_secondary(gid):
+            unlink_guild_from_group(gid)
+            clear_server_league_roles(gid)
+            clear_local_announce_channels(gid)
+        elif is_group_primary(gid):
+            linked_ids, canceled_reqs = disband_group(gid)
+            for req in canceled_reqs:
+                await self._disable_request_message(
+                    req,
+                    status_title=f"Join Request #{req['id']} Canceled",
+                    status_note="The target group was disbanded.",
+                    color=discord.Color.light_grey(),
+                )
+            for lid in linked_ids:
+                if is_server_active(lid):
+                    await self._run_cleanup_secondary(lid)
+                else:
+                    clear_server_league_roles(lid)
+
+        canceled_outgoing = cancel_pending_requests_for_guild(gid)
+        for req in canceled_outgoing:
+            await self._disable_request_message(
+                req,
+                status_title=f"Join Request #{req['id']} Canceled",
+                status_note=f"Requesting server `{gid}` removed EloBot.",
+                color=discord.Color.light_grey(),
+            )
+
+    # ------------------------------------------------------------------
+    # Primary setup & lifecycle commands
+    # ------------------------------------------------------------------
+
+    @commands.command(
+        name="group_create",
+        help="Create a server group with this server as Primary. Usage: -group_create <group_name> <#request_channel>",
+    )
+    @commands.check(is_admin)
+    async def group_create(
+        self,
+        ctx: commands.Context,
+        group_name: str,
+        request_channel: discord.TextChannel,
+    ) -> None:
+        if ctx.guild is None:
+            return
+        err = _validate_group_name(group_name)
+        if err:
+            await ctx.send(
+                embed=discord.Embed(title="Invalid Group Name", description=err, color=discord.Color.red())
+            )
+            return
+
+        if request_channel.guild.id != ctx.guild.id:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Channel",
+                    description="The request channel must belong to this server.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        me = ctx.guild.me
+        if me is not None:
+            perms = request_channel.permissions_for(me)
+            if not perms.send_messages or not perms.embed_links:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Missing Channel Permissions",
+                        description=(
+                            f"EloBot needs `Send Messages` and `Embed Links` in {request_channel.mention}."
+                        ),
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+
+        try:
+            grp = create_group(ctx.guild.id, group_name, request_channel.id)
+        except ValueError as exc:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Cannot Create Group",
+                    description=str(exc),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        await ctx.send(
+            embed=discord.Embed(
+                title="Server Group Created",
+                description=(
+                    f"Group **{discord.utils.escape_markdown(grp['group_name'])}** created with "
+                    f"**{discord.utils.escape_markdown(ctx.guild.name)}** as Primary.\n"
+                    f"Join requests will be posted to {request_channel.mention}.\n\n"
+                    f"Other servers can request to join using `-group_join {grp['group_name']}`."
+                ),
+                color=discord.Color.green(),
+            )
+        )
+
+    @commands.command(
+        name="group_channel",
+        help="Update the join-request channel for your server group (Primary admin only).",
+    )
+    @commands.check(is_admin)
+    async def group_channel(
+        self, ctx: commands.Context, request_channel: discord.TextChannel
+    ) -> None:
+        if ctx.guild is None:
+            return
+        if not is_group_primary(ctx.guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not a Group Primary",
+                    description="Only a group's Primary server can update the request channel.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        if request_channel.guild.id != ctx.guild.id:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Channel",
+                    description="The request channel must belong to this server.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        me = ctx.guild.me
+        if me is not None:
+            perms = request_channel.permissions_for(me)
+            if not perms.send_messages or not perms.embed_links:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Missing Channel Permissions",
+                        description=(
+                            f"EloBot needs `Send Messages` and `Embed Links` in {request_channel.mention}."
+                        ),
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+
+        update_group_request_channel(ctx.guild.id, request_channel.id)
+        await ctx.send(
+            embed=discord.Embed(
+                title="Request Channel Updated",
+                description=f"Group join requests will now be sent to {request_channel.mention}.",
+                color=discord.Color.green(),
+            )
+        )
+
+    @commands.command(
+        name="group_disband",
+        help="Disband this server's group and unlink all secondary servers (Primary admin only).",
+    )
+    @commands.check(is_admin)
+    async def group_disband(self, ctx: commands.Context) -> None:
+        if ctx.guild is None:
+            return
+        grp = get_group_by_primary(ctx.guild.id)
+        if grp is None:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not a Group Primary",
+                    description="This server does not own a server group.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        linked_ids = get_linked_guild_ids(ctx.guild.id)
+        confirm_embed = discord.Embed(
+            title="Confirm Group Disband",
+            description=(
+                f"Are you sure you want to disband group "
+                f"**{discord.utils.escape_markdown(grp['group_name'])}**?\n"
+                f"- **{len(linked_ids)}** linked server(s) will be unlinked and have their "
+                "bot-provisioned league roles cleaned up.\n"
+                "- All pending join requests and blocklist entries will be cleared.\n\n"
+                f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
+            ),
+            color=discord.Color.orange(),
+        )
+        message = await ctx.send(embed=confirm_embed)
+        await message.add_reaction(YES_EMOJI)
+        await message.add_reaction(NO_EMOJI)
+
+        def check(reaction, user):
+            return (
+                user == ctx.author
+                and str(reaction.emoji) in (YES_EMOJI, NO_EMOJI)
+                and reaction.message.id == message.id
+            )
+
+        try:
+            reaction, _ = await self.bot.wait_for("reaction_add", timeout=300.0, check=check)
+        except asyncio.TimeoutError:
+            await self._remove_bot_reactions(message)
+            await message.edit(
+                embed=discord.Embed(
+                    title="Disband Timed Out",
+                    description="Group disband confirmation timed out.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        await self._remove_bot_reactions(message)
+        if str(reaction.emoji) != YES_EMOJI:
+            await message.edit(
+                embed=discord.Embed(
+                    title="Disband Canceled",
+                    description="Group disband has been canceled.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        unlinked_ids, canceled_reqs = disband_group(
+            ctx.guild.id, handled_by=ctx.author.id
+        )
+        for req in canceled_reqs:
+            await self._disable_request_message(
+                req,
+                status_title=f"Join Request #{req['id']} Canceled",
+                status_note="Group was disbanded by Primary admin.",
+                color=discord.Color.light_grey(),
+            )
+        for lid in unlinked_ids:
+            if is_server_active(lid):
+                await self._run_cleanup_secondary(lid)
+            else:
+                clear_server_league_roles(lid)
+
+        await message.edit(
+            embed=discord.Embed(
+                title="Server Group Disbanded",
+                description=(
+                    f"Group **{discord.utils.escape_markdown(grp['group_name'])}** has been disbanded.\n"
+                    f"Unlinked **{len(unlinked_ids)}** server(s) and canceled **{len(canceled_reqs)}** pending request(s)."
+                ),
+                color=discord.Color.green(),
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Secondary join request
+    # ------------------------------------------------------------------
+
+    @commands.command(
+        name="group_join",
+        help="Request to link this server to a group. Usage: -group_join <group_name>",
+    )
+    @commands.check(is_admin)
+    async def group_join(self, ctx: commands.Context, *, group_name: str) -> None:
+        if ctx.guild is None:
+            return
+        guild = ctx.guild
+
+        # Pre-check 1: Manage Roles required on requesting server
+        me = guild.me
+        if me is None or not getattr(me.guild_permissions, "manage_roles", False):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Missing Manage Roles Permission",
+                    description=(
+                        "EloBot requires the **`Manage Roles`** permission on this server "
+                        "before joining a server group so it can synchronize league roles."
+                    ),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        # Pre-check 2: Must be standalone (not linked, and not a Primary even with 0 members)
+        if is_linked_secondary(guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Already Linked",
+                    description="This server is already linked to a group. Use `-group_leave` first.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        if is_group_primary(guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Already a Group Primary",
+                    description=(
+                        "This server already owns a group. You must run `-group_disband` "
+                        "before joining another group."
+                    ),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        # Pre-check 3: Target group lookup, blocklist, pending check
+        grp = get_group_by_name(group_name)
+        if grp is None:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Group Not Found",
+                    description=f"No server group named `{group_name.strip()}` was found.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        primary_id = grp["primary_guild_id"]
+        if primary_id == guild.id:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Request",
+                    description="A server cannot join its own group.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        if is_guild_blocked(primary_id, guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Request Blocked",
+                    description=(
+                        f"This server is currently blocked from requesting to join "
+                        f"**{discord.utils.escape_markdown(grp['group_name'])}**."
+                    ),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        existing_pending = get_pending_request_for_pair(guild.id, primary_id)
+        if existing_pending is not None:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Request Already Pending",
+                    description=(
+                        f"A join request (`#{existing_pending['id']}`) is already pending for "
+                        f"**{discord.utils.escape_markdown(grp['group_name'])}**."
+                    ),
+                    color=discord.Color.orange(),
+                )
+            )
+            return
+
+        # Pre-check 4: Warn & confirm if local DB already has registered players
+        if db_exists(guild.id):
+            with db_connection(guild.id) as (_conn, cursor):
+                cursor.execute("SELECT COUNT(*) FROM players")
+                local_players = int(cursor.fetchone()[0])
+            if local_players > 0:
+                warn_embed = discord.Embed(
+                    title="Existing Local Elo Data Detected",
+                    description=(
+                        f"This server currently has **{local_players}** registered player(s) in its "
+                        "local database.\n"
+                        f"If approved into **{discord.utils.escape_markdown(grp['group_name'])}**, "
+                        "this server will switch to the Primary server's Elo database & archives "
+                        "(your local data will be hidden until you run `-group_leave`).\n\n"
+                        f"React with {YES_EMOJI} to send the join request anyway, or {NO_EMOJI} to cancel."
+                    ),
+                    color=discord.Color.orange(),
+                )
+                warn_msg = await ctx.send(embed=warn_embed)
+                await warn_msg.add_reaction(YES_EMOJI)
+                await warn_msg.add_reaction(NO_EMOJI)
+
+                def check(reaction, user):
+                    return (
+                        user == ctx.author
+                        and str(reaction.emoji) in (YES_EMOJI, NO_EMOJI)
+                        and reaction.message.id == warn_msg.id
+                    )
+
+                try:
+                    reaction, _ = await self.bot.wait_for("reaction_add", timeout=300.0, check=check)
+                except asyncio.TimeoutError:
+                    await self._remove_bot_reactions(warn_msg)
+                    await warn_msg.edit(
+                        embed=discord.Embed(
+                            title="Join Request Timed Out",
+                            description="Confirmation timed out. No join request was sent.",
+                            color=discord.Color.red(),
+                        )
+                    )
+                    return
+
+                await self._remove_bot_reactions(warn_msg)
+                if str(reaction.emoji) != YES_EMOJI:
+                    await warn_msg.edit(
+                        embed=discord.Embed(
+                            title="Join Request Canceled",
+                            description="No join request was sent.",
+                            color=discord.Color.red(),
+                        )
+                    )
+                    return
+
+        primary_guild = self.bot.get_guild(primary_id) if self.bot else None
+        req_channel = (
+            primary_guild.get_channel(grp["request_channel_id"])
+            if primary_guild is not None
+            else None
+        )
+        if req_channel is None:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Primary Channel Unavailable",
+                    description=(
+                        "Could not reach the group's approval channel on the Primary server. "
+                        "Please ask the Primary server admin to check `-group_channel`."
+                    ),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        req = create_group_request(guild.id, primary_id, ctx.author.id)
+        manager_role = discord.utils.get(primary_guild.roles, name="Elo Bot Manager")
+        ping_text = manager_role.mention if manager_role is not None else ""
+
+        approval_embed = discord.Embed(
+            title=f"Server Group Join Request #{req['id']}",
+            description=(
+                f"Server **{discord.utils.escape_markdown(guild.name)}** (`{guild.id}`) "
+                f"requests to join **{discord.utils.escape_markdown(grp['group_name'])}**."
+            ),
+            color=discord.Color.blurple(),
+        )
+        approval_embed.add_field(
+            name="Requested By",
+            value=f"{ctx.author.mention} (`{ctx.author.id}`)",
+            inline=True,
+        )
+        approval_embed.add_field(
+            name="Members",
+            value=str(getattr(guild, "member_count", "Unknown")),
+            inline=True,
+        )
+        approval_embed.add_field(
+            name="Expires",
+            value=f"<t:{req['expires_at']}:R>",
+            inline=True,
+        )
+        approval_embed.set_footer(
+            text=f"Request ID: {req['id']} | Use buttons or -group_approve {req['id']} / -group_deny {req['id']}"
+        )
+
+        sent_msg = await req_channel.send(
+            content=ping_text or None,
+            embed=approval_embed,
+            view=build_group_approval_view(req["id"]),
+            allowed_mentions=discord.AllowedMentions(roles=True),
+        )
+        set_group_request_message(req["id"], req_channel.id, sent_msg.id)
+
+        await ctx.send(
+            embed=discord.Embed(
+                title="Join Request Sent",
+                description=(
+                    f"Request `#{req['id']}` has been sent to group "
+                    f"**{discord.utils.escape_markdown(grp['group_name'])}**.\n"
+                    f"Expires <t:{req['expires_at']}:R>."
+                ),
+                color=discord.Color.green(),
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Text approval / denial commands
+    # ------------------------------------------------------------------
+
+    @commands.command(
+        name="group_approve",
+        help="Approve a pending server group join request by Request ID (Primary admin only).",
+    )
+    @commands.check(is_admin)
+    async def group_approve(self, ctx: commands.Context, request_id: int) -> None:
+        if ctx.guild is None:
+            return
+        if not is_group_primary(ctx.guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not a Group Primary",
+                    description="Only a group's Primary server can approve join requests.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        ok, msg = await self.process_request_decision(
+            "approve",
+            request_id,
+            actor_guild_id=ctx.guild.id,
+            actor_user_id=ctx.author.id,
+        )
+        await ctx.send(
+            embed=discord.Embed(
+                title="Request Approved" if ok else "Approval Failed",
+                description=msg,
+                color=discord.Color.green() if ok else discord.Color.red(),
+            )
+        )
+
+    @commands.command(
+        name="group_deny",
+        help="Deny a pending server group join request by Request ID (Primary admin only).",
+    )
+    @commands.check(is_admin)
+    async def group_deny(self, ctx: commands.Context, request_id: int) -> None:
+        if ctx.guild is None:
+            return
+        if not is_group_primary(ctx.guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not a Group Primary",
+                    description="Only a group's Primary server can deny join requests.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        ok, msg = await self.process_request_decision(
+            "deny",
+            request_id,
+            actor_guild_id=ctx.guild.id,
+            actor_user_id=ctx.author.id,
+        )
+        await ctx.send(
+            embed=discord.Embed(
+                title="Request Denied" if ok else "Deny Failed",
+                description=msg,
+                color=discord.Color.orange() if ok else discord.Color.red(),
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Anti-spam blocklist commands
+    # ------------------------------------------------------------------
+
+    @commands.command(
+        name="group_block",
+        help="Block a server ID from requesting to join your group (Primary admin only).",
+    )
+    @commands.check(is_admin)
+    async def group_block(self, ctx: commands.Context, server_id: int) -> None:
+        if ctx.guild is None:
+            return
+        if not is_group_primary(ctx.guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not a Group Primary",
+                    description="Only a group's Primary server can manage its blocklist.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        try:
+            auto_denied = block_guild(
+                ctx.guild.id, server_id, handled_by=ctx.author.id
+            )
+        except ValueError as exc:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Cannot Block Server",
+                    description=str(exc),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        for req in auto_denied:
+            await self._disable_request_message(
+                req,
+                status_title=f"Join Request #{req['id']} Denied & Blocked",
+                status_note=(
+                    f"{self._guild_label(server_id)} was blocked by <@{ctx.author.id}>."
+                ),
+                color=discord.Color.red(),
+            )
+
+        extra = (
+            f"\nAuto-denied **{len(auto_denied)}** pending request(s) from this server."
+            if auto_denied
+            else ""
+        )
+        await ctx.send(
+            embed=discord.Embed(
+                title="Server Blocked",
+                description=f"{self._guild_label(server_id)} has been blocked from joining this group.{extra}",
+                color=discord.Color.green(),
+            )
+        )
+
+    @commands.command(
+        name="group_unblock",
+        help="Unblock a previously blocked server ID (Primary admin only).",
+    )
+    @commands.check(is_admin)
+    async def group_unblock(self, ctx: commands.Context, server_id: int) -> None:
+        if ctx.guild is None:
+            return
+        if not is_group_primary(ctx.guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not a Group Primary",
+                    description="Only a group's Primary server can manage its blocklist.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        removed = unblock_guild(ctx.guild.id, server_id)
+        if not removed:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not Blocked",
+                    description=f"Server `{server_id}` is not on this group's blocklist.",
+                    color=discord.Color.orange(),
+                )
+            )
+            return
+        await ctx.send(
+            embed=discord.Embed(
+                title="Server Unblocked",
+                description=f"{self._guild_label(server_id)} has been unblocked.",
+                color=discord.Color.green(),
+            )
+        )
+
+    @commands.command(
+        name="group_blocks",
+        help="List all servers blocked from joining your group (Primary admin only).",
+    )
+    @commands.check(is_admin)
+    async def group_blocks(self, ctx: commands.Context) -> None:
+        if ctx.guild is None:
+            return
+        if not is_group_primary(ctx.guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not a Group Primary",
+                    description="Only a group's Primary server has a blocklist.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        blocked = list_blocked_guilds(ctx.guild.id)
+        if not blocked:
+            desc = "*No servers are currently blocked.*"
+        else:
+            desc = "\n".join(
+                f"- {self._guild_label(bid)} (blocked <t:{ts}:R>)"
+                for bid, ts in blocked
+            )
+        await ctx.send(
+            embed=discord.Embed(
+                title="Group Blocklist",
+                description=desc,
+                color=discord.Color.blurple(),
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Leave / Kick / Info commands
+    # ------------------------------------------------------------------
+
+    @commands.command(
+        name="group_leave",
+        help="Leave the server group this server is currently linked to (admin only).",
+    )
+    @commands.check(is_admin)
+    async def group_leave(self, ctx: commands.Context) -> None:
+        if ctx.guild is None:
+            return
+        if not is_linked_secondary(ctx.guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not Linked",
+                    description="This server is not linked to any server group.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        grp = get_group_for_guild(ctx.guild.id)
+        gname = grp["group_name"] if grp else "Unknown Group"
+        await self._run_cleanup_secondary(ctx.guild.id)
+        unlink_guild_from_group(ctx.guild.id)
+
+        await ctx.send(
+            embed=discord.Embed(
+                title="Left Server Group",
+                description=(
+                    f"This server has left **{discord.utils.escape_markdown(gname)}**.\n"
+                    "Bot-created league roles have been cleaned up and this server is now Standalone."
+                ),
+                color=discord.Color.green(),
+            )
+        )
+
+    @commands.command(
+        name="group_kick",
+        help="Remove a linked server from your group (Primary admin only). Usage: -group_kick <server_id>",
+    )
+    @commands.check(is_admin)
+    async def group_kick(self, ctx: commands.Context, server_id: int) -> None:
+        if ctx.guild is None:
+            return
+        if not is_group_primary(ctx.guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not a Group Primary",
+                    description="Only a group's Primary server can kick linked servers.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        linked = get_linked_guild_ids(ctx.guild.id)
+        if server_id not in linked:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Server Not Linked",
+                    description=f"Server `{server_id}` is not linked to this group.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        await self._run_cleanup_secondary(server_id)
+        unlink_guild_from_group(server_id)
+
+        await ctx.send(
+            embed=discord.Embed(
+                title="Server Kicked From Group",
+                description=(
+                    f"{self._guild_label(server_id)} has been unlinked from this group "
+                    "and its bot-created league roles were cleaned up."
+                ),
+                color=discord.Color.green(),
+            )
+        )
+
+    @commands.command(
+        name="group_info",
+        help="Show server group details for this server (admin only).",
+    )
+    @commands.check(is_admin)
+    async def group_info(self, ctx: commands.Context) -> None:
+        if ctx.guild is None:
+            return
+        grp = get_group_for_guild(ctx.guild.id)
+        if grp is None:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Server Group Info",
+                    description=(
+                        "This server is **Standalone** (not part of any server group).\n"
+                        "Use `-group_create <name> <#channel>` to start a group, or "
+                        "`-group_join <name>` to join an existing one."
+                    ),
+                    color=discord.Color.blue(),
+                )
+            )
+            return
+
+        primary_id = grp["primary_guild_id"]
+        linked_ids = get_linked_guild_ids(primary_id)
+        role_label = "Primary" if ctx.guild.id == primary_id else "Linked Secondary"
+
+        embed = discord.Embed(
+            title=f"Server Group - {grp['group_name']}",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(name="This Server Role", value=role_label, inline=True)
+        embed.add_field(name="Primary Server", value=self._guild_label(primary_id), inline=True)
+
+        if ctx.guild.id == primary_id:
+            ch = ctx.guild.get_channel(grp["request_channel_id"])
+            ch_val = ch.mention if ch is not None else f"`{grp['request_channel_id']}`"
+            embed.add_field(name="Request Channel", value=ch_val, inline=True)
+            pending = list_pending_requests_for_primary(primary_id)
+            embed.add_field(name="Pending Requests", value=str(len(pending)), inline=True)
+
+        if linked_ids:
+            lines = [
+                f"- {self._guild_label(lid)} ({'Active' if is_server_active(lid) else 'Shut down'})"
+                for lid in linked_ids
+            ]
+            linked_val = "\n".join(lines)
+        else:
+            linked_val = "*None yet.*"
+        embed.add_field(
+            name=f"Linked Servers ({len(linked_ids)})",
+            value=linked_val,
+            inline=False,
+        )
+        await ctx.send(embed=embed)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(ServerGroupsCog(bot))

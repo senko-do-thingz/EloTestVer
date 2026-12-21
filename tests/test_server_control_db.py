@@ -1,0 +1,174 @@
+"""Unit tests for Task 01: global server_control.db persistence layer."""
+from __future__ import annotations
+
+import os
+import sqlite3
+
+import pytest
+
+from config import PRIVATE_GUILD_ID
+import db.elo_db as elo_db
+import db.server_control_db as scdb
+
+
+@pytest.fixture
+def isolated_control_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(elo_db, "DB_FOLDER", str(tmp_path))
+    monkeypatch.setattr(scdb, "_migrated_control_dbs", set())
+    return tmp_path
+
+
+def test_tables_initialize_cleanly_in_empty_folder(isolated_control_db):
+    path = scdb.get_server_control_db_path()
+    assert path == os.path.join(str(isolated_control_db), "server_control.db")
+
+    with scdb.server_control_connection() as (_conn, cursor):
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        tables = {row[0] for row in cursor.fetchall()}
+
+    expected = {
+        "server_control_meta",
+        "server_state",
+        "server_groups",
+        "server_group_members",
+        "server_group_requests",
+        "server_group_blocks",
+        "server_league_roles",
+        "server_local_announce",
+    }
+    assert expected.issubset(tables)
+
+
+def test_activation_defaults_private_and_one_time_seed(isolated_control_db):
+    assert scdb.is_server_active(PRIVATE_GUILD_ID) is True
+    assert scdb.is_server_active(111) is False
+
+    # Explicit shutdown must be preserved by seeding
+    scdb.set_server_active(222, False, updated_by=999)
+    assert scdb.is_server_active(222) is False
+
+    inserted = scdb.seed_existing_servers_active_once([111, 222, 333])
+    assert inserted == 2
+    assert scdb.is_server_active(111) is True
+    assert scdb.is_server_active(222) is False
+    assert scdb.is_server_active(333) is True
+
+    # Subsequent calls are guaranteed no-ops even for newly discovered IDs
+    assert scdb.seed_existing_servers_active_once([444, 555]) == 0
+    assert scdb.is_server_active(444) is False
+
+    # ensure_server_state_row records explicit shutdown without overwriting active
+    assert scdb.ensure_server_state_row(444, default_active=False) is True
+    assert scdb.ensure_server_state_row(444, default_active=True) is False
+    assert scdb.is_server_active(444) is False
+    assert scdb.ensure_server_state_row(111, default_active=False) is False
+    assert scdb.is_server_active(111) is True
+
+
+def test_group_creation_linking_canonical_and_invariants(isolated_control_db):
+    grp = scdb.create_group(100, "Alpha League", 9001, now=1000)
+    assert grp["primary_guild_id"] == 100
+    assert scdb.get_group_by_name("alpha league")["primary_guild_id"] == 100
+    assert scdb.is_group_primary(100) is True
+    assert scdb.resolve_canonical_guild_id(100) == 100
+
+    # Duplicate name case-insensitive rejected
+    with pytest.raises(ValueError):
+        scdb.create_group(200, "ALPHA LEAGUE", 9002)
+
+    # Self-linking rejected
+    with pytest.raises(ValueError):
+        scdb.link_guild_to_group(100, 100)
+
+    # Linking into non-primary rejected
+    with pytest.raises(ValueError):
+        scdb.link_guild_to_group(200, 999)
+
+    # Normal link works
+    scdb.link_guild_to_group(200, 100, now=1010)
+    assert scdb.is_linked_secondary(200) is True
+    assert scdb.resolve_canonical_guild_id(200) == 100
+    assert scdb.get_group_guild_ids(200) == [100, 200]
+    assert scdb.get_group_for_guild(200)["group_name"] == "Alpha League"
+
+    # Linked secondary cannot create a group or link to another group
+    with pytest.raises(ValueError):
+        scdb.create_group(200, "Beta", 9003)
+
+    # Primary with 0 members STILL cannot link into another group
+    scdb.create_group(300, "Gamma", 9004, now=1020)
+    with pytest.raises(ValueError):
+        scdb.link_guild_to_group(300, 100)
+
+    # Cannot link to a linked secondary (no chains)
+    with pytest.raises(ValueError):
+        scdb.link_guild_to_group(400, 200)
+
+    # Unlink restores standalone
+    assert scdb.unlink_guild_from_group(200) == 100
+    assert scdb.is_linked_secondary(200) is False
+    assert scdb.resolve_canonical_guild_id(200) == 200
+
+
+def test_requests_atomicity_expiry_blocks_and_disband(isolated_control_db):
+    scdb.create_group(100, "Main", 5000, now=1000)
+
+    req = scdb.create_group_request(200, 100, 777, ttl_seconds=3600, now=1000)
+    scdb.set_group_request_message(req["id"], 5000, 88888)
+    loaded = scdb.get_group_request(req["id"])
+    assert loaded["channel_id"] == 5000
+    assert loaded["message_id"] == 88888
+
+    # Duplicate pending request blocked by partial unique index
+    with pytest.raises(ValueError):
+        scdb.create_group_request(200, 100, 777, now=1005)
+
+    # Atomic transition: first wins, second loses
+    win = scdb.transition_group_request(req["id"], "approved", now=1500, handled_by=42)
+    assert win is not None and win["status"] == "approved" and win["handled_by"] == 42
+    lose = scdb.transition_group_request(req["id"], "denied", now=1501, handled_by=43)
+    assert lose is None
+
+    # Expired request cannot be approved and is swept cleanly
+    req2 = scdb.create_group_request(300, 100, 778, ttl_seconds=60, now=2000)
+    assert scdb.transition_group_request(req2["id"], "approved", now=2060) is None
+    expired = scdb.expire_stale_requests(now=2060)
+    assert [r["id"] for r in expired] == [req2["id"]]
+
+    # Blocking auto-denies/blocks pending request
+    req3 = scdb.create_group_request(400, 100, 779, ttl_seconds=3600, now=3000)
+    auto_blocked = scdb.block_guild(100, 400, now=3010, handled_by=42)
+    assert [r["id"] for r in auto_blocked] == [req3["id"]]
+    assert scdb.is_guild_blocked(100, 400) is True
+    assert scdb.unblock_guild(100, 400) is True
+    assert scdb.is_guild_blocked(100, 400) is False
+
+    # Disband cascades members & blocks and cancels pending requests
+    scdb.link_guild_to_group(200, 100, now=3100)
+    req4 = scdb.create_group_request(500, 100, 780, ttl_seconds=3600, now=3100)
+    scdb.block_guild(100, 600, now=3100)
+    linked, canceled = scdb.disband_group(100, now=3200, handled_by=42)
+    assert linked == [200]
+    assert [r["id"] for r in canceled] == [req4["id"]]
+    assert scdb.is_group_primary(100) is False
+    assert scdb.is_linked_secondary(200) is False
+    assert scdb.list_blocked_guilds(100) == []
+
+
+def test_league_roles_nocase_and_local_announce(isolated_control_db):
+    scdb.upsert_server_league_role(200, "Gold", 1111, created_by_bot=True)
+    assert scdb.get_server_league_role_id(200, "gold") == 1111
+    scdb.upsert_server_league_role(200, "GOLD", 2222, created_by_bot=False)
+    rows = scdb.get_server_league_roles(200)
+    assert len(rows) == 1
+    assert rows[0]["role_id"] == 2222
+    assert rows[0]["created_by_bot"] is False
+    assert scdb.delete_server_league_role(200, "gold") is True
+    assert scdb.get_server_league_roles(200) == []
+
+    scdb.add_local_announce_channel_id(200, 901)
+    scdb.add_local_announce_channel_id(200, 901)
+    scdb.add_local_announce_channel_id(200, 902)
+    assert scdb.get_local_announce_channel_ids(200) == [901, 902]
+    assert scdb.remove_local_announce_channel_id(200, 901) is True
+    assert scdb.get_local_announce_channel_ids(200) == [902]

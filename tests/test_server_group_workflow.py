@@ -1,0 +1,219 @@
+"""Tests for Task 05: self-service server group workflow, DynamicItem persistence, atomic approval, blocklist, disband, and on_guild_remove."""
+from __future__ import annotations
+
+import asyncio
+import re
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import discord
+import pytest
+
+from config import NO_EMOJI, YES_EMOJI
+import db.elo_db as elo_db
+import db.server_control_db as scdb
+from cogs.server_groups import GroupApprovalButton, ServerGroupsCog, build_group_approval_view
+
+
+def run(coro):
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    return loop.run_until_complete(coro)
+
+
+@pytest.fixture
+def group_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(elo_db, "DB_FOLDER", str(tmp_path))
+    monkeypatch.setattr(elo_db, "_migrated_dbs", set())
+    monkeypatch.setattr(scdb, "_migrated_control_dbs", set())
+    return tmp_path
+
+
+class _FakeChannel:
+    def __init__(self, cid: int, guild_id: int, *, send_ok: bool = True):
+        self.id = cid
+        self.guild = SimpleNamespace(id=guild_id)
+        self.mention = f"<#{cid}>"
+        self._send_ok = send_ok
+        self.sent = []
+        self.messages = {}
+
+    def permissions_for(self, _me):
+        return SimpleNamespace(send_messages=self._send_ok, embed_links=self._send_ok)
+
+    async def send(self, *args, **kwargs):
+        mid = 50000 + len(self.sent) + 1
+        edits = []
+
+        async def _edit(*ea, **ek):
+            edits.append((ea, ek))
+
+        msg = SimpleNamespace(id=mid, edit=_edit, edits=edits, args=args, kwargs=kwargs)
+        self.sent.append(msg)
+        self.messages[mid] = msg
+        return msg
+
+    async def fetch_message(self, mid: int):
+        return self.messages[mid]
+
+
+def _make_guild(gid: int, name: str, *, manage_roles: bool = True, channels=None, roles=None):
+    ch_map = {c.id: c for c in (channels or [])}
+    me = SimpleNamespace(guild_permissions=SimpleNamespace(manage_roles=manage_roles))
+    return SimpleNamespace(
+        id=gid,
+        name=name,
+        member_count=25,
+        me=me,
+        roles=list(roles or [SimpleNamespace(name="Elo Bot Manager", mention="<@&999>")]),
+        get_channel=lambda cid: ch_map.get(cid),
+    )
+
+
+def _make_ctx(guild, bot, *, user_id: int = 42, is_manager: bool = True):
+    roles = [SimpleNamespace(name="Elo Bot Manager")] if is_manager else []
+    author = SimpleNamespace(id=user_id, mention=f"<@{user_id}>", roles=roles)
+    sent = []
+
+    async def _send(*args, **kwargs):
+        msg = SimpleNamespace(
+            id=70000 + len(sent) + 1,
+            add_reaction=AsyncMock(),
+            remove_reaction=AsyncMock(),
+            edit=AsyncMock(),
+            args=args,
+            kwargs=kwargs,
+        )
+        sent.append(msg)
+        return msg
+
+    return SimpleNamespace(guild=guild, author=author, bot=bot, send=_send, sent=sent)
+
+
+def test_dynamic_item_template_parses_custom_id_without_state():
+    pattern = re.compile(GroupApprovalButton.__discord_ui_compiled_template__.pattern)
+    match = pattern.fullmatch("group_req:approve:42")
+    assert match is not None
+    item = run(GroupApprovalButton.from_custom_id(None, None, match))
+    assert item.action == "approve"
+    assert item.request_id == 42
+    assert item.custom_id == "group_req:approve:42"
+
+
+def test_full_create_join_approve_leave_kick_block_and_expire_flow(group_env):
+    req_ch = _FakeChannel(9001, 100)
+    req_ch_2 = _FakeChannel(9002, 100)
+    primary_guild = _make_guild(100, "Primary HQ", channels=[req_ch, req_ch_2])
+    sec_no_perm = _make_guild(201, "NoPerm Guild", manage_roles=False)
+    sec_ok = _make_guild(202, "Secondary Ok", manage_roles=True)
+    sec_block = _make_guild(203, "Spam Guild", manage_roles=True)
+
+    guilds = {g.id: g for g in (primary_guild, sec_no_perm, sec_ok, sec_block)}
+    channels = {9001: req_ch, 9002: req_ch_2}
+
+    bot = SimpleNamespace(
+        user=SimpleNamespace(id=1),
+        get_guild=lambda gid: guilds.get(gid),
+        get_channel=lambda cid: channels.get(cid),
+        get_user=lambda uid: SimpleNamespace(id=uid, send=AsyncMock()),
+    )
+    cog = ServerGroupsCog(bot)
+
+    # 1. Create group
+    ctx_p = _make_ctx(primary_guild, bot)
+    run(cog.group_create.callback(cog, ctx_p, "Alpha", req_ch))
+    assert scdb.is_group_primary(100) is True
+
+    # 2. Join blocked immediately when Manage Roles is missing
+    ctx_np = _make_ctx(sec_no_perm, bot)
+    run(cog.group_join.callback(cog, ctx_np, group_name="Alpha"))
+    assert "Manage Roles" in ctx_np.sent[-1].kwargs["embed"].description
+    assert len(req_ch.sent) == 0
+
+    # 3. Valid join request sends embed + pings Elo Bot Manager + stores channel_id/message_id
+    ctx_ok = _make_ctx(sec_ok, bot, user_id=77)
+    run(cog.group_join.callback(cog, ctx_ok, group_name="alpha"))
+    assert len(req_ch.sent) == 1
+    assert "<@&999>" in (req_ch.sent[0].kwargs["content"] or "")
+    pending = scdb.get_pending_request_for_pair(202, 100)
+    assert pending is not None
+    assert pending["channel_id"] == 9001
+    assert pending["message_id"] == req_ch.sent[0].id
+
+    # Change request_channel to 9002 AFTER request was sent -> approve still edits old message in 9001!
+    run(cog.group_channel.callback(cog, ctx_p, req_ch_2))
+    run(cog.group_approve.callback(cog, ctx_p, pending["id"]))
+    assert scdb.is_linked_secondary(202) is True
+    assert len(req_ch.sent[0].edits) == 1
+
+    # Second approve on same ID fails atomically
+    ok2, msg2 = run(
+        cog.process_request_decision("approve", pending["id"], actor_guild_id=100, actor_user_id=42)
+    )
+    assert ok2 is False and "already handled" in msg2
+
+    # 4. Kick removes link
+    run(cog.group_kick.callback(cog, ctx_p, 202))
+    assert scdb.is_linked_secondary(202) is False
+
+    # 5. Block auto-denies pending request & prevents re-joining until unblocked
+    ctx_blk = _make_ctx(sec_block, bot, user_id=88)
+    run(cog.group_join.callback(cog, ctx_blk, group_name="Alpha"))
+    blk_req = scdb.get_pending_request_for_pair(203, 100)
+    assert blk_req is not None
+    run(cog.group_block.callback(cog, ctx_p, 203))
+    assert scdb.is_guild_blocked(100, 203) is True
+    assert scdb.get_group_request(blk_req["id"])["status"] == "blocked"
+    assert len(req_ch_2.sent[-1].edits) == 1
+
+    run(cog.group_join.callback(cog, ctx_blk, group_name="Alpha"))
+    assert "blocked" in ctx_blk.sent[-1].kwargs["embed"].description.lower()
+
+    run(cog.group_unblock.callback(cog, ctx_p, 203))
+    assert scdb.is_guild_blocked(100, 203) is False
+
+    # 6. Expiry sweeper disables message buttons on stale request
+    stale = scdb.create_group_request(203, 100, 88, ttl_seconds=10, now=1000)
+    stale_msg = run(req_ch_2.send("placeholder"))
+    scdb.set_group_request_message(stale["id"], 9002, stale_msg.id)
+    swept = run(cog.run_expiry_sweep(now=2000))
+    assert swept == 1
+    assert scdb.get_group_request(stale["id"])["status"] == "expired"
+    assert len(stale_msg.edits) == 1
+
+
+def test_join_warns_when_local_db_has_players_and_on_guild_remove_cleans_up(group_env):
+    req_ch = _FakeChannel(9001, 100)
+    primary_guild = _make_guild(100, "Primary HQ", channels=[req_ch])
+    sec_guild = _make_guild(202, "Local Data Guild", manage_roles=True)
+
+    # Seed local DB on secondary with 1 player
+    with elo_db.db_connection(202) as (conn, cursor):
+        cursor.execute("INSERT INTO players (id, name, elo) VALUES ('1', 'LocalP', 600)")
+        conn.commit()
+
+    scdb.create_group(100, "Alpha", 9001)
+    guilds = {100: primary_guild, 202: sec_guild}
+    bot = SimpleNamespace(
+        user=SimpleNamespace(id=1),
+        get_guild=lambda gid: guilds.get(gid),
+        get_channel=lambda cid: req_ch if cid == 9001 else None,
+        get_user=lambda uid: None,
+        wait_for=AsyncMock(return_value=(SimpleNamespace(emoji=NO_EMOJI), SimpleNamespace(id=77))),
+    )
+    cog = ServerGroupsCog(bot)
+    ctx_sec = _make_ctx(sec_guild, bot, user_id=77)
+
+    # Declining the warning aborts without sending request
+    run(cog.group_join.callback(cog, ctx_sec, group_name="Alpha"))
+    assert len(req_ch.sent) == 0
+    assert "Existing Local Elo Data" in ctx_sec.sent[0].kwargs["embed"].title
+
+    # Link secondary, then remove Primary -> on_guild_remove disbands cleanly
+    scdb.link_guild_to_group(202, 100)
+    run(cog.on_guild_remove(primary_guild))
+    assert scdb.is_group_primary(100) is False
+    assert scdb.is_linked_secondary(202) is False

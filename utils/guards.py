@@ -1,7 +1,17 @@
 import re
 
+from discord import app_commands
+from discord.ext import commands
 from discord.utils import get
 import discord
+
+from config import PRIVATE_GUILD_ID
+from db.server_control_db import (
+    get_group_by_primary,
+    is_linked_secondary,
+    is_server_active,
+    resolve_canonical_guild_id,
+)
 
 # Allowed character ranges:
 #   a-zA-Z0-9_   -> ASCII letters, digits, underscore
@@ -117,6 +127,194 @@ def is_admin_interaction(interaction: discord.Interaction) -> bool:
     if not isinstance(user, discord.Member):
         return False
     return get(user.roles, name="Elo Bot Manager") is not None
+
+
+# ---------------------------------------------------------------------------
+# Server activation gate & Primary-only permission error classes
+# ---------------------------------------------------------------------------
+
+ACTIVE_GATE_EXEMPT_COMMANDS: frozenset[str] = frozenset(
+    {
+        "start",
+        "shutdown",
+        "info",
+        "botstate",
+        "help",
+        "adhelp",
+        "group_join",
+        "group_info",
+        "group_leave",
+    }
+)
+
+
+class ServerInactiveError(commands.CheckFailure):
+    """Raised by the global prefix check when a guild is shut down."""
+
+    def __init__(self, guild_id: int | None = None) -> None:
+        self.guild_id = guild_id
+        super().__init__("Bot is currently shut down on this server.")
+
+
+class ServerInactiveAppError(app_commands.CheckFailure):
+    """Raised by CommandTree.interaction_check when a guild is shut down."""
+
+    def __init__(self, guild_id: int | None = None) -> None:
+        self.guild_id = guild_id
+        super().__init__("Bot is currently shut down on this server.")
+
+
+class PrimaryServerOnlyError(commands.CheckFailure):
+    """Raised when a Primary-only prefix command is run on a linked secondary."""
+
+    def __init__(
+        self,
+        primary_guild_id: int | None = None,
+        primary_name: str | None = None,
+    ) -> None:
+        self.primary_guild_id = primary_guild_id
+        self.primary_name = primary_name or (
+            str(primary_guild_id) if primary_guild_id is not None else "Primary Server"
+        )
+        super().__init__(
+            f"This command can only be used in the group's primary server ({self.primary_name})."
+        )
+
+
+class PrimaryServerOnlyAppError(app_commands.CheckFailure):
+    """Raised when a Primary-only slash command is run on a linked secondary."""
+
+    def __init__(
+        self,
+        primary_guild_id: int | None = None,
+        primary_name: str | None = None,
+    ) -> None:
+        self.primary_guild_id = primary_guild_id
+        self.primary_name = primary_name or (
+            str(primary_guild_id) if primary_guild_id is not None else "Primary Server"
+        )
+        super().__init__(
+            f"This command can only be used in the group's primary server ({self.primary_name})."
+        )
+
+
+_SPECIAL_CHECK_ERRORS = (
+    ServerInactiveError,
+    ServerInactiveAppError,
+    PrimaryServerOnlyError,
+    PrimaryServerOnlyAppError,
+)
+
+
+def is_special_check_error(error: BaseException) -> bool:
+    """Return True if *error* is a server-inactive or primary-only check failure."""
+    return isinstance(error, _SPECIAL_CHECK_ERRORS)
+
+
+def build_special_check_error_embed(error: BaseException) -> discord.Embed | None:
+    """Build the user-facing embed for a special check failure, or None."""
+    if isinstance(error, (ServerInactiveError, ServerInactiveAppError)):
+        return discord.Embed(
+            title="Bot Is Shut Down",
+            description=(
+                "EloBot is currently **shut down** on this server.\n"
+                "An admin with the `Elo Bot Manager` role must run `/start` or `-start` "
+                "to activate the bot.\n\n"
+                "You can still use `-info`, `-help`, `-botstate`, and `-group_join` while shut down."
+            ),
+            color=discord.Color.orange(),
+        )
+    if isinstance(error, (PrimaryServerOnlyError, PrimaryServerOnlyAppError)):
+        safe_name = discord.utils.escape_markdown(str(error.primary_name))
+        return discord.Embed(
+            title="Primary Server Only",
+            description=(
+                f"This command can only be used in the group's primary server "
+                f"(**{safe_name}**)."
+            ),
+            color=discord.Color.red(),
+        )
+    return None
+
+
+async def send_special_check_error(
+    target: commands.Context | discord.Interaction,
+    error: BaseException,
+) -> bool:
+    """Send the embed for a special check error if applicable. Returns True if handled."""
+    embed = build_special_check_error_embed(error)
+    if embed is None:
+        return False
+
+    if isinstance(target, discord.Interaction):
+        if target.response.is_done():
+            await target.followup.send(embed=embed, ephemeral=True)
+        else:
+            await target.response.send_message(embed=embed, ephemeral=True)
+        return True
+
+    await target.send(embed=embed)
+    return True
+
+
+def check_guild_active_for_command(
+    guild_id: int | None,
+    root_command_name: str | None,
+) -> bool:
+    """Return True if a command is allowed to execute under the activation gate.
+
+    Always allows DMs (`guild_id is None`), `PRIVATE_GUILD_ID`, exempt setup/info
+    commands, and active guilds.
+    """
+    if guild_id is None:
+        return True
+    if int(guild_id) == PRIVATE_GUILD_ID:
+        return True
+    if (root_command_name or "").lower() in ACTIVE_GATE_EXEMPT_COMMANDS:
+        return True
+    return is_server_active(guild_id)
+
+
+def _resolve_primary_display_name(bot, primary_guild_id: int) -> str:
+    if bot is not None:
+        primary_guild = bot.get_guild(primary_guild_id)
+        if primary_guild is not None and getattr(primary_guild, "name", None):
+            return primary_guild.name
+    group = get_group_by_primary(primary_guild_id)
+    if group and group.get("group_name"):
+        return group["group_name"]
+    return f"Server {primary_guild_id}"
+
+
+def is_primary_admin(ctx) -> bool:
+    """Prefix check: requires Elo Bot Manager AND blocks linked secondary servers."""
+    if not is_admin(ctx):
+        return False
+    guild = getattr(ctx, "guild", None)
+    if guild is None or guild.id == PRIVATE_GUILD_ID:
+        return True
+    if is_linked_secondary(guild.id):
+        primary_id = resolve_canonical_guild_id(guild.id)
+        primary_name = _resolve_primary_display_name(getattr(ctx, "bot", None), primary_id)
+        raise PrimaryServerOnlyError(primary_id, primary_name)
+    return True
+
+
+def is_primary_admin_interaction(interaction: discord.Interaction) -> bool:
+    """Slash check: requires Elo Bot Manager AND blocks linked secondary servers."""
+    if not is_admin_interaction(interaction):
+        return False
+    guild = getattr(interaction, "guild", None)
+    guild_id = guild.id if guild is not None else getattr(interaction, "guild_id", None)
+    if guild_id is None or guild_id == PRIVATE_GUILD_ID:
+        return True
+    if is_linked_secondary(guild_id):
+        primary_id = resolve_canonical_guild_id(guild_id)
+        primary_name = _resolve_primary_display_name(
+            getattr(interaction, "client", None), primary_id
+        )
+        raise PrimaryServerOnlyAppError(primary_id, primary_name)
+    return True
 
 
 _USER_MENTION_RE = re.compile(r"^<@!?(\d+)>$")

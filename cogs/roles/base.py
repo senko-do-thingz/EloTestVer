@@ -12,6 +12,8 @@ from db.elo_db import db_connection
 from utils import (
     get_league_announce_channel_ids,
     get_leagues,
+    get_leagues_for_guild,
+    is_special_check_error,
     pick_league_role_id_for_elo,
     sync_league_roles,
 )
@@ -32,6 +34,8 @@ class RolesBaseCog(commands.Cog):
     # ------------------------------------------------------------------
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(
                 embed=discord.Embed(
@@ -359,18 +363,23 @@ class RolesBaseCog(commands.Cog):
         assigned_count = sum(len(user_ids) for user_ids in grouped.values())
 
         if mark_populated_leagues_discovered:
-            role_ids_to_discover = sorted(
+            role_ids_to_discover = {
+                rid
+                for rid, user_ids in grouped.items()
+                if rid is not None and len(user_ids) >= 1
+            }
+            names_to_discover = sorted(
                 {
-                    rid
-                    for rid, user_ids in grouped.items()
-                    if rid is not None and len(user_ids) >= 1
+                    row[0]
+                    for row in leagues
+                    if row[5] in role_ids_to_discover
                 }
             )
-            if role_ids_to_discover:
+            if names_to_discover:
                 with db_connection(guild.id) as (conn, cursor):
                     cursor.executemany(
-                        "UPDATE leagues SET discovered=1 WHERE role_id=?",
-                        [(rid,) for rid in role_ids_to_discover],
+                        "UPDATE leagues SET discovered=1 WHERE name=?",
+                        [(lname,) for lname in names_to_discover],
                     )
                     conn.commit()
 

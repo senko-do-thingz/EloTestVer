@@ -19,77 +19,121 @@ _migrated_dbs: set[str] = set()
 _migrated_dbs_lock = threading.Lock()
 
 
+def _canonical_guild_id(guild_id: int | str) -> int:
+    """Resolve guild_id to its canonical Primary guild ID (lazy import avoids cycles)."""
+    gid = int(guild_id)
+    from db.server_control_db import resolve_canonical_guild_id
+
+    return resolve_canonical_guild_id(gid)
+
+
+def _extract_guild_id_from_db_path(path: str) -> int | None:
+    """Extract the guild ID represented by an Elo DB path under DB_FOLDER."""
+    filename = os.path.basename(path)
+    if filename == "server_control.db" or filename.startswith("c_"):
+        return None
+    parent = os.path.basename(os.path.dirname(path))
+    parent_abs = os.path.abspath(os.path.dirname(path))
+    root_abs = os.path.abspath(DB_FOLDER)
+    if parent_abs != root_abs:
+        match = re.match(r"^(\d+)", parent)
+        if match:
+            return int(match.group(1))
+    match = re.match(r"^(\d+)", filename)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _is_ignored_elo_db_filename(filename: str) -> bool:
+    return (
+        not filename.endswith(".db")
+        or filename == "server_control.db"
+        or filename.startswith("c_")
+    )
+
+
 def get_db_path(guild_id: int | str) -> str:
     """
-    Resolve the SQLite database path for a guild/server.
+    Resolve the SQLite database path for a guild/server (via canonical Primary ID).
 
     Uses the same matching idea as ``get_lb_root`` for ``lb/<server_id>/``:
-    - ``databases/<guild_id>/*.db``
+    - ``databases/<guild_id>/*.db`` (excluding ``c_*.db`` counting DBs)
     - ``databases/<guild_id>.db``
-    - ``databases/c_<guild_id>.db``
-    - any ``databases/*`` file or subfolder whose name starts with the guild id
+    - any ``databases/*`` Elo file or subfolder whose name starts with the guild id
 
-    If nothing exists yet, returns ``databases/<guild_id>.db`` (used when creating).
+    If nothing exists yet, returns ``databases/<canonical_guild_id>.db``.
     """
-    guild_id_str = str(guild_id)
+    try:
+        canonical_str = str(_canonical_guild_id(guild_id))
+    except (TypeError, ValueError):
+        canonical_str = str(guild_id)
 
-    subdir = os.path.join(DB_FOLDER, guild_id_str)
+    subdir = os.path.join(DB_FOLDER, canonical_str)
     if os.path.isdir(subdir):
         for name in sorted(os.listdir(subdir)):
-            if name.endswith(".db"):
+            if not _is_ignored_elo_db_filename(name):
                 path = os.path.join(subdir, name)
                 if os.path.isfile(path):
                     return path
 
-    for candidate in (
-        os.path.join(DB_FOLDER, f"{guild_id_str}.db"),
-        os.path.join(DB_FOLDER, f"c_{guild_id_str}.db"),
-    ):
-        if os.path.isfile(candidate):
-            return candidate
+    direct = os.path.join(DB_FOLDER, f"{canonical_str}.db")
+    if os.path.isfile(direct):
+        return direct
 
     if os.path.isdir(DB_FOLDER):
         for entry in sorted(os.listdir(DB_FOLDER)):
             full = os.path.join(DB_FOLDER, entry)
-            if os.path.isfile(full) and entry.endswith(".db"):
-                match = re.match(r"^(?:c_)?(\d+)", entry)
-                if match and match.group(1) == guild_id_str:
+            if os.path.isfile(full) and not _is_ignored_elo_db_filename(entry):
+                match = re.match(r"^(\d+)", entry)
+                if match and match.group(1) == canonical_str:
                     return full
             if os.path.isdir(full):
                 match = re.match(r"^(\d+)", entry)
-                if match and match.group(1) == guild_id_str:
+                if match and match.group(1) == canonical_str:
                     for name in sorted(os.listdir(full)):
-                        if name.endswith(".db"):
+                        if not _is_ignored_elo_db_filename(name):
                             path = os.path.join(full, name)
                             if os.path.isfile(path):
                                 return path
 
-    return os.path.join(DB_FOLDER, f"{guild_id_str}.db")
+    return direct
 
 
 def list_all_db_paths() -> list[str]:
-    """Every guild database file discovered under DB_FOLDER (both the
-    ``databases/<guild_id>.db`` / ``databases/c_<guild_id>.db`` layout and
-    the ``databases/<guild_id>/*.db`` subfolder layout).
+    """Every standalone/primary guild Elo database file discovered under DB_FOLDER.
 
-    Used by the scheduled daily-streak refresh task to reach every guild's
-    database directly by path, without needing to resolve each one through
-    a live guild_id (some guild dbs may belong to servers the bot isn't
-    currently a member of, e.g. the dev-mode / cross-server admin tools).
+    Explicitly skips ``server_control.db``, counting DBs (``c_*.db``), and any
+    guild DB belonging to a linked secondary server so scheduled tasks
+    (``AutoDecayCog``, ``DailyStreakRefreshCog``) never double-process a
+    Primary server's database.
     """
+    from db.server_control_db import is_linked_secondary
+
     paths: list[str] = []
+    seen_abs: set[str] = set()
     if not os.path.isdir(DB_FOLDER):
         return paths
+
+    def _maybe_add(candidate: str) -> None:
+        gid = _extract_guild_id_from_db_path(candidate)
+        if gid is not None and is_linked_secondary(gid):
+            return
+        abs_p = os.path.abspath(candidate)
+        if abs_p not in seen_abs:
+            seen_abs.add(abs_p)
+            paths.append(candidate)
+
     for entry in sorted(os.listdir(DB_FOLDER)):
         full = os.path.join(DB_FOLDER, entry)
-        if os.path.isfile(full) and entry.endswith(".db"):
-            paths.append(full)
+        if os.path.isfile(full) and not _is_ignored_elo_db_filename(entry):
+            _maybe_add(full)
         elif os.path.isdir(full):
             for name in sorted(os.listdir(full)):
-                if name.endswith(".db"):
+                if not _is_ignored_elo_db_filename(name):
                     sub_path = os.path.join(full, name)
                     if os.path.isfile(sub_path):
-                        paths.append(sub_path)
+                        _maybe_add(sub_path)
     return paths
 
 
@@ -340,21 +384,24 @@ def _safe_alter(cursor: sqlite3.Cursor, sql: str) -> None:
 # ---------------------------------------------------------------------------
 
 def get_language(guild_id: int) -> str:
-    with db_connection(guild_id) as (conn, cursor):
-        cursor.execute("SELECT language FROM settings WHERE guild_id=?", (guild_id,))
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
+        cursor.execute("SELECT language FROM settings WHERE guild_id=?", (cid,))
         result = cursor.fetchone()
         return result[0] if result else "en"
 
 
 def get_dev_mode(guild_id: int) -> bool:
-    with db_connection(guild_id) as (conn, cursor):
-        cursor.execute("SELECT dev_mode FROM settings WHERE guild_id=?", (guild_id,))
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
+        cursor.execute("SELECT dev_mode FROM settings WHERE guild_id=?", (cid,))
         row = cursor.fetchone()
         return bool(row and row[0])
 
 
 def set_dev_mode(guild_id: int, enabled: bool) -> None:
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             """
             INSERT INTO settings (guild_id, language, dev_mode)
@@ -365,7 +412,7 @@ def set_dev_mode(guild_id: int, enabled: bool) -> None:
             )
             ON CONFLICT(guild_id) DO UPDATE SET dev_mode = excluded.dev_mode
             """,
-            (guild_id, guild_id, 1 if enabled else 0),
+            (cid, cid, 1 if enabled else 0),
         )
         conn.commit()
 
@@ -597,8 +644,9 @@ def refresh_all_daily_streaks() -> tuple[int, int]:
 
 def get_max_month(guild_id: int) -> int | None:
     """Return the configured max month per season, or None if /months was never run."""
-    with db_connection(guild_id) as (conn, cursor):
-        cursor.execute("SELECT max_month FROM settings WHERE guild_id=?", (guild_id,))
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
+        cursor.execute("SELECT max_month FROM settings WHERE guild_id=?", (cid,))
         row = cursor.fetchone()
         return row[0] if row and row[0] is not None else None
 
@@ -612,9 +660,10 @@ def set_max_month(guild_id: int, max_month: int) -> None:
     retroactively make earlier seasons look like they had 5 months too -
     see max_month_for_season().
     """
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
-            "SELECT current_season FROM settings WHERE guild_id=?", (guild_id,)
+            "SELECT current_season FROM settings WHERE guild_id=?", (cid,)
         )
         row = cursor.fetchone()
         current_season = row[0] if row and row[0] is not None else 1
@@ -625,7 +674,7 @@ def set_max_month(guild_id: int, max_month: int) -> None:
             VALUES (?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET max_month = excluded.max_month
             """,
-            (guild_id, max_month),
+            (cid, max_month),
         )
         cursor.execute(
             """
@@ -633,7 +682,7 @@ def set_max_month(guild_id: int, max_month: int) -> None:
             VALUES (?, ?, ?)
             ON CONFLICT(guild_id, effective_season) DO UPDATE SET max_month = excluded.max_month
             """,
-            (guild_id, current_season, max_month),
+            (cid, current_season, max_month),
         )
         conn.commit()
 
@@ -644,11 +693,12 @@ def get_max_month_history(guild_id: int) -> list[tuple[int, int]]:
     ascending. The value recorded at a given effective_season applies to
     every season from then on, until the next recorded entry - see
     max_month_for_season()."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             "SELECT effective_season, max_month FROM season_max_month_history "
             "WHERE guild_id=? ORDER BY effective_season ASC",
-            (guild_id,),
+            (cid,),
         )
         return cursor.fetchall()
 
@@ -662,9 +712,10 @@ def max_month_for_season(guild_id: int, season: int) -> int | None:
     first recorded change, and to the plain current max_month if this
     server has no history at all (e.g. /months was never run).
     """
-    history = get_max_month_history(guild_id)
+    cid = _canonical_guild_id(guild_id)
+    history = get_max_month_history(cid)
     if not history:
-        return get_max_month(guild_id)
+        return get_max_month(cid)
 
     applicable = None
     for effective_season, max_month in history:
@@ -677,10 +728,11 @@ def max_month_for_season(guild_id: int, season: int) -> int | None:
 
 def get_season_month(guild_id: int) -> tuple[int, int]:
     """Return (current_season, current_month) for this server, defaulting to (1, 1)."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             "SELECT current_season, current_month FROM settings WHERE guild_id=?",
-            (guild_id,),
+            (cid,),
         )
         row = cursor.fetchone()
         if not row:
@@ -693,9 +745,10 @@ def get_season_month(guild_id: int) -> tuple[int, int]:
 def get_season_month_cursor(cursor, guild_id: int) -> tuple[int, int]:
     """Cursor-based variant of get_season_month(), for use inside an already
     open transaction (e.g. while reporting a match) to avoid nested connections."""
+    cid = _canonical_guild_id(guild_id)
     cursor.execute(
         "SELECT current_season, current_month FROM settings WHERE guild_id=?",
-        (guild_id,),
+        (cid,),
     )
     row = cursor.fetchone()
     if not row:
@@ -707,7 +760,8 @@ def get_season_month_cursor(cursor, guild_id: int) -> tuple[int, int]:
 
 def set_season_month(guild_id: int, season: int, month: int) -> None:
     """Directly set the current season/month for this server (used by /season)."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             """
             INSERT INTO settings (guild_id, current_season, current_month)
@@ -716,7 +770,7 @@ def set_season_month(guild_id: int, season: int, month: int) -> None:
                 current_season = excluded.current_season,
                 current_month = excluded.current_month
             """,
-            (guild_id, season, month),
+            (cid, season, month),
         )
         conn.commit()
 
@@ -729,9 +783,10 @@ def advance_season_month_cursor(cursor, guild_id: int) -> tuple[int, int, int, i
     (caller is responsible for committing). Returns
     (old_season, old_month, new_season, new_month).
     """
+    cid = _canonical_guild_id(guild_id)
     cursor.execute(
         "SELECT max_month, current_season, current_month FROM settings WHERE guild_id=?",
-        (guild_id,),
+        (cid,),
     )
     row = cursor.fetchone()
     max_month = row[0] if row and row[0] is not None else None
@@ -752,7 +807,7 @@ def advance_season_month_cursor(cursor, guild_id: int) -> tuple[int, int, int, i
             current_season = excluded.current_season,
             current_month = excluded.current_month
         """,
-        (guild_id, new_season, new_month),
+        (cid, new_season, new_month),
     )
     return old_season, old_month, new_season, new_month
 
@@ -919,23 +974,25 @@ def set_support_notify_message_id(guild_id: int, user_id: int, message_id: int |
 def get_decay_log_channel_id(guild_id: int) -> int | None:
     """Return the per-server channel where automatic monthly -decay change
     logs are posted, or None if -decay_setup was never run on this server."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
-            "SELECT decay_log_channel_id FROM settings WHERE guild_id=?", (guild_id,)
+            "SELECT decay_log_channel_id FROM settings WHERE guild_id=?", (cid,)
         )
         row = cursor.fetchone()
         return row[0] if row and row[0] is not None else None
 
 
 def set_decay_log_channel_id(guild_id: int, channel_id: int | None) -> None:
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             """
             INSERT INTO settings (guild_id, decay_log_channel_id)
             VALUES (?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET decay_log_channel_id = excluded.decay_log_channel_id
             """,
-            (guild_id, channel_id),
+            (cid, channel_id),
         )
         conn.commit()
 
@@ -948,21 +1005,23 @@ def set_decay_log_channel_id(guild_id: int, channel_id: int | None) -> None:
 # ---------------------------------------------------------------------------
 
 def get_nickname(guild_id: int) -> str | None:
-    with db_connection(guild_id) as (conn, cursor):
-        cursor.execute("SELECT nickname FROM settings WHERE guild_id=?", (guild_id,))
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
+        cursor.execute("SELECT nickname FROM settings WHERE guild_id=?", (cid,))
         row = cursor.fetchone()
         return row[0] if row and row[0] else None
 
 
 def set_nickname(guild_id: int, name: str) -> None:
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             """
             INSERT INTO settings (guild_id, nickname)
             VALUES (?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET nickname = excluded.nickname
             """,
-            (guild_id, name),
+            (cid, name),
         )
         conn.commit()
 
@@ -974,25 +1033,17 @@ def set_nickname(guild_id: int, name: str) -> None:
 # ---------------------------------------------------------------------------
 
 def list_all_guild_ids() -> list[int]:
-    """Return every guild ID discovered under DB_FOLDER (both the
-    ``databases/<guild_id>.db`` / ``databases/c_<guild_id>.db`` layout and
-    the ``databases/<guild_id>/*.db`` subfolder layout), based on
-    list_all_db_paths()'s file discovery.
+    """Return every standalone/primary guild ID discovered under DB_FOLDER.
 
-    Used by the automatic monthly -decay task to walk every known guild
-    database without needing to resolve each one through a live guild_id.
+    Excludes ``server_control.db``, counting DBs (``c_*.db``), and any guild ID
+    currently linked as a secondary server so monthly decay never runs twice
+    against a Primary server's database.
     """
+    from db.server_control_db import is_linked_secondary
+
     guild_ids: set[int] = set()
     for path in list_all_db_paths():
-        # The guild id is either the containing subfolder's name
-        # (databases/<guild_id>/x.db) or the leading digits of the file
-        # name itself (databases/<guild_id>.db / databases/c_<guild_id>.db).
-        parent = os.path.basename(os.path.dirname(path))
-        if parent.isdigit():
-            guild_ids.add(int(parent))
-            continue
-        filename = os.path.basename(path)
-        match = re.match(r"^(?:c_)?(\d+)", filename)
-        if match:
-            guild_ids.add(int(match.group(1)))
+        gid = _extract_guild_id_from_db_path(path)
+        if gid is not None and not is_linked_secondary(gid):
+            guild_ids.add(gid)
     return sorted(guild_ids)

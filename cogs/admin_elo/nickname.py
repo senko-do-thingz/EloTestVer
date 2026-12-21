@@ -16,7 +16,7 @@ import discord
 from discord.ext import commands
 
 from db.elo_db import get_nickname, set_nickname
-from utils import is_admin
+from utils import is_primary_admin, is_special_check_error
 from utils.logger import bot_log
 from utils.private_guard import (
     can_target_guild,
@@ -54,11 +54,25 @@ class AdminEloNicknameCog(commands.Cog, name="AdminEloNickname"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
+    async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
+        if is_special_check_error(error):
+            return
+        if isinstance(error, commands.CheckFailure):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Permission Denied",
+                    description="You do not have permission to use this admin command.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        raise error
+
     @commands.command(
         name="nickname",
         help="Set this server's nickname, used for -get_lb/-sum_lb/-decay file names (admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def nickname(
         self, ctx: commands.Context, *, args: str
     ) -> None:

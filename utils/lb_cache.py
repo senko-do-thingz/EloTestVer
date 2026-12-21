@@ -48,37 +48,46 @@ LB_TITLE_PREFIX = "Leaderboard - "
 # Public API
 # ---------------------------------------------------------------------------
 
+def _canonical(guild_id: int) -> int:
+    from db.server_control_db import resolve_canonical_guild_id
+
+    return resolve_canonical_guild_id(int(guild_id))
+
+
 def get(guild_id: int, category: str, page: int) -> bytes | None:
     """Return PNG bytes from the cache, or None if not present."""
-    result = _cache.get((guild_id, category, page))
+    cid = _canonical(guild_id)
+    result = _cache.get((cid, category, page))
     if result is not None:
         logger.debug(
             "LB cache HIT  guild=%s category=%s page=%d  (%d bytes)",
-            guild_id, category, page, len(result),
+            cid, category, page, len(result),
         )
     else:
         logger.debug(
             "LB cache MISS guild=%s category=%s page=%d",
-            guild_id, category, page,
+            cid, category, page,
         )
     return result
 
 
 def put(guild_id: int, category: str, page: int, png_bytes: bytes) -> None:
     """Store PNG bytes in the cache."""
-    _cache[(guild_id, category, page)] = png_bytes
+    cid = _canonical(guild_id)
+    _cache[(cid, category, page)] = png_bytes
     logger.debug(
         "LB cache STORE guild=%s category=%s page=%d  (%d bytes)",
-        guild_id, category, page, len(png_bytes),
+        cid, category, page, len(png_bytes),
     )
 
 
 def invalidate(guild_id: int) -> None:
     """Clear the entire cache for a guild (call this after every Elo change)."""
-    keys = [k for k in _cache if k[0] == guild_id]
+    cid = _canonical(guild_id)
+    keys = [k for k in _cache if k[0] == cid]
     for k in keys:
         del _cache[k]
-    logger.debug("LB cache invalidated for guild %s (%d entries removed)", guild_id, len(keys))
+    logger.debug("LB cache invalidated for guild %s (%d entries removed)", cid, len(keys))
 
 
 def invalidate_all() -> None:
@@ -98,17 +107,19 @@ def schedule_rebuild(bot: "discord.ext.commands.Bot", guild_id: int) -> None:
     Cancels the previous rebuild task if it's still running (avoids a race
     condition when several matches are reported back-to-back).
     """
-    old = _rebuild_tasks.get(guild_id)
+    cid = _canonical(guild_id)
+    old = _rebuild_tasks.get(cid)
     if old and not old.done():
-        logger.debug("LB cache rebuild CANCELLED (old task) for guild %s - new rebuild scheduled", guild_id)
+        logger.debug("LB cache rebuild CANCELLED (old task) for guild %s - new rebuild scheduled", cid)
         old.cancel()
-    logger.debug("LB cache rebuild SCHEDULED for guild %s", guild_id)
-    task = asyncio.create_task(_rebuild_guild(bot, guild_id))
-    _rebuild_tasks[guild_id] = task
+    logger.debug("LB cache rebuild SCHEDULED for guild %s", cid)
+    task = asyncio.create_task(_rebuild_guild(bot, cid))
+    _rebuild_tasks[cid] = task
 
 
 async def _rebuild_guild(bot: "discord.ext.commands.Bot", guild_id: int) -> None:
     """Re-render all pages of every category for the guild."""
+    guild_id = _canonical(guild_id)
     try:
         from db.elo_db import db_connection
         from utils.rendering import render_leaderboard_image

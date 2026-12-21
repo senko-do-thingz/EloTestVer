@@ -1,7 +1,7 @@
 import discord
 from discord.ext import commands
 
-from utils import PRIVATE_GUILD_ID, is_admin
+from utils import PRIVATE_GUILD_ID, is_admin, is_special_check_error
 
 
 class AdminCog(commands.Cog):
@@ -9,6 +9,8 @@ class AdminCog(commands.Cog):
         self.bot = bot
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception):
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(
                 embed=discord.Embed(

@@ -20,7 +20,8 @@ from db.match_history_db import (
     next_match_id,
     trim_match_history,
 )
-from utils import calculate_elo_detailed, is_admin, is_admin_interaction, sync_league_roles
+from db.server_control_db import resolve_canonical_guild_id
+from utils import calculate_elo_detailed, is_admin, is_admin_interaction, is_special_check_error, send_special_check_error, sync_league_roles, sync_league_roles_for_group
 from utils.lb_cache import invalidate as lb_cache_invalidate, schedule_rebuild as lb_cache_rebuild
 from config import YES_EMOJI, NO_EMOJI
 from utils.score_parsing import parse_combined_score
@@ -41,14 +42,16 @@ class ReportingCog(commands.Cog):
     # ------------------------------------------------------------------
 
     def _acquire_pending_report_lock(self, guild_id: int, player_ids: set[int]) -> bool:
-        guild_set = self.pending_report_players.setdefault(guild_id, set())
+        cid = resolve_canonical_guild_id(guild_id)
+        guild_set = self.pending_report_players.setdefault(cid, set())
         if any(pid in guild_set for pid in player_ids):
             return False
         guild_set.update(player_ids)
         return True
 
     def _release_pending_report_lock(self, guild_id: int, player_ids: set[int]) -> None:
-        guild_set = self.pending_report_players.get(guild_id)
+        cid = resolve_canonical_guild_id(guild_id)
+        guild_set = self.pending_report_players.get(cid)
         if guild_set:
             guild_set.difference_update(player_ids)
 
@@ -444,8 +447,27 @@ class ReportingCog(commands.Cog):
             lb_cache_invalidate(ctx.guild.id)
             lb_cache_rebuild(self.bot, ctx.guild.id)
 
-            # Only sync the 2 relevant players, don't scan the whole guild
-            await sync_league_roles(ctx.guild, player_ids=[winner.id, loser.id])
+            # Sync roles across all active group servers & announce once in reporting server
+            await sync_league_roles_for_group(
+                self.bot,
+                ctx.guild,
+                player_transitions={
+                    winner.id: (
+                        winner_elo,
+                        winner_wins + winner_losses,
+                        new_winner_elo,
+                        winner_wins + winner_losses + total_games,
+                        winner_name,
+                    ),
+                    loser.id: (
+                        loser_elo,
+                        loser_wins + loser_losses,
+                        new_loser_elo,
+                        loser_wins + loser_losses + total_games,
+                        loser_name,
+                    ),
+                },
+            )
 
             await self._remove_bot_reactions(message)
             await message.edit(embed=discord.Embed(
@@ -717,7 +739,26 @@ class ReportingCog(commands.Cog):
             lb_cache_invalidate(ctx.guild.id)
             lb_cache_rebuild(self.bot, ctx.guild.id)
 
-            await sync_league_roles(ctx.guild, player_ids=[winner.id, loser.id])
+            await sync_league_roles_for_group(
+                self.bot,
+                ctx.guild,
+                player_transitions={
+                    winner.id: (
+                        winner_elo,
+                        winner_wins + winner_losses,
+                        new_winner_elo,
+                        winner_wins + winner_losses + total_games,
+                        winner_name,
+                    ),
+                    loser.id: (
+                        loser_elo,
+                        loser_wins + loser_losses,
+                        new_loser_elo,
+                        loser_wins + loser_losses + total_games,
+                        loser_name,
+                    ),
+                },
+            )
 
             await self._remove_bot_reactions(message)
             await message.edit(embed=discord.Embed(
@@ -808,6 +849,8 @@ class ReportingCog(commands.Cog):
 
     @ad_rp.error
     async def ad_rp_error(self, ctx: commands.Context, error):
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(embed=discord.Embed(
                 title="Permission Denied",
@@ -831,6 +874,8 @@ class ReportingCog(commands.Cog):
         unanswered and Discord shows "The application did not respond"
         instead of a proper permission-denied message.
         """
+        if await send_special_check_error(interaction, error):
+            return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(
                 title="Permission Denied",

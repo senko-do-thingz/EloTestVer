@@ -19,6 +19,7 @@ Tài liệu có ba ngôn ngữ: tiếng Anh, tiếng Việt và tiếng Nhật. 
 - Bảng xếp hạng theo mùa, lưu trữ từng tháng và tổng kết cả mùa
 - Decay hàng tháng tự động, sao lưu database, chuyển mùa và xóa đăng ký khi kết thúc mùa
 - Quản lý League và role trên Discord
+- Bật/tắt bot theo từng server (`/start`, `/shutdown`), kiểm tra sẵn sàng (`/botstate`) và liên kết nhóm server (Primary + Linked Server Groups)
 - Counting, hỗ trợ tin nhắn riêng và công cụ dành cho quản trị viên
 
 ## Yêu cầu hệ thống
@@ -61,7 +62,7 @@ Tài liệu có ba ngôn ngữ: tiếng Anh, tiếng Việt và tiếng Nhật. 
 
    Không commit token hoặc file `.env` lên GitHub. File `config.py` sẽ đọc token từ biến môi trường. Có thể đặt `IS_PRODUCTION=true` để sử dụng cấu hình reaction cho môi trường production và tùy chỉnh `YES_EMOJI`, `NO_EMOJI` nếu cần.
 
-5. Trong Discord Developer Portal, bật Message Content intent để bot nhận lệnh có tiền tố. Cấp quyền gửi tin nhắn, embed, reaction và quyền quản lý role nếu sử dụng chức năng League.
+5. Trong Discord Developer Portal, bật cả Message Content intent và Server Members intent. Cấp quyền gửi tin nhắn, embed, reaction và quyền quản lý role nếu sử dụng chức năng League hoặc Server Groups.
 6. Khởi chạy bot:
 
    ~~~bash
@@ -106,6 +107,9 @@ Các lệnh quản trị thường yêu cầu role `Elo Bot Manager`, trừ khi 
 | Chọn mùa và tháng hiện tại | `/season` | Cập nhật vị trí mùa |
 | Kiểm tra hoặc chạy Decay | `-decay` | Chỉnh sửa thủ công cần dev mode và xác nhận |
 | Cấu hình kênh log Decay | `-decay_setup` | Đặt hoặc xóa kênh log |
+| Bật / tắt bot trên server | `/start`, `/shutdown` | Server mới mặc định ở trạng thái tắt |
+| Kiểm tra trạng thái cấu hình | `/botstate` hoặc `-botstate` | Danh sách kiểm tra sẵn sàng cho admin |
+| Quản lý nhóm server | `-group_create`, `-group_join`, `-group_info`, `-group_leave`, `-group_kick`, `-group_disband` | Dùng chung database Elo của server Primary và đồng bộ League role |
 
 Ngoài ra còn có các lệnh về quản lý League, support, moderation và các lệnh riêng của server quản trị. Những lệnh nội bộ không dành cho người dùng thông thường.
 

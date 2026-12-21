@@ -1,0 +1,265 @@
+"""Tests for Task 02: /start, /shutdown, execution gate, counting gate, -info, and -botstate."""
+from __future__ import annotations
+
+import asyncio
+import os
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import discord
+import pytest
+
+from config import PRIVATE_GUILD_ID
+import db.elo_db as elo_db
+import db.server_control_db as scdb
+import elobot
+from cogs.counting import Counting
+from cogs.help import HelpCog, build_overview_embed
+from cogs.server_control import ServerControlCog
+from utils.guards import (
+    ServerInactiveAppError,
+    ServerInactiveError,
+    check_guild_active_for_command,
+    is_special_check_error,
+    send_special_check_error,
+)
+
+
+def run(coro):
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    return loop.run_until_complete(coro)
+
+
+@pytest.fixture
+def isolated_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(elo_db, "DB_FOLDER", str(tmp_path))
+    monkeypatch.setattr(elo_db, "_migrated_dbs", set())
+    monkeypatch.setattr(scdb, "_migrated_control_dbs", set())
+    return tmp_path
+
+
+def _make_role(role_id: int, name: str, position: int = 1):
+    r = SimpleNamespace(id=role_id, name=name, mention=f"<@&{role_id}>", position=position)
+    # Support >= comparison used for role hierarchy checks
+    class _Role:
+        def __init__(self, rid, nm, pos):
+            self.id = rid
+            self.name = nm
+            self.mention = f"<@&{rid}>"
+            self.position = pos
+
+        def __ge__(self, other):
+            return self.position >= other.position
+
+        def __lt__(self, other):
+            return self.position < other.position
+
+    return _Role(role_id, name, position)
+
+
+def _make_guild(guild_id: int, name: str = "Test Guild", *, manage_roles: bool = True, roles=None, channels=None):
+    perms = SimpleNamespace(
+        view_channel=True,
+        send_messages=True,
+        embed_links=True,
+        attach_files=True,
+        add_reactions=True,
+        manage_roles=manage_roles,
+    )
+    top_role = _make_role(99999, "EloBot", position=100)
+    me = SimpleNamespace(guild_permissions=perms, top_role=top_role)
+    channel_map = {c.id: c for c in (channels or [])}
+    return SimpleNamespace(
+        id=guild_id,
+        name=name,
+        me=me,
+        roles=list(roles or []),
+        get_channel=lambda cid: channel_map.get(cid),
+    )
+
+
+def _make_ctx(guild, *, is_manager: bool = True, cmd_name: str = "stats"):
+    roles = [SimpleNamespace(name="Elo Bot Manager")] if is_manager else []
+    author = SimpleNamespace(id=42, mention="<@42>", roles=roles)
+    sent = []
+
+    async def _send(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    ctx = SimpleNamespace(
+        guild=guild,
+        author=author,
+        command=SimpleNamespace(name=cmd_name, root_parent=None),
+        send=_send,
+        sent=sent,
+    )
+    return ctx
+
+
+def test_execution_gate_allows_dm_private_exempt_and_active(isolated_env):
+    # DM always allowed (e.g. /msg)
+    assert check_guild_active_for_command(None, "msg") is True
+    # Private guild always allowed
+    assert check_guild_active_for_command(PRIVATE_GUILD_ID, "stats") is True
+
+    # New guild is shut down by default
+    assert check_guild_active_for_command(555, "stats") is False
+    assert check_guild_active_for_command(555, "report") is False
+
+    # Exempt commands allowed while shut down (including setup group commands)
+    for cmd in ("start", "shutdown", "info", "botstate", "help", "adhelp", "group_join", "group_info", "group_leave"):
+        assert check_guild_active_for_command(555, cmd) is True
+
+    # After activation, regular commands are allowed
+    scdb.set_server_active(555, True, updated_by=42)
+    assert check_guild_active_for_command(555, "stats") is True
+
+
+def test_start_and_shutdown_commands_and_no_phantom_db(isolated_env, monkeypatch):
+    bot = SimpleNamespace(
+        user=SimpleNamespace(id=1, display_avatar=SimpleNamespace(url="https://example.com/a.png")),
+        commands=[],
+        tree=SimpleNamespace(get_commands=lambda: []),
+        get_guild=lambda gid: None,
+    )
+    monkeypatch.setattr("cogs.server_control.bot_log", AsyncMock())
+
+    sc_cog = ServerControlCog(bot)
+    help_cog = HelpCog(bot)
+    guild = _make_guild(777, "Brand New Server")
+
+    # on_guild_join records explicit shutdown
+    run(sc_cog.on_guild_join(guild))
+    assert scdb.is_server_active(777) is False
+
+    # -info and -botstate while shut down must NOT create databases/777.db
+    info_ctx = _make_ctx(guild, is_manager=False, cmd_name="info")
+    run(help_cog.info.callback(help_cog, info_ctx))
+    assert not elo_db.db_exists(777)
+    info_embed = info_ctx.sent[0][1]["embed"]
+    fields = {f.name: f.value for f in info_embed.fields}
+    assert fields["Bot Status"] == "Shut down"
+    assert fields["Season"] == "Not initialized yet"
+
+    bs_ctx = _make_ctx(guild, is_manager=True, cmd_name="botstate")
+    run(sc_cog.botstate.callback(sc_cog, bs_ctx))
+    assert not elo_db.db_exists(777)
+    bs_embed = bs_ctx.sent[0][1]["embed"]
+    bs_fields = {f.name: f.value for f in bs_embed.fields}
+    assert bs_fields["Bot State"] == "Shut down"
+    assert "Action Needed" in bs_fields["Verdict"]
+
+    # -help shows shutdown banner while inactive
+    help_embed = build_overview_embed(777)
+    assert "shut down" in help_embed.description.lower()
+
+    # /start activates server
+    start_ctx = _make_ctx(guild, is_manager=True, cmd_name="start")
+    run(sc_cog.start.callback(sc_cog, start_ctx))
+    assert scdb.is_server_active(777) is True
+    assert "shut down" not in build_overview_embed(777).description.lower()
+
+    # /shutdown deactivates server
+    shut_ctx = _make_ctx(guild, is_manager=True, cmd_name="shutdown")
+    run(sc_cog.shutdown.callback(sc_cog, shut_ctx))
+    assert scdb.is_server_active(777) is False
+
+
+def test_botstate_linked_server_does_not_demand_primary_only_settings(isolated_env):
+    primary_id = 100
+    linked_id = 200
+    scdb.create_group(primary_id, "Alpha", 9001)
+    scdb.link_guild_to_group(linked_id, primary_id)
+    scdb.set_server_active(linked_id, True)
+    scdb.set_server_active(primary_id, True)
+
+    # Create Primary DB with season & 1 league
+    elo_db.set_max_month(primary_id, 3)
+    elo_db.set_season_month(primary_id, 2, 1)
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) "
+            "VALUES ('Gold', 500, 600, 'l', 'h', 1111, 1)"
+        )
+        conn.commit()
+
+    # Map Gold role & local announce on linked server
+    scdb.upsert_server_league_role(linked_id, "Gold", 2222, created_by_bot=True)
+    scdb.add_local_announce_channel_id(linked_id, 888)
+
+    announce_ch = SimpleNamespace(id=888, mention="<#888>")
+    gold_role = _make_role(2222, "Gold", position=10)
+    linked_guild = _make_guild(linked_id, "Secondary Guild", roles=[gold_role], channels=[announce_ch])
+    primary_guild = _make_guild(primary_id, "Primary Guild")
+
+    bot = SimpleNamespace(get_guild=lambda gid: {primary_id: primary_guild, linked_id: linked_guild}.get(gid))
+    cog = ServerControlCog(bot)
+    embed = cog.build_botstate_embed(linked_guild)
+    fields = {f.name: f.value for f in embed.fields}
+
+    assert "Managed by Primary" in fields["Monthly Decay Log Channel"]
+    assert "Managed by Primary" in fields["Server Nickname"]
+    assert "1/1 league role(s) mapped" in fields["Leagues & Roles"]
+    assert "All Set" in fields["Verdict"]
+
+
+def test_counting_listener_ignores_messages_when_shut_down(isolated_env):
+    counting = Counting(bot=SimpleNamespace(guilds=[]))
+    counting.loaded_guilds.add(303)
+    counting.counting_channels[999] = {"current": 1, "last_user": None}
+
+    msg = SimpleNamespace(
+        author=SimpleNamespace(id=50, bot=False, mention="<@50>"),
+        guild=SimpleNamespace(id=303),
+        channel=SimpleNamespace(id=999, send=AsyncMock()),
+        content="1",
+        add_reaction=AsyncMock(),
+        reply=AsyncMock(),
+    )
+    # Server 303 is shut down -> listener must ignore message
+    run(counting.on_message(msg))
+    msg.add_reaction.assert_not_called()
+    assert counting.counting_channels[999]["current"] == 1
+
+
+def test_global_prefix_check_and_cog_error_handler_produce_single_embed(isolated_env):
+    guild = _make_guild(404, "Inactive Server")
+    ctx = _make_ctx(guild, is_manager=False, cmd_name="stats")
+
+    # Global check raises ServerInactiveError
+    with pytest.raises(ServerInactiveError):
+        run(elobot._global_server_active_check(ctx))
+
+    err = ServerInactiveError(404)
+    assert is_special_check_error(err) is True
+
+    # HelpCog.cog_command_error must ignore it (no "Permission Denied" sent)
+    help_cog = HelpCog(bot=SimpleNamespace())
+    run(help_cog.cog_command_error(ctx, err))
+    assert len(ctx.sent) == 0
+
+    # Central on_command_error sends exactly ONE shutdown embed
+    run(elobot.on_command_error(ctx, err))
+    assert len(ctx.sent) == 1
+    assert ctx.sent[0][1]["embed"].title == "Bot Is Shut Down"
+
+
+def test_one_time_startup_seeding_ignores_new_servers_on_restart(isolated_env):
+    # Pre-existing Elo DB for guild 1001
+    with elo_db.db_connection(1001) as (conn, _c):
+        conn.commit()
+
+    seeded = elobot.seed_existing_elo_servers_on_startup()
+    assert seeded == 1
+    assert scdb.is_server_active(1001) is True
+
+    # New server 2002 joins and even gets a DB later; restart must NOT activate it
+    scdb.ensure_server_state_row(2002, default_active=False)
+    with elo_db.db_connection(2002) as (conn, _c):
+        conn.commit()
+    assert elobot.seed_existing_elo_servers_on_startup() == 0
+    assert scdb.is_server_active(2002) is False

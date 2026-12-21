@@ -6,7 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import get_leagues, is_admin
+from utils import get_leagues_for_guild, is_admin
 from utils.private_guard import can_target_guild, send_cross_server_denied
 
 from .base import RolesBaseCog
@@ -50,7 +50,7 @@ class RolesViewCog(RolesBaseCog):
             target_guild = resolved
             q = tokens[1].strip() if len(tokens) > 1 else ""
 
-        leagues = get_leagues(target_guild.id)
+        leagues = get_leagues_for_guild(target_guild.id)
         if not leagues:
             label = (
                 f" (server `{target_guild.id}`)"
@@ -165,7 +165,7 @@ class RolesViewCog(RolesBaseCog):
                 return
             target_guild = resolved
 
-        leagues = get_leagues(target_guild.id)
+        leagues = get_leagues_for_guild(target_guild.id)
         if not leagues:
             await ctx.send(
                 embed=discord.Embed(

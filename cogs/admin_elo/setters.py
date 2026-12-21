@@ -16,7 +16,7 @@ from discord.ext import commands
 
 from config import NO_EMOJI, YES_EMOJI
 from db.elo_db import db_connection
-from utils import is_admin, sync_league_roles
+from utils import is_admin, sync_league_roles, sync_league_roles_for_group
 from utils.guards import parse_user_id
 from utils.lb_cache import (
     invalidate as lb_cache_invalidate,
@@ -107,13 +107,37 @@ class AdminEloSettersCog(AdminEloBaseCog):
             if str(reaction.emoji) == YES_EMOJI:
                 with db_connection(ctx.guild.id) as (conn, cursor):
                     cursor.execute(
+                        "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                        (str(user_id),),
+                    )
+                    before = cursor.fetchone() or (500, 0, 0)
+                    old_elo, old_w, old_l = int(before[0]), int(before[1]), int(before[2])
+                    cursor.execute(
                         f"UPDATE players SET {column}=? WHERE id=?",
                         (value, str(user_id)),
                     )
+                    cursor.execute(
+                        "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                        (str(user_id),),
+                    )
+                    after = cursor.fetchone() or (old_elo, old_w, old_l)
+                    new_elo, new_w, new_l = int(after[0]), int(after[1]), int(after[2])
                     conn.commit()
                 lb_cache_invalidate(ctx.guild.id)
                 lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild)
+                await sync_league_roles_for_group(
+                    self.bot,
+                    ctx.guild,
+                    player_transitions={
+                        int(user_id): (
+                            old_elo,
+                            old_w + old_l,
+                            new_elo,
+                            new_w + new_l,
+                            player_name,
+                        )
+                    },
+                )
                 result_embed = discord.Embed(
                     title=updated_title,
                     description=updated_desc,
@@ -356,6 +380,12 @@ class AdminEloSettersCog(AdminEloBaseCog):
             if str(reaction.emoji) == YES_EMOJI:
                 with db_connection(ctx.guild.id) as (conn, cursor):
                     cursor.execute(
+                        "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                        (str(user_id),),
+                    )
+                    before = cursor.fetchone() or (500, 0, 0)
+                    old_elo, old_w, old_l = int(before[0]), int(before[1]), int(before[2])
+                    cursor.execute(
                         "UPDATE players SET elo=?, games_won=?, games_lost=?, "
                         "games_played_this_month=? WHERE id=?",
                         (elo, games_won, games_lost, games_played, str(user_id)),
@@ -363,7 +393,19 @@ class AdminEloSettersCog(AdminEloBaseCog):
                     conn.commit()
                 lb_cache_invalidate(ctx.guild.id)
                 lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild)
+                await sync_league_roles_for_group(
+                    self.bot,
+                    ctx.guild,
+                    player_transitions={
+                        int(user_id): (
+                            old_elo,
+                            old_w + old_l,
+                            int(elo),
+                            int(games_won) + int(games_lost),
+                            player_name,
+                        )
+                    },
+                )
                 result_embed = discord.Embed(
                     title="Stats Updated",
                     description=(

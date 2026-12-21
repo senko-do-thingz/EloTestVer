@@ -400,7 +400,7 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
 
         leagues = get_leagues(ctx.guild.id)
         league_line = format_league_stat_line(
-            leagues, elo, games_won, games_lost, cursor
+            leagues, elo, games_won, games_lost, cursor, guild_id=ctx.guild.id
         )
         if total_games <= 0:
             elo_line = "🔥 Elo: -"

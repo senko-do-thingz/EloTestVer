@@ -7,6 +7,7 @@ from db import (
     counting_db,
     increment_counting_stat,
     get_counting_leaderboard,
+    is_server_active,
     reset_counting_stats,
 )
 from utils import is_admin
@@ -283,6 +284,8 @@ class Counting(commands.Cog):
             return
 
         guild_id = message.guild.id
+        if not is_server_active(guild_id):
+            return
         self.ensure_guild_state_loaded(guild_id)
 
         if message.channel.id not in self.counting_channels:

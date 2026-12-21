@@ -117,8 +117,13 @@ LB_ARCHIVE_FILES = {
 
 
 def get_lb_root(guild_id: int | str) -> str:
-    """Resolve lb/<guild_id>/ or an existing lb/<guild_id>_<note>/ folder."""
-    guild_id_str = str(guild_id)
+    """Resolve lb/<canonical_guild_id>/ or an existing lb/<canonical_guild_id>_<note>/ folder."""
+    try:
+        from db.server_control_db import resolve_canonical_guild_id
+
+        guild_id_str = str(resolve_canonical_guild_id(int(guild_id)))
+    except (TypeError, ValueError):
+        guild_id_str = str(guild_id)
     direct = os.path.join("lb", guild_id_str)
     if os.path.isdir(direct):
         return direct

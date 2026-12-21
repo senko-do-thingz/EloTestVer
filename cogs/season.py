@@ -12,7 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from db.elo_db import get_max_month, set_max_month, set_season_month
-from utils import is_admin_interaction
+from utils import is_primary_admin_interaction, send_special_check_error
 
 
 class SeasonCog(commands.Cog):
@@ -26,6 +26,8 @@ class SeasonCog(commands.Cog):
         (used on /months and /season) is never caught, so the interaction is
         left unanswered and Discord shows "The application did not respond"
         instead of a proper permission-denied message."""
+        if await send_special_check_error(interaction, error):
+            return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(
                 title="Permission Denied",
@@ -54,7 +56,7 @@ class SeasonCog(commands.Cog):
         )
     )
     @app_commands.guild_only()
-    @app_commands.check(is_admin_interaction)
+    @app_commands.check(is_primary_admin_interaction)
     async def months(
         self,
         interaction: discord.Interaction,
@@ -85,7 +87,7 @@ class SeasonCog(commands.Cog):
         month="Month number within the season",
     )
     @app_commands.guild_only()
-    @app_commands.check(is_admin_interaction)
+    @app_commands.check(is_primary_admin_interaction)
     async def season(
         self,
         interaction: discord.Interaction,

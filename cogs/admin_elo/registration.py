@@ -42,12 +42,13 @@ from discord.ext import commands
 
 from config import YES_EMOJI, NO_EMOJI
 from db.elo_db import db_connection
-from utils import is_admin
+from db.server_control_db import get_group_guild_ids, is_server_active
+from utils import is_primary_admin
 from utils.lb_cache import (
     invalidate as lb_cache_invalidate,
     schedule_rebuild as lb_cache_rebuild,
 )
-from utils.league import get_leagues
+from utils.league import get_leagues, get_leagues_for_guild
 
 from .base import AdminEloBaseCog
 
@@ -76,8 +77,8 @@ class ClearRegistrationsResult(NamedTuple):
 
 
 def _league_role_ids(guild_id: int) -> set[int]:
-    """Return every role_id configured on any league for guild_id."""
-    leagues = get_leagues(guild_id)
+    """Return every role_id configured on any league for the physical guild_id."""
+    leagues = get_leagues_for_guild(guild_id)
     return {
         role_id
         for (_name, _min_elo, _max_elo, _min_kind, _max_kind, role_id, _discovered)
@@ -89,72 +90,78 @@ def _league_role_ids(guild_id: int) -> set[int]:
 async def _remove_league_roles_in_leaderboard_order(
     bot: commands.Bot, guild_id: int
 ) -> RoleRemovalSummary:
-    """Strip every league role from every registered member, one member at
-    a time in leaderboard order (Elo descending), pausing briefly between
-    members to avoid overloading the Discord API.
+    """Strip every league role from every registered member across all active
+    servers in the group, one member at a time in leaderboard order (Elo
+    descending), pausing briefly between members to avoid rate limits.
 
     Must be called before the players table is wiped, since it reads the
     player list (and their Elo order) straight from the DB.
     """
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return RoleRemovalSummary(0, 0, 0)
-
-    league_role_ids = _league_role_ids(guild_id)
-    if not league_role_ids:
-        return RoleRemovalSummary(0, 0, 0)
-
-    role_by_id = {r.id: r for r in guild.roles}
-    league_roles = [role_by_id[rid] for rid in league_role_ids if rid in role_by_id]
-    if not league_roles:
-        return RoleRemovalSummary(0, 0, 0)
-
     with db_connection(guild_id) as (_conn, cursor):
         cursor.execute("SELECT id FROM players ORDER BY elo DESC")
         player_ids = [row[0] for row in cursor.fetchall()]
 
+    if not player_ids:
+        return RoleRemovalSummary(0, 0, 0)
+
+    group_gids = get_group_guild_ids(guild_id)
     removed = 0
     failed = 0
     not_found = 0
 
-    for player_id_raw in player_ids:
-        try:
-            user_id = int(player_id_raw)
-        except (TypeError, ValueError):
-            not_found += 1
+    for target_gid in group_gids:
+        # Always process the calling guild; skip shut-down linked servers
+        if target_gid != guild_id and not is_server_active(target_gid):
+            continue
+        guild = bot.get_guild(target_gid) if bot is not None else None
+        if guild is None:
             continue
 
-        member = guild.get_member(user_id)
-        if member is None:
+        league_role_ids = _league_role_ids(target_gid)
+        if not league_role_ids:
+            continue
+
+        role_by_id = {r.id: r for r in guild.roles}
+        league_roles = [role_by_id[rid] for rid in league_role_ids if rid in role_by_id]
+        if not league_roles:
+            continue
+
+        for player_id_raw in player_ids:
             try:
-                member = await guild.fetch_member(user_id)
-            except discord.NotFound:
+                user_id = int(player_id_raw)
+            except (TypeError, ValueError):
                 not_found += 1
                 continue
-            except discord.HTTPException:
-                failed += 1
-                await asyncio.sleep(_ROLE_REMOVAL_DELAY)
+
+            member = guild.get_member(user_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(user_id)
+                except discord.NotFound:
+                    not_found += 1
+                    continue
+                except discord.HTTPException:
+                    failed += 1
+                    await asyncio.sleep(_ROLE_REMOVAL_DELAY)
+                    continue
+
+            to_remove = [r for r in league_roles if r in member.roles]
+            if not to_remove:
                 continue
 
-        to_remove = [r for r in league_roles if r in member.roles]
-        if not to_remove:
-            # Nothing to strip for this member - no API call needed, so no
-            # delay either, just move on to the next one in the ranking.
-            continue
+            try:
+                await member.remove_roles(
+                    *to_remove, reason="c_reg: clear all registrations"
+                )
+                removed += 1
+            except discord.HTTPException:
+                logger.exception(
+                    "Failed to remove league role(s) from member %s during c_reg",
+                    user_id,
+                )
+                failed += 1
 
-        try:
-            await member.remove_roles(
-                *to_remove, reason="c_reg: clear all registrations"
-            )
-            removed += 1
-        except discord.HTTPException:
-            logger.exception(
-                "Failed to remove league role(s) from member %s during c_reg",
-                user_id,
-            )
-            failed += 1
-
-        await asyncio.sleep(_ROLE_REMOVAL_DELAY)
+            await asyncio.sleep(_ROLE_REMOVAL_DELAY)
 
     return RoleRemovalSummary(removed, failed, not_found)
 
@@ -201,7 +208,7 @@ class AdminEloRegistrationCog(AdminEloBaseCog):
         name="c_reg",
         help="Clear all registered player data (admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def c_reg(self, ctx: commands.Context) -> None:
         with db_connection(ctx.guild.id) as (_conn, cursor):
             cursor.execute("SELECT COUNT(*) FROM players")
