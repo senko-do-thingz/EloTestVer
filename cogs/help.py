@@ -119,7 +119,7 @@ def _general_commands_list(guild_id: int) -> list[tuple[str, str]]:
                 ("-st <server_id> <player_id>", "View a player's stats in another server."),
                 ("-log [<channel> | off]", "Set or clear the bot log channel."),
                 ("-hpbd <@user> <server_id>", "Send a birthday message in another server."),
-                ("-status", "Show internal bot/process status."),
+                ("-status / -servers", "Show internal bot/process status / List all servers the bot is currently in."),
                 (
                     "-support [<channel> | off]",
                     "Set or clear the channel /msg relays DM messages into.",

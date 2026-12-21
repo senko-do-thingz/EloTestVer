@@ -747,6 +747,17 @@ _register_many(
         is_slash=False,
     ),
     _cmd(
+        "servers",
+        description="List all servers the bot is currently in, with server ID and member count (private/management guild only).",
+        syntax="-servers",
+        slash_syntax="Not available as a slash command.",
+        permission="Everyone (private guild only)",
+        examples=("-servers",),
+        admin=True,
+        private=True,
+        is_slash=False,
+    ),
+    _cmd(
         "ban_msg",
         description="Ban a user from using /msg, with an optional reason (private/management guild only).",
         syntax="-ban_msg <discord_id> [reason]",
