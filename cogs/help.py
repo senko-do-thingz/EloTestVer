@@ -347,34 +347,22 @@ class HelpCog(commands.Cog):
                 "Assign this server's nickname, used for -get_lb/-sum_lb/-decay file names.",
             ),
             ("-reset_e", "Set **Elo** for all players to 500."),
-            ("-set_e <@player> <elo> / /set_e", "Set **Elo** for a specific player."),
+            ("-set_e <@player | id> <elo> / /set_e", "Set **Elo** for a specific player."),
             (
-                "-set_eid <discord_id> <elo>",
-                "Set **Elo** for a specific player using their Discord ID.",
-            ),
-            (
-                "-set_w <@player> <wins> / /set_w",
+                "-set_w <@player | id> <wins> / /set_w",
                 "Set the **win count** of a specific player.",
             ),
             (
-                "-set_wid <discord_id> <wins> / /set_wid",
-                "Set the **win count** of a specific player using their Discord ID.",
-            ),
-            (
-                "-set_l <@player> <losses> / /set_l",
+                "-set_l <@player | id> <losses> / /set_l",
                 "Set the **loss count** of a specific player.",
             ),
             (
-                "-set_lid <discord_id> <losses> / /set_lid",
-                "Set the **loss count** of a specific player using their Discord ID.",
+                "-set_g <@player | id> <games_played> / /set_g",
+                "Set the **monthly games played** for a player.",
             ),
             (
-                "-set_gid <discord_id> <games_played>",
-                "Set the **monthly games played** for a player using their Discord ID.",
-            ),
-            (
-                "-set_stats <discord_id> <elo> <wins> <losses> <games_played> / /set_stats",
-                "Set all **stats** for a player using their Discord ID.",
+                "-set_stats <@player | id> <elo> <wins> <losses> <games_played> / /set_stats",
+                "Set all **stats** for a player.",
             ),
             (
                 "-ad_rp / /ad_rp",
@@ -439,29 +427,21 @@ class HelpCog(commands.Cog):
         admin_commands = {
             "register": [
                 (
-                    "-register_o",
-                    "Register another player with a custom name.",
+                    "-register_o <@player | id> <name>",
+                    "Register another player by mention or Discord ID.",
                 ),
                 (
-                    "-register_oid",
-                    "Register another player using their Discord ID with a custom name.",
-                ),
-                (
-                    "-rename_o",
-                    "Rename another player (no cooldown).",
-                ),
-                (
-                    "-rename_oid",
-                    "Rename another player by Discord ID (no cooldown).",
+                    "-rename_o <@player | id> <new_name>",
+                    "Rename another player by mention or Discord ID (no cooldown).",
                 ),
                 ("-c_reg", "Clear all registered player data."),
                 ("-get_lb", "Get the leaderboard from the Database."),
                 (
-                    "-set_id <server_id>",
-                    "Sync all registered players' Discord IDs into archived lb/<server_id>/ files.",
+                    "-set_id",
+                    "Sync all registered players' Discord IDs into archived lb/ files.",
                 ),
                 (
-                    "-sum_lb <server_id> <season>",
+                    "-sum_lb <season>",
                     "Calculate total leaderboard for a specific season (e.g., S2, Season 2).",
                 ),
             ],

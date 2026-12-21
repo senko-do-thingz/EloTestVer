@@ -1,4 +1,10 @@
-"""Stat setter commands (Elo, wins, losses, monthly games) - admin only."""
+"""Stat setter commands (Elo, wins, losses, monthly games, full stats) - admin only.
+
+Every setter accepts either a Discord mention (<@user>) or a raw numeric
+Discord user ID, so separate ``*_id`` commands are no longer needed (legacy
+names like ``set_eid``, ``set_wid``, ``set_lid``, ``set_gid`` are preserved as
+prefix aliases for backwards compatibility).
+"""
 
 from __future__ import annotations
 
@@ -8,9 +14,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import YES_EMOJI, NO_EMOJI
+from config import NO_EMOJI, YES_EMOJI
 from db.elo_db import db_connection
 from utils import is_admin, sync_league_roles
+from utils.guards import parse_user_id
 from utils.lb_cache import (
     invalidate as lb_cache_invalidate,
     schedule_rebuild as lb_cache_rebuild,
@@ -19,206 +26,66 @@ from .base import AdminEloBaseCog
 
 
 class AdminEloSettersCog(AdminEloBaseCog):
-    """Commands: set_e, set_eid, set_w, set_wid, set_l, set_lid, set_gid, set_stats."""
+    """Commands: set_e, set_w, set_l, set_g, set_stats (all accept @mention or Discord ID)."""
 
-    # ------------------------------------------------------------------
-    # Elo setters
-    # ------------------------------------------------------------------
+    async def _resolve_registered_player(
+        self, ctx: commands.Context, player: str
+    ) -> tuple[int, str, int, int] | None:
+        """Parse ``player`` (@mention or Discord ID) and look up their DB row.
 
-    @commands.hybrid_command(
-        description="Set the Elo of a specific player (admin only).",
-        help="Set the Elo of a specific player (admin only).",
-        with_app_command=True,
-    )
-    @app_commands.describe(member="Player to update", elo="New Elo value")
-    @app_commands.guild_only()
-    @commands.check(is_admin)
-    async def set_e(self, ctx: commands.Context, member: discord.Member, elo: int) -> None:
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute("SELECT name FROM players WHERE id=?", (member.id,))
-            player_data = cursor.fetchone()
-
-        if not player_data:
+        Returns ``(user_id, name, games_won, games_lost)`` or ``None`` after
+        sending an error embed.
+        """
+        user_id = parse_user_id(player)
+        if user_id is None:
             await ctx.send(
                 embed=discord.Embed(
-                    title="Error",
-                    description=f"{member.name} is not registered.",
+                    title="Invalid Player",
+                    description="Please provide a valid `@player` mention or numeric Discord user ID.",
                     color=discord.Color.red(),
                 )
             )
-            return
+            return None
 
-        player_name = player_data[0]
-        embed = discord.Embed(
-            title="Confirm Elo Change",
-            description=(
-                f"Are you sure you want to set {player_name}'s Elo to {elo}? "
-                f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
-            ),
-            color=discord.Color.orange(),
-        )
-        message = await ctx.send(embed=embed)
-        await message.add_reaction(YES_EMOJI)
-        await message.add_reaction(NO_EMOJI)
-
-        def check(reaction, user):
-            return (
-                user == ctx.author
-                and str(reaction.emoji) in [YES_EMOJI, NO_EMOJI]
-                and reaction.message.id == message.id
-            )
-
-        try:
-            reaction, _ = await self.bot.wait_for(
-                "reaction_add", timeout=300.0, check=check
-            )
-            if str(reaction.emoji) == YES_EMOJI:
-                with db_connection(ctx.guild.id) as (conn, cursor):
-                    cursor.execute(
-                        "UPDATE players SET elo=? WHERE id=?", (elo, member.id)
-                    )
-                    conn.commit()
-                lb_cache_invalidate(ctx.guild.id)
-                lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild)
-                embed = discord.Embed(
-                    title="Elo Updated",
-                    description=f"{player_name}'s Elo has been set to {elo}.",
-                    color=discord.Color.green(),
-                )
-            else:
-                embed = discord.Embed(
-                    title="Operation Canceled",
-                    description="Set Elo operation has been canceled.",
-                    color=discord.Color.red(),
-                )
-            await self._remove_bot_reactions(message)
-            await message.edit(embed=embed)
-        except asyncio.TimeoutError:
-            await self._remove_bot_reactions(message)
-            await message.edit(
-                embed=discord.Embed(
-                    title="Timeout",
-                    description="Set Elo confirmation timed out. Please try again.",
-                    color=discord.Color.red(),
-                )
-            )
-
-    # Modified: set_eid is now a prefix-only command (no with_app_command),
-    # so it no longer registers as a /set_eid slash command. -set_eid still
-    # works as before.
-    @commands.command(
-        name="set_eid",
-        help="Set the Elo of a specific player using their Discord ID (admin only).",
-    )
-    @commands.check(is_admin)
-    async def set_eid(self, ctx: commands.Context, discord_id: str, elo: int) -> None:
-        try:
-            user_id = int(discord_id)
-        except ValueError:
-            await ctx.send("Invalid Discord ID.")
-            return
-
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute("SELECT name FROM players WHERE id=?", (user_id,))
-            player_name_row = cursor.fetchone()
-
-        if not player_name_row:
-            await ctx.send(f"No registered player found with ID {user_id}.")
-            return
-
-        player_name = player_name_row[0]
-        embed = discord.Embed(
-            title="Confirm Elo Change",
-            description=(
-                f"Are you sure you want to set {player_name}'s Elo to {elo}? "
-                f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
-            ),
-            color=discord.Color.orange(),
-        )
-        message = await ctx.send(embed=embed)
-        await message.add_reaction(YES_EMOJI)
-        await message.add_reaction(NO_EMOJI)
-
-        def check(reaction, user):
-            return (
-                user == ctx.author
-                and str(reaction.emoji) in [YES_EMOJI, NO_EMOJI]
-                and reaction.message.id == message.id
-            )
-
-        try:
-            reaction, _ = await self.bot.wait_for(
-                "reaction_add", timeout=300.0, check=check
-            )
-            if str(reaction.emoji) == YES_EMOJI:
-                with db_connection(ctx.guild.id) as (conn, cursor):
-                    cursor.execute(
-                        "UPDATE players SET elo=? WHERE id=?", (elo, user_id)
-                    )
-                    conn.commit()
-                lb_cache_invalidate(ctx.guild.id)
-                lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild)
-                embed = discord.Embed(
-                    title="Elo Updated",
-                    description=f"{player_name}'s Elo has been set to {elo}.",
-                    color=discord.Color.green(),
-                )
-            else:
-                embed = discord.Embed(
-                    title="Operation Canceled",
-                    description="Set Elo operation has been canceled.",
-                    color=discord.Color.red(),
-                )
-            await self._remove_bot_reactions(message)
-            await message.edit(embed=embed)
-        except asyncio.TimeoutError:
-            await self._remove_bot_reactions(message)
-            await message.edit(
-                embed=discord.Embed(
-                    title="Timeout",
-                    description="Elo update confirmation timed out. Please try again.",
-                    color=discord.Color.red(),
-                )
-            )
-
-    # ------------------------------------------------------------------
-    # Win/loss setters
-    # ------------------------------------------------------------------
-
-    @commands.hybrid_command(
-        description="Set the win count of a specific player (admin only).",
-        help="Set the win count of a specific player (admin only).",
-        with_app_command=True,
-    )
-    @app_commands.describe(member="Player to update", wins="New win count")
-    @app_commands.guild_only()
-    @commands.check(is_admin)
-    async def set_w(self, ctx: commands.Context, member: discord.Member, wins: int) -> None:
         with db_connection(ctx.guild.id) as (conn, cursor):
             cursor.execute(
                 "SELECT name, games_won, games_lost FROM players WHERE id=?",
-                (member.id,),
+                (str(user_id),),
             )
-            data = cursor.fetchone()
+            row = cursor.fetchone()
 
-        if not data:
+        if not row:
             await ctx.send(
                 embed=discord.Embed(
                     title="Player Not Found",
-                    description=f"No record found for {member.name}.",
+                    description=f"No registered player found for `{player}` (`{user_id}`).",
                     color=discord.Color.red(),
                 )
             )
-            return
+            return None
 
-        player_name = data[0]
+        return user_id, row[0], row[1], row[2]
+
+    async def _confirm_and_apply_single_stat(
+        self,
+        ctx: commands.Context,
+        *,
+        user_id: int,
+        player_name: str,
+        column: str,
+        value: int,
+        confirm_title: str,
+        confirm_desc: str,
+        updated_title: str,
+        updated_desc: str,
+        cancel_desc: str,
+        timeout_desc: str,
+    ) -> None:
         embed = discord.Embed(
-            title="Confirm Action",
+            title=confirm_title,
             description=(
-                f"Are you sure you want to set {player_name}'s games won to {wins}? "
-                f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel."
+                f"{confirm_desc}\n"
+                f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
             ),
             color=discord.Color.orange(),
         )
@@ -240,299 +107,145 @@ class AdminEloSettersCog(AdminEloBaseCog):
             if str(reaction.emoji) == YES_EMOJI:
                 with db_connection(ctx.guild.id) as (conn, cursor):
                     cursor.execute(
-                        "UPDATE players SET games_won=? WHERE id=?", (wins, member.id)
+                        f"UPDATE players SET {column}=? WHERE id=?",
+                        (value, str(user_id)),
                     )
                     conn.commit()
                 lb_cache_invalidate(ctx.guild.id)
                 lb_cache_rebuild(self.bot, ctx.guild.id)
                 await sync_league_roles(ctx.guild)
-                embed = discord.Embed(
-                    title="Win Count Updated",
-                    description=f"{player_name}'s games won has been set to {wins}.",
+                result_embed = discord.Embed(
+                    title=updated_title,
+                    description=updated_desc,
                     color=discord.Color.green(),
                 )
             else:
-                embed = discord.Embed(
-                    title="Action Canceled",
-                    description=f"Win count update for {player_name} has been canceled.",
+                result_embed = discord.Embed(
+                    title="Operation Canceled",
+                    description=cancel_desc,
                     color=discord.Color.red(),
                 )
         except asyncio.TimeoutError:
-            embed = discord.Embed(
+            result_embed = discord.Embed(
                 title="Timeout",
-                description="Set win count confirmation timed out. Please try again.",
+                description=timeout_desc,
                 color=discord.Color.red(),
             )
+
         await self._remove_bot_reactions(message)
-        await message.edit(embed=embed)
+        await message.edit(embed=result_embed)
+
+    # ------------------------------------------------------------------
+    # Single-stat setters
+    # ------------------------------------------------------------------
 
     @commands.hybrid_command(
-        description="Set the loss count of a specific player (admin only).",
-        help="Set the loss count of a specific player (admin only).",
+        name="set_e",
+        aliases=["set_eid"],
+        description="Set the Elo of a player by @mention or Discord ID (admin only).",
+        help="Set the Elo of a player by @mention or Discord ID (admin only).",
         with_app_command=True,
     )
-    @app_commands.describe(member="Player to update", losses="New loss count")
+    @app_commands.describe(player="@mention or Discord user ID", elo="New Elo value")
     @app_commands.guild_only()
     @commands.check(is_admin)
-    async def set_l(self, ctx: commands.Context, member: discord.Member, losses: int) -> None:
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute(
-                "SELECT name, games_won, games_lost FROM players WHERE id=?",
-                (member.id,),
-            )
-            data = cursor.fetchone()
-
-        if not data:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Player Not Found",
-                    description=f"No record found for {member.name}.",
-                    color=discord.Color.red(),
-                )
-            )
+    async def set_e(self, ctx: commands.Context, player: str, elo: int) -> None:
+        resolved = await self._resolve_registered_player(ctx, player)
+        if resolved is None:
             return
-
-        player_name = data[0]
-        embed = discord.Embed(
-            title="Confirm Action",
-            description=(
-                f"Are you sure you want to set {player_name}'s games lost to {losses}? "
-                f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel."
-            ),
-            color=discord.Color.orange(),
+        user_id, player_name, _, _ = resolved
+        await self._confirm_and_apply_single_stat(
+            ctx,
+            user_id=user_id,
+            player_name=player_name,
+            column="elo",
+            value=elo,
+            confirm_title="Confirm Elo Change",
+            confirm_desc=f"Are you sure you want to set {player_name}'s Elo to {elo}?",
+            updated_title="Elo Updated",
+            updated_desc=f"{player_name}'s Elo has been set to {elo}.",
+            cancel_desc="Set Elo operation has been canceled.",
+            timeout_desc="Set Elo confirmation timed out. Please try again.",
         )
-        message = await ctx.send(embed=embed)
-        await message.add_reaction(YES_EMOJI)
-        await message.add_reaction(NO_EMOJI)
 
-        def check(reaction, user):
-            return (
-                user == ctx.author
-                and str(reaction.emoji) in [YES_EMOJI, NO_EMOJI]
-                and reaction.message.id == message.id
-            )
-
-        try:
-            reaction, _ = await self.bot.wait_for(
-                "reaction_add", timeout=300.0, check=check
-            )
-            if str(reaction.emoji) == YES_EMOJI:
-                with db_connection(ctx.guild.id) as (conn, cursor):
-                    cursor.execute(
-                        "UPDATE players SET games_lost=? WHERE id=?",
-                        (losses, member.id),
-                    )
-                    conn.commit()
-                lb_cache_invalidate(ctx.guild.id)
-                lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild)
-                embed = discord.Embed(
-                    title="Loss Count Updated",
-                    description=f"{player_name}'s games lost has been set to {losses}.",
-                    color=discord.Color.green(),
-                )
-            else:
-                embed = discord.Embed(
-                    title="Action Canceled",
-                    description=f"Loss count update for {player_name} has been canceled.",
-                    color=discord.Color.red(),
-                )
-        except asyncio.TimeoutError:
-            embed = discord.Embed(
-                title="Timeout",
-                description="Set loss count confirmation timed out. Please try again.",
-                color=discord.Color.red(),
-            )
-        await self._remove_bot_reactions(message)
-        await message.edit(embed=embed)
-
-    @commands.command(
-        help="Set the win count of a specific player using their Discord ID (admin only)."
+    @commands.hybrid_command(
+        name="set_w",
+        aliases=["set_wid"],
+        description="Set the win count of a player by @mention or Discord ID (admin only).",
+        help="Set the win count of a player by @mention or Discord ID (admin only).",
+        with_app_command=True,
     )
+    @app_commands.describe(player="@mention or Discord user ID", wins="New win count")
+    @app_commands.guild_only()
     @commands.check(is_admin)
-    async def set_wid(self, ctx: commands.Context, user_id: int, games_won: int) -> None:
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute("SELECT name FROM players WHERE id=?", (user_id,))
-            player_data = cursor.fetchone()
-
-        if not player_data:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Error",
-                    description=f"No registered player found for ID {user_id}.",
-                    color=discord.Color.red(),
-                )
-            )
+    async def set_w(self, ctx: commands.Context, player: str, wins: int) -> None:
+        resolved = await self._resolve_registered_player(ctx, player)
+        if resolved is None:
             return
-
-        player_name = player_data[0]
-        embed = discord.Embed(
-            title="Confirm Action",
-            description=(
-                f"Are you sure you want to set {player_name}'s games won to {games_won}? "
-                f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
-            ),
-            color=discord.Color.orange(),
+        user_id, player_name, _, _ = resolved
+        await self._confirm_and_apply_single_stat(
+            ctx,
+            user_id=user_id,
+            player_name=player_name,
+            column="games_won",
+            value=wins,
+            confirm_title="Confirm Action",
+            confirm_desc=f"Are you sure you want to set {player_name}'s games won to {wins}?",
+            updated_title="Win Count Updated",
+            updated_desc=f"{player_name}'s games won has been set to {wins}.",
+            cancel_desc=f"Win count update for {player_name} has been canceled.",
+            timeout_desc="Set win count confirmation timed out. Please try again.",
         )
-        message = await ctx.send(embed=embed)
-        await message.add_reaction(YES_EMOJI)
-        await message.add_reaction(NO_EMOJI)
 
-        def check(reaction, user):
-            return (
-                user == ctx.author
-                and str(reaction.emoji) in [YES_EMOJI, NO_EMOJI]
-                and reaction.message.id == message.id
-            )
-
-        try:
-            reaction, _ = await self.bot.wait_for(
-                "reaction_add", timeout=300.0, check=check
-            )
-            if str(reaction.emoji) == YES_EMOJI:
-                with db_connection(ctx.guild.id) as (conn, cursor):
-                    cursor.execute(
-                        "UPDATE players SET games_won=? WHERE id=?",
-                        (games_won, user_id),
-                    )
-                    conn.commit()
-                lb_cache_invalidate(ctx.guild.id)
-                lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild)
-                embed = discord.Embed(
-                    title="Win Count Updated",
-                    description=f"{player_name}'s games won has been set to {games_won}.",
-                    color=discord.Color.green(),
-                )
-            else:
-                embed = discord.Embed(
-                    title="Operation Canceled",
-                    description="Win count update has been canceled.",
-                    color=discord.Color.red(),
-                )
-            await self._remove_bot_reactions(message)
-            await message.edit(embed=embed)
-        except asyncio.TimeoutError:
-            await self._remove_bot_reactions(message)
-            await message.edit(
-                embed=discord.Embed(
-                    title="Timeout",
-                    description="Win count update confirmation timed out. Please try again.",
-                    color=discord.Color.red(),
-                )
-            )
-
-    @commands.command(
-        help="Set the loss count of a specific player using their Discord ID (admin only)."
+    @commands.hybrid_command(
+        name="set_l",
+        aliases=["set_lid"],
+        description="Set the loss count of a player by @mention or Discord ID (admin only).",
+        help="Set the loss count of a player by @mention or Discord ID (admin only).",
+        with_app_command=True,
     )
+    @app_commands.describe(player="@mention or Discord user ID", losses="New loss count")
+    @app_commands.guild_only()
     @commands.check(is_admin)
-    async def set_lid(self, ctx: commands.Context, user_id: int, games_lost: int) -> None:
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute("SELECT name FROM players WHERE id=?", (user_id,))
-            player_data = cursor.fetchone()
-
-        if not player_data:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Error",
-                    description=f"No registered player found for ID {user_id}.",
-                    color=discord.Color.red(),
-                )
-            )
+    async def set_l(self, ctx: commands.Context, player: str, losses: int) -> None:
+        resolved = await self._resolve_registered_player(ctx, player)
+        if resolved is None:
             return
-
-        player_name = player_data[0]
-        embed = discord.Embed(
-            title="Confirm Action",
-            description=(
-                f"Are you sure you want to set {player_name}'s games lost to {games_lost}? "
-                f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
-            ),
-            color=discord.Color.orange(),
+        user_id, player_name, _, _ = resolved
+        await self._confirm_and_apply_single_stat(
+            ctx,
+            user_id=user_id,
+            player_name=player_name,
+            column="games_lost",
+            value=losses,
+            confirm_title="Confirm Action",
+            confirm_desc=f"Are you sure you want to set {player_name}'s games lost to {losses}?",
+            updated_title="Loss Count Updated",
+            updated_desc=f"{player_name}'s games lost has been set to {losses}.",
+            cancel_desc=f"Loss count update for {player_name} has been canceled.",
+            timeout_desc="Set loss count confirmation timed out. Please try again.",
         )
-        message = await ctx.send(embed=embed)
-        await message.add_reaction(YES_EMOJI)
-        await message.add_reaction(NO_EMOJI)
 
-        def check(reaction, user):
-            return (
-                user == ctx.author
-                and str(reaction.emoji) in [YES_EMOJI, NO_EMOJI]
-                and reaction.message.id == message.id
-            )
-
-        try:
-            reaction, _ = await self.bot.wait_for(
-                "reaction_add", timeout=300.0, check=check
-            )
-            if str(reaction.emoji) == YES_EMOJI:
-                with db_connection(ctx.guild.id) as (conn, cursor):
-                    cursor.execute(
-                        "UPDATE players SET games_lost=? WHERE id=?",
-                        (games_lost, user_id),
-                    )
-                    conn.commit()
-                lb_cache_invalidate(ctx.guild.id)
-                lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild)
-                embed = discord.Embed(
-                    title="Loss Count Updated",
-                    description=f"{player_name}'s games lost has been set to {games_lost}.",
-                    color=discord.Color.green(),
-                )
-            else:
-                embed = discord.Embed(
-                    title="Operation Canceled",
-                    description="Loss count update has been canceled.",
-                    color=discord.Color.red(),
-                )
-            await self._remove_bot_reactions(message)
-            await message.edit(embed=embed)
-        except asyncio.TimeoutError:
-            await self._remove_bot_reactions(message)
-            await message.edit(
-                embed=discord.Embed(
-                    title="Timeout",
-                    description="Loss count update confirmation timed out. Please try again.",
-                    color=discord.Color.red(),
-                )
-            )
-
-    # ------------------------------------------------------------------
-    # Monthly games / full stats setters
-    # ------------------------------------------------------------------
-
-    @commands.command(
-        help="Set the monthly game count for a player using their Discord ID (admin only).",
+    @commands.hybrid_command(
+        name="set_g",
+        aliases=["set_gid"],
+        description="Set the monthly game count of a player by @mention or Discord ID (admin only).",
+        help="Set the monthly game count of a player by @mention or Discord ID (admin only).",
+        with_app_command=True,
     )
+    @app_commands.describe(
+        player="@mention or Discord user ID",
+        games_played="New monthly games played count",
+    )
+    @app_commands.guild_only()
     @commands.check(is_admin)
-    async def set_gid(
-        self, ctx: commands.Context, discord_id: int, games_played: int
+    async def set_g(
+        self, ctx: commands.Context, player: str, games_played: int
     ) -> None:
-        await self._set_gid_core(ctx, discord_id, games_played)
-
-    async def _set_gid_core(
-        self, ctx: commands.Context, discord_id: int, games_played: int
-    ) -> None:
-        user_id = str(discord_id)
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute(
-                "SELECT id, name, games_won, games_lost FROM players WHERE id=?",
-                (user_id,),
-            )
-            player_data = cursor.fetchone()
-
-        if not player_data:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Error",
-                    description=f"No registered player found with Discord ID {user_id}.",
-                    color=discord.Color.red(),
-                )
-            )
+        resolved = await self._resolve_registered_player(ctx, player)
+        if resolved is None:
             return
-
-        player_id, player_name, games_won, games_lost = player_data
+        user_id, player_name, games_won, games_lost = resolved
         total_games = games_won + games_lost
         if games_played > total_games:
             await ctx.send(
@@ -546,77 +259,38 @@ class AdminEloSettersCog(AdminEloBaseCog):
                 )
             )
             return
-
-        embed = discord.Embed(
-            title="Confirm Action",
-            description=(
+        await self._confirm_and_apply_single_stat(
+            ctx,
+            user_id=user_id,
+            player_name=player_name,
+            column="games_played_this_month",
+            value=games_played,
+            confirm_title="Confirm Action",
+            confirm_desc=(
                 f"Are you sure you want to set {player_name}'s monthly game count to "
-                f"{games_played}?\nReact with {YES_EMOJI} to confirm or {NO_EMOJI} to "
-                f"cancel within 5 minutes."
+                f"{games_played}?"
             ),
-            color=discord.Color.orange(),
+            updated_title="Monthly Games Played Updated",
+            updated_desc=f"{player_name}'s monthly game count has been set to {games_played}.",
+            cancel_desc="Game count update has been canceled.",
+            timeout_desc="Game count update confirmation timed out. Please try again.",
         )
-        message = await ctx.send(embed=embed)
-        await message.add_reaction(YES_EMOJI)
-        await message.add_reaction(NO_EMOJI)
 
-        def check(reaction, user):
-            return (
-                user == ctx.author
-                and str(reaction.emoji) in [YES_EMOJI, NO_EMOJI]
-                and reaction.message.id == message.id
-            )
-
-        try:
-            reaction, _ = await self.bot.wait_for(
-                "reaction_add", timeout=300.0, check=check
-            )
-            if str(reaction.emoji) == YES_EMOJI:
-                with db_connection(ctx.guild.id) as (conn, cursor):
-                    cursor.execute(
-                        "UPDATE players SET games_played_this_month=? WHERE id=?",
-                        (games_played, user_id),
-                    )
-                    conn.commit()
-                lb_cache_invalidate(ctx.guild.id)
-                lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild)
-                embed = discord.Embed(
-                    title="Monthly Games Played Updated",
-                    description=(
-                        f"{player_name}'s monthly game count has been set to {games_played}."
-                    ),
-                    color=discord.Color.green(),
-                )
-            else:
-                embed = discord.Embed(
-                    title="Operation Canceled",
-                    description="Game count update has been canceled.",
-                    color=discord.Color.red(),
-                )
-            await self._remove_bot_reactions(message)
-            await message.edit(embed=embed)
-        except asyncio.TimeoutError:
-            await self._remove_bot_reactions(message)
-            await message.edit(
-                embed=discord.Embed(
-                    title="Timeout",
-                    description="Game count update confirmation timed out. Please try again.",
-                    color=discord.Color.red(),
-                )
-            )
+    # ------------------------------------------------------------------
+    # Full stats setter
+    # ------------------------------------------------------------------
 
     @commands.hybrid_command(
         name="set_stats",
-        description="Set all stats (Elo, wins, losses, monthly games) for a player by Discord ID (admin only).",
+        description="Set all stats (Elo, wins, losses, monthly games) by @mention or Discord ID (admin only).",
         help=(
-            "Set all stats (Elo, wins, losses, monthly games) for a player using their "
-            "Discord ID (admin only)."
+            "Set all stats (Elo, wins, losses, monthly games) for a player by "
+            "@mention or Discord ID (admin only)."
         ),
         with_app_command=True,
     )
     @app_commands.describe(
-        discord_id="Discord user ID",
+        player="@mention or Discord user ID",
         elo="New Elo value",
         games_won="New win count",
         games_lost="New loss count",
@@ -627,27 +301,17 @@ class AdminEloSettersCog(AdminEloBaseCog):
     async def set_stats(
         self,
         ctx: commands.Context,
-        discord_id: int,
+        player: str,
         elo: int,
         games_won: int,
         games_lost: int,
         games_played: int,
     ) -> None:
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute("SELECT name FROM players WHERE id=?", (discord_id,))
-            player_data = cursor.fetchone()
-
-        if not player_data:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Error",
-                    description=f"No registered player found with Discord ID {discord_id}.",
-                    color=discord.Color.red(),
-                )
-            )
+        resolved = await self._resolve_registered_player(ctx, player)
+        if resolved is None:
             return
+        user_id, player_name, _, _ = resolved
 
-        player_name = player_data[0]
         total_games = games_won + games_lost
         if games_played > total_games:
             await ctx.send(
@@ -694,13 +358,13 @@ class AdminEloSettersCog(AdminEloBaseCog):
                     cursor.execute(
                         "UPDATE players SET elo=?, games_won=?, games_lost=?, "
                         "games_played_this_month=? WHERE id=?",
-                        (elo, games_won, games_lost, games_played, discord_id),
+                        (elo, games_won, games_lost, games_played, str(user_id)),
                     )
                     conn.commit()
                 lb_cache_invalidate(ctx.guild.id)
                 lb_cache_rebuild(self.bot, ctx.guild.id)
                 await sync_league_roles(ctx.guild)
-                embed = discord.Embed(
+                result_embed = discord.Embed(
                     title="Stats Updated",
                     description=(
                         f"{player_name}'s stats have been updated:\n"
@@ -712,22 +376,20 @@ class AdminEloSettersCog(AdminEloBaseCog):
                     color=discord.Color.green(),
                 )
             else:
-                embed = discord.Embed(
+                result_embed = discord.Embed(
                     title="Operation Canceled",
                     description="Stats update has been canceled.",
                     color=discord.Color.red(),
                 )
-            await self._remove_bot_reactions(message)
-            await message.edit(embed=embed)
         except asyncio.TimeoutError:
-            await self._remove_bot_reactions(message)
-            await message.edit(
-                embed=discord.Embed(
-                    title="Timeout",
-                    description="Stats update confirmation timed out. Please try again.",
-                    color=discord.Color.red(),
-                )
+            result_embed = discord.Embed(
+                title="Timeout",
+                description="Stats update confirmation timed out. Please try again.",
+                color=discord.Color.red(),
             )
+
+        await self._remove_bot_reactions(message)
+        await message.edit(embed=result_embed)
 
 
 async def setup(bot: commands.Bot) -> None:

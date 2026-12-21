@@ -8,7 +8,7 @@ from discord.ext import commands
 
 from db.elo_db import db_connection
 from utils import is_valid_name, is_admin, update_lb_name, sync_against_names, NAME_RULE_TEXT
-from utils.guards import NAME_MIN_LENGTH, NAME_MAX_LENGTH
+from utils.guards import NAME_MIN_LENGTH, NAME_MAX_LENGTH, parse_user_id
 from utils.lb_cache import invalidate as lb_cache_invalidate, schedule_rebuild as lb_cache_rebuild
 from config import YES_EMOJI, NO_EMOJI
 
@@ -181,14 +181,15 @@ class RegistrationCog(commands.Cog):
 
     @commands.command(
         name="register_o",
-        help="Register another player (admin only).",
+        aliases=["register_oid"],
+        help="Register another player by @mention or Discord ID (admin only).",
     )
     @commands.check(is_admin)
-    async def register_o(self, ctx: commands.Context, member: discord.Member, *, name: str = None):
+    async def register_o(self, ctx: commands.Context, player: str, *, name: str = None):
         if name is None:
             await ctx.send(embed=discord.Embed(
                 title="Registration Failed",
-                description="Please provide a name. Usage: `-register_o <@player> <name>`",
+                description="Please provide a name. Usage: `-register_o <@player | discord_id> <name>`",
                 color=discord.Color.red(),
             ))
             return
@@ -198,82 +199,26 @@ class RegistrationCog(commands.Cog):
             await ctx.send(embed=_name_error_embed(reason))
             return
 
-        user_id = str(member.id)
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute("SELECT id FROM players WHERE id = ?", (user_id,))
-            if cursor.fetchone():
-                await ctx.send(embed=discord.Embed(
-                    title="Already Registered",
-                    description=f"`{member.name}` is already registered!",
-                    color=discord.Color.orange(),
-                ))
-                return
+        user_id = parse_user_id(player)
+        if user_id is None:
+            await ctx.send(embed=discord.Embed(
+                title="Invalid Player",
+                description="Please provide a valid `@player` mention or numeric Discord user ID.",
+                color=discord.Color.red(),
+            ))
+            return
 
-            cursor.execute("SELECT name FROM players WHERE LOWER(name) = LOWER(?)", (name,))
-            if cursor.fetchone():
+        member = ctx.guild.get_member(user_id) if ctx.guild else None
+        if member is None:
+            try:
+                await self.bot.fetch_user(user_id)
+            except discord.NotFound:
                 await ctx.send(embed=discord.Embed(
-                    title="Registration Failed",
-                    description=f"The name `{name}` is already taken. Please choose a different name.",
+                    title="User Not Found",
+                    description="No user found with the provided Discord ID.",
                     color=discord.Color.red(),
                 ))
                 return
-
-            cursor.execute("INSERT INTO players (id, name, elo) VALUES (?, ?, 500)", (user_id, name))
-            conn.commit()
-
-        await ctx.send(embed=discord.Embed(
-            title="Player Registered",
-            description=f"Player `{name}` has been registered with an Elo of 500!",
-            color=discord.Color.green(),
-        ))
-
-    @register_o.error
-    async def register_o_error(self, ctx: commands.Context, error):
-        if isinstance(error, commands.CheckFailure):
-            await ctx.send(embed=discord.Embed(
-                title="Permission Denied",
-                description="You do not have permission to use this command.",
-                color=discord.Color.red(),
-            ))
-
-    @commands.command(
-        name="register_oid",
-        help="Register a player by Discord ID (admin only).",
-    )
-    @commands.check(is_admin)
-    async def register_oid(self, ctx: commands.Context, discord_id: str, *, name: str = None):
-        if name is None:
-            await ctx.send(embed=discord.Embed(
-                title="Registration Failed",
-                description="Please provide a name. Usage: `-register_oid <discord id> <name>`",
-                color=discord.Color.red(),
-            ))
-            return
-
-        is_valid, reason = is_valid_name(name)
-        if not is_valid:
-            await ctx.send(embed=_name_error_embed(reason))
-            return
-
-        try:
-            user_id = int(discord_id)
-        except ValueError:
-            await ctx.send(embed=discord.Embed(
-                title="Invalid ID",
-                description="Please provide a valid Discord user ID.",
-                color=discord.Color.red(),
-            ))
-            return
-
-        try:
-            await self.bot.fetch_user(user_id)
-        except discord.NotFound:
-            await ctx.send(embed=discord.Embed(
-                title="User Not Found",
-                description="No user found with the provided Discord ID.",
-                color=discord.Color.red(),
-            ))
-            return
 
         user_id_str = str(user_id)
         with db_connection(ctx.guild.id) as (conn, cursor):
@@ -305,8 +250,8 @@ class RegistrationCog(commands.Cog):
             color=discord.Color.green(),
         ))
 
-    @register_oid.error
-    async def register_oid_error(self, ctx: commands.Context, error):
+    @register_o.error
+    async def register_o_error(self, ctx: commands.Context, error):
         if isinstance(error, commands.CheckFailure):
             await ctx.send(embed=discord.Embed(
                 title="Permission Denied",
@@ -490,14 +435,15 @@ class RegistrationCog(commands.Cog):
 
     @commands.command(
         name="rename_o",
-        help="Rename another player (admin only, no cooldown).",
+        aliases=["rename_oid"],
+        help="Rename another player by @mention or Discord ID (admin only, no cooldown).",
     )
     @commands.check(is_admin)
-    async def rename_o(self, ctx: commands.Context, member: discord.Member, *, new_name: str = None):
+    async def rename_o(self, ctx: commands.Context, player: str, *, new_name: str = None):
         if new_name is None:
             await ctx.send(embed=discord.Embed(
                 title="Rename Failed",
-                description="Please enter a name. Usage: `-rename_o <@player> <new_name>`",
+                description="Please enter a name. Usage: `-rename_o <@player | discord_id> <new_name>`",
                 color=discord.Color.red(),
             ))
             return
@@ -507,96 +453,38 @@ class RegistrationCog(commands.Cog):
             await ctx.send(embed=_name_error_embed(reason, title="Rename Failed"))
             return
 
-        user_id = str(member.id)
+        user_id = parse_user_id(player)
+        if user_id is None:
+            await ctx.send(embed=discord.Embed(
+                title="Invalid Player",
+                description="Please provide a valid `@player` mention or numeric Discord user ID.",
+                color=discord.Color.red(),
+            ))
+            return
+
+        user_id_str = str(user_id)
         with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute("SELECT name FROM players WHERE id = ?", (user_id,))
+            cursor.execute("SELECT name FROM players WHERE id = ?", (user_id_str,))
             row = cursor.fetchone()
 
         if not row:
             await ctx.send(embed=discord.Embed(
                 title="Rename Failed",
-                description=f"{member.mention} is not registered. Use `-register <name>` to register.",
+                description=f"No registered player found for `{player}` (`{user_id}`).",
                 color=discord.Color.red(),
             ))
             return
 
         current_name = row[0]
-        if new_name == current_name:
-            await ctx.send(embed=discord.Embed(
-                title="Rename Failed",
-                description=f"{member.mention} is already using the name `{new_name}`.",
-                color=discord.Color.red(),
-            ))
-            return
-
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute("SELECT id FROM players WHERE LOWER(name) = LOWER(?)", (new_name,))
-            if cursor.fetchone():
-                await ctx.send(embed=discord.Embed(
-                    title="Rename Failed",
-                    description=f"The name `{new_name}` is already taken.",
-                    color=discord.Color.red(),
-                ))
-                return
-
-        await self._do_rename(ctx, user_id, new_name, current_name, member.mention, skip_cooldown=True)
-
-    @rename_o.error
-    async def rename_o_error(self, ctx: commands.Context, error):
-        if isinstance(error, commands.CheckFailure):
-            await ctx.send(embed=discord.Embed(
-                title="Permission Denied",
-                description="You do not have permission to use this command.",
-                color=discord.Color.red(),
-            ))
-
-    @commands.command(
-        name="rename_oid",
-        help="Rename a player by Discord ID (admin only, no cooldown).",
-    )
-    @commands.check(is_admin)
-    async def rename_oid(self, ctx: commands.Context, discord_id: str, *, new_name: str = None):
-        if new_name is None:
-            await ctx.send(embed=discord.Embed(
-                title="Rename Failed",
-                description="Please enter a name. Usage: `-rename_oid <discord_id> <new_name>`",
-                color=discord.Color.red(),
-            ))
-            return
-
-        is_valid, reason = is_valid_name(new_name)
-        if not is_valid:
-            await ctx.send(embed=_name_error_embed(reason, title="Rename Failed"))
-            return
-
-        try:
-            user_id = int(discord_id)
-        except ValueError:
-            await ctx.send(embed=discord.Embed(
-                title="Invalid ID",
-                description="Please provide a valid Discord user ID.",
-                color=discord.Color.red(),
-            ))
-            return
-
-        with db_connection(ctx.guild.id) as (conn, cursor):
-            cursor.execute("SELECT name FROM players WHERE id = ?", (user_id,))
-            row = cursor.fetchone()
-
-        if not row:
-            await ctx.send(embed=discord.Embed(
-                title="Rename Failed",
-                description=f"No registered player found with ID {user_id}.",
-                color=discord.Color.red(),
-            ))
-            return
-
-        current_name = row[0]
-        try:
-            fetched = await self.bot.fetch_user(user_id)
-            member_mention = fetched.mention
-        except Exception:
-            member_mention = f"`{user_id}`"
+        member = ctx.guild.get_member(user_id) if ctx.guild else None
+        if member is not None:
+            member_mention = member.mention
+        else:
+            try:
+                fetched = await self.bot.fetch_user(user_id)
+                member_mention = fetched.mention
+            except Exception:
+                member_mention = f"`{user_id}`"
 
         if new_name == current_name:
             await ctx.send(embed=discord.Embed(
@@ -616,10 +504,10 @@ class RegistrationCog(commands.Cog):
                 ))
                 return
 
-        await self._do_rename(ctx, str(user_id), new_name, current_name, member_mention, skip_cooldown=True)
+        await self._do_rename(ctx, user_id_str, new_name, current_name, member_mention, skip_cooldown=True)
 
-    @rename_oid.error
-    async def rename_oid_error(self, ctx: commands.Context, error):
+    @rename_o.error
+    async def rename_o_error(self, ctx: commands.Context, error):
         if isinstance(error, commands.CheckFailure):
             await ctx.send(embed=discord.Embed(
                 title="Permission Denied",

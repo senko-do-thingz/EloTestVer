@@ -45,7 +45,7 @@ _ADMIN_COMMANDS = {
     "set_e", "set_eid",
     "set_w", "set_wid",
     "set_l", "set_lid",
-    "set_gid", "set_stats",
+    "set_g", "set_gid", "set_stats",
     "c_reg",
     "get_lb", "set_id", "sum_lb",
     "devmode",
