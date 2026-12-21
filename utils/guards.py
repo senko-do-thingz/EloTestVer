@@ -117,3 +117,24 @@ def is_admin_interaction(interaction: discord.Interaction) -> bool:
     if not isinstance(user, discord.Member):
         return False
     return get(user.roles, name="Elo Bot Manager") is not None
+
+
+_USER_MENTION_RE = re.compile(r"^<@!?(\d+)>$")
+
+
+def parse_user_id(raw: object) -> int | None:
+    """Extract a numeric Discord user ID from a Member/User, int, numeric string, or <@mention>."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw if raw > 0 else None
+    if hasattr(raw, "id") and isinstance(raw.id, int):
+        return raw.id if raw.id > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.isdigit():
+            val = int(text)
+            return val if val > 0 else None
+        match = _USER_MENTION_RE.match(text)
+        if match:
+            val = int(match.group(1))
+            return val if val > 0 else None
+    return None
