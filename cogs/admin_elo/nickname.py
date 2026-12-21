@@ -18,6 +18,36 @@ from discord.ext import commands
 from db.elo_db import get_nickname, set_nickname
 from utils import is_admin
 from utils.logger import bot_log
+from utils.private_guard import (
+    can_target_guild,
+    is_private_allowed,
+    send_cross_server_denied,
+)
+
+
+def _parse_nickname_args(
+    ctx: commands.Context, raw_args: str
+) -> tuple[int, str]:
+    """Parse ``-nickname <name>`` or ``-nickname <server_id> <name>``.
+
+    Regular servers default to ``ctx.guild.id`` and only treat a leading
+    numeric token as a ``server_id`` when it matches the current guild,
+    matches a known bot guild, looks like a Discord snowflake (17+ digits),
+    or when invoked from the private/management guild.
+    """
+    text = raw_args.strip()
+    parts = text.split(None, 1)
+    if len(parts) == 2 and parts[0].isdigit():
+        candidate_id = int(parts[0])
+        is_explicit_server_id = (
+            len(parts[0]) >= 17
+            or (ctx.guild is not None and candidate_id == ctx.guild.id)
+            or (ctx.bot is not None and ctx.bot.get_guild(candidate_id) is not None)
+            or is_private_allowed(ctx.guild)
+        )
+        if is_explicit_server_id:
+            return candidate_id, parts[1].strip()
+    return ctx.guild.id, text
 
 
 class AdminEloNicknameCog(commands.Cog, name="AdminEloNickname"):
@@ -26,29 +56,26 @@ class AdminEloNicknameCog(commands.Cog, name="AdminEloNickname"):
 
     @commands.command(
         name="nickname",
-        help="Set a server's nickname, used for -get_lb/-sum_lb/-decay file names (admin only).",
+        help="Set this server's nickname, used for -get_lb/-sum_lb/-decay file names (admin only).",
     )
     @commands.check(is_admin)
     async def nickname(
-        self, ctx: commands.Context, server_id: str, *, name: str
+        self, ctx: commands.Context, *, args: str
     ) -> None:
         """
         Usage:
-          -nickname <server_id> <name>
+          -nickname <name>
+          -nickname <server_id> <name>   (server_id for other servers: private guild only)
         """
-        try:
-            guild_id = int(server_id)
-        except ValueError:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Invalid Server ID",
-                    description="`server_id` must be a numeric Discord server ID.",
-                    color=discord.Color.red(),
-                )
-            )
+        if ctx.guild is None:
             return
 
-        name = name.strip()
+        guild_id, name = _parse_nickname_args(ctx, args)
+
+        if not can_target_guild(ctx.guild, guild_id):
+            await send_cross_server_denied(ctx)
+            return
+
         if not name or len(name) > 32:
             await ctx.send(
                 embed=discord.Embed(

@@ -10,6 +10,7 @@ from db import (
     reset_counting_stats,
 )
 from utils import is_admin
+from utils.private_guard import can_target_guild, send_cross_server_denied
 
 
 class Counting(commands.Cog):
@@ -95,17 +96,14 @@ class Counting(commands.Cog):
             self.ensure_guild_state_loaded(guild.id)
 
     @commands.command(name="counting")
-    async def counting_command(
-        self, ctx, server_id: int, channel_name: str, action: str
-    ):
+    async def counting_command(self, ctx, *args: str):
         """
         Enable or disable the counting game in a channel.
 
-        Usage: -counting <server_id> <channel_name> enable/disable
-        Example: -counting 123456789 counting enable
+        Usage:
+          -counting <channel_name> <enable|disable>
+          -counting <server_id> <channel_name> <enable|disable>   (other servers: private guild only)
         """
-        action = action.lower()
-
         if not is_admin(ctx):
             embed = discord.Embed(
                 title="Permission Denied",
@@ -116,6 +114,28 @@ class Counting(commands.Cog):
             )
             msg = await ctx.send(embed=embed)
             await msg.delete(delay=30)
+            return
+
+        if len(args) == 2:
+            if ctx.guild is None:
+                return
+            server_id = ctx.guild.id
+            channel_name, action = args[0], args[1].lower()
+        elif len(args) == 3:
+            try:
+                server_id = int(args[0])
+            except ValueError:
+                await ctx.send("`server_id` must be a numeric Discord server ID.")
+                return
+            channel_name, action = args[1], args[2].lower()
+        else:
+            await ctx.send(
+                "Usage: `-counting <channel_name> <enable|disable>`"
+            )
+            return
+
+        if not can_target_guild(ctx.guild, server_id):
+            await send_cross_server_denied(ctx)
             return
 
         if action not in ["enable", "disable"]:
@@ -129,9 +149,16 @@ class Counting(commands.Cog):
 
         self.ensure_guild_state_loaded(guild.id)
 
-        channel = discord.utils.find(
-            lambda c: c.name == channel_name, guild.text_channels
-        )
+        channel = None
+        if channel_name.startswith("<#") and channel_name.endswith(">"):
+            cid_str = channel_name[2:-1]
+            if cid_str.isdigit():
+                channel = guild.get_channel(int(cid_str))
+        if channel is None:
+            clean_name = channel_name.lstrip("#")
+            channel = discord.utils.find(
+                lambda c: c.name == clean_name, guild.text_channels
+            )
         if not channel:
             await ctx.send(f"Channel `{channel_name}` not found in that server.")
             return

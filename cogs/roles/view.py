@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils import get_leagues, is_admin
+from utils.private_guard import can_target_guild, send_cross_server_denied
 
 from .base import RolesBaseCog
 
@@ -31,6 +32,9 @@ class RolesViewCog(RolesBaseCog):
         tokens = q.split(None, 1)
         if tokens and tokens[0].isdigit():
             server_id = int(tokens[0])
+            if not can_target_guild(ctx.guild, server_id):
+                await send_cross_server_denied(ctx)
+                return
             resolved = self.bot.get_guild(server_id)
             if resolved is None:
                 await ctx.send(
@@ -144,6 +148,9 @@ class RolesViewCog(RolesBaseCog):
         tokens = args.strip().split(None, 1)
         if tokens and tokens[0].isdigit():
             server_id = int(tokens[0])
+            if not can_target_guild(ctx.guild, server_id):
+                await send_cross_server_denied(ctx)
+                return
             resolved = self.bot.get_guild(server_id)
             if resolved is None:
                 await ctx.send(

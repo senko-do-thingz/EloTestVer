@@ -458,17 +458,15 @@ _register_many(
     _cmd(
         "nickname",
         description=(
-            "Assign a short nickname to a server ID, used purely for file "
+            "Assign a short nickname to this server, used purely for file "
             "naming in -get_lb, -sum_lb, and the automatic monthly -decay "
-            "task (admin only). The prefix form works for any server's "
-            "admin, naming their own server. The slash form is only "
-            "available in the private/management guild, and can name any "
-            "server by ID."
+            "task (admin only). In the private/management guild, you can also "
+            "pass a <server_id> (or use /nickname) to name another server."
         ),
-        syntax="-nickname <server_id> <name>",
+        syntax="-nickname <name>",
         slash_syntax="/nickname server_id:<id> name:<text> (private guild only)",
         permission="Elo Bot Manager",
-        examples=("-nickname 123456789012345678 QS", "/nickname server_id:123456789012345678 name:QS"),
+        examples=("-nickname QS", "/nickname server_id:123456789012345678 name:QS"),
         admin=True,
     ),
     _cmd(
@@ -489,12 +487,13 @@ _register_many(
         "set_id",
         description=(
             "Sync all of this server's registered players' Discord IDs into "
-            "the archived lb/<server_id>/ leaderboard files (admin only)."
+            "the archived lb/ leaderboard files (admin only). In the "
+            "private/management guild, an optional <server_id> may be passed."
         ),
-        syntax="-set_id <server_id>",
+        syntax="-set_id",
         slash_syntax="Not available as a slash command.",
         permission="Elo Bot Manager",
-        examples=("-set_id 123456789012345678",),
+        examples=("-set_id",),
         admin=True,
         is_slash=False,
     ),
@@ -502,12 +501,14 @@ _register_many(
         "sum_lb",
         description=(
             "Calculate and export the total leaderboard for a specific "
-            "season from a given server's lb/ archive folder (admin only)."
+            "season from this server's lb/ archive folder (admin only). In "
+            "the private/management guild, an optional <server_id> may be "
+            "passed before <season>."
         ),
-        syntax="-sum_lb <server_id> <season>",
+        syntax="-sum_lb <season>",
         slash_syntax="Not available as a slash command.",
         permission="Elo Bot Manager",
-        examples=("-sum_lb 123456789012345678 S2", "-sum_lb 123456789012345678 2"),
+        examples=("-sum_lb S2", "-sum_lb 2"),
         admin=True,
         is_slash=False,
     ),
@@ -556,13 +557,14 @@ _register_many(
     _cmd(
         "counting",
         description=(
-            "Enable or disable the counting game in a channel of a given "
-            "server (admin only)."
+            "Enable or disable the counting game in a channel of this server "
+            "(admin only). In the private/management guild, an optional "
+            "<server_id> may be passed first."
         ),
-        syntax="-counting <server_id> <channel_name> <enable|disable>",
+        syntax="-counting <channel_name> <enable|disable>",
         slash_syntax="Not available as a slash command.",
         permission="Elo Bot Manager",
-        examples=("-counting 123456789012345678 counting enable",),
+        examples=("-counting counting enable", "-counting #counting disable"),
         admin=True,
         is_slash=False,
     ),
