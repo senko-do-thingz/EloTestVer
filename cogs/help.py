@@ -489,7 +489,7 @@ class HelpCog(commands.Cog):
             "register": "📜 Admin Help - Registration Commands",
             "stats": "📜 Admin Help - Stats Commands",
             "misc": "📜 Admin Help - League & Misc Commands",
-            "groups": "📜 Admin Help - Server Control & Groups",
+            "groups": "Admin Help - Server Control & Groups",
         }
         # The private/management-guild-only commands (lb_id, gld, st, hpbd,
         # log, support, status, ban_msg, unban_msg, lbs_id) only get their
