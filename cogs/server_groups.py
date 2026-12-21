@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 from config import NO_EMOJI, YES_EMOJI
 from db.elo_db import db_connection, db_exists
 from db.server_control_db import (
+    approve_and_link_group_request,
     block_guild,
     cancel_pending_requests_for_guild,
     clear_local_announce_channels,
@@ -31,7 +32,6 @@ from db.server_control_db import (
     is_guild_blocked,
     is_linked_secondary,
     is_server_active,
-    link_guild_to_group,
     list_blocked_guilds,
     list_pending_requests_for_primary,
     set_group_request_message,
@@ -41,6 +41,7 @@ from db.server_control_db import (
     update_group_request_channel,
 )
 from utils.guards import is_admin, is_admin_interaction, is_special_check_error
+from utils.lb_cache import invalidate as lb_cache_invalidate
 
 logger = logging.getLogger(__name__)
 
@@ -172,14 +173,16 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 secondary_guild.id,
             )
 
-    async def _run_cleanup_secondary(self, secondary_guild_id: int) -> None:
+    async def _run_cleanup_secondary(
+        self, secondary_guild_id: int, *, db_guild_id: int | None = None
+    ) -> None:
         import utils.league as _league_mod
 
         fn = getattr(_league_mod, "cleanup_secondary_league_roles", None)
         guild = self.bot.get_guild(secondary_guild_id) if self.bot else None
         if fn is not None and guild is not None:
             try:
-                await fn(self.bot, guild)
+                await fn(self.bot, guild, db_guild_id=db_guild_id)
                 return
             except Exception:
                 logger.exception(
@@ -342,26 +345,19 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     await interaction.response.send_message(msg, ephemeral=True)
                 return False, msg
 
-            won = transition_group_request(
+            won, err_reason = approve_and_link_group_request(
                 request_id,
-                "approved",
-                require_unexpired=True,
                 now=ts,
                 handled_by=actor_user_id,
             )
             if won is None:
-                msg = f"Join request `#{request_id}` is no longer pending."
+                msg = f"Cannot approve request `#{request_id}`: {err_reason}"
                 if interaction is not None:
                     await interaction.response.send_message(msg, ephemeral=True)
                 return False, msg
 
-            try:
-                link_guild_to_group(requester_guild_id, primary_guild_id, now=ts)
-            except ValueError as exc:
-                msg = f"Failed to link server: {exc}"
-                if interaction is not None:
-                    await interaction.response.send_message(msg, ephemeral=True)
-                return False, msg
+            lb_cache_invalidate(requester_guild_id)
+            lb_cache_invalidate(primary_guild_id)
 
             # Acknowledge interaction immediately (< 3s Discord deadline) before background backfill
             ack_msg = (
@@ -506,11 +502,15 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         gid = guild.id
         if is_linked_secondary(gid):
-            unlink_guild_from_group(gid)
+            prev_primary = unlink_guild_from_group(gid)
             clear_server_league_roles(gid)
             clear_local_announce_channels(gid)
+            lb_cache_invalidate(gid)
+            if prev_primary is not None:
+                lb_cache_invalidate(prev_primary)
         elif is_group_primary(gid):
             linked_ids, canceled_reqs = disband_group(gid)
+            lb_cache_invalidate(gid)
             for req in canceled_reqs:
                 await self._disable_request_message(
                     req,
@@ -519,10 +519,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     color=discord.Color.light_grey(),
                 )
             for lid in linked_ids:
-                if is_server_active(lid):
-                    await self._run_cleanup_secondary(lid)
-                else:
-                    clear_server_league_roles(lid)
+                lb_cache_invalidate(lid)
+                await self._run_cleanup_secondary(lid, db_guild_id=gid)
 
         canceled_outgoing = cancel_pending_requests_for_guild(gid)
         for req in canceled_outgoing:
@@ -730,6 +728,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         unlinked_ids, canceled_reqs = disband_group(
             ctx.guild.id, handled_by=ctx.author.id
         )
+        lb_cache_invalidate(ctx.guild.id)
         for req in canceled_reqs:
             await self._disable_request_message(
                 req,
@@ -738,10 +737,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 color=discord.Color.light_grey(),
             )
         for lid in unlinked_ids:
-            if is_server_active(lid):
-                await self._run_cleanup_secondary(lid)
-            else:
-                clear_server_league_roles(lid)
+            lb_cache_invalidate(lid)
+            await self._run_cleanup_secondary(lid, db_guild_id=ctx.guild.id)
 
         await message.edit(
             embed=discord.Embed(
@@ -959,12 +956,36 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             text=f"Request ID: {req['id']} | Use buttons or -group_approve {req['id']} / -group_deny {req['id']}"
         )
 
-        sent_msg = await req_channel.send(
-            content=ping_text or None,
-            embed=approval_embed,
-            view=build_group_approval_view(req["id"]),
-            allowed_mentions=discord.AllowedMentions(roles=True),
-        )
+        try:
+            sent_msg = await req_channel.send(
+                content=ping_text or None,
+                embed=approval_embed,
+                view=build_group_approval_view(req["id"]),
+                allowed_mentions=discord.AllowedMentions(roles=True),
+            )
+        except Exception as exc:
+            logger.exception(
+                "Failed to post group join request #%s to channel %s",
+                req["id"], req_channel.id,
+            )
+            transition_group_request(
+                req["id"],
+                "canceled",
+                require_unexpired=False,
+            )
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Failed to Send Join Request",
+                    description=(
+                        "Could not deliver the approval message to the Primary server's "
+                        "request channel (check bot permissions there).\n"
+                        f"Your request was canceled automatically so you can retry once fixed. ({exc})"
+                    ),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
         set_group_request_message(req["id"], req_channel.id, sent_msg.id)
 
         await ctx.send(
@@ -1195,8 +1216,12 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
 
         grp = get_group_for_guild(ctx.guild.id)
         gname = grp["group_name"] if grp else "Unknown Group"
-        await self._run_cleanup_secondary(ctx.guild.id)
+        primary_id = grp["primary_guild_id"] if grp else None
+        await self._run_cleanup_secondary(ctx.guild.id, db_guild_id=primary_id)
         unlink_guild_from_group(ctx.guild.id)
+        lb_cache_invalidate(ctx.guild.id)
+        if primary_id is not None:
+            lb_cache_invalidate(primary_id)
 
         await ctx.send(
             embed=discord.Embed(
@@ -1238,8 +1263,10 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             )
             return
 
-        await self._run_cleanup_secondary(server_id)
+        await self._run_cleanup_secondary(server_id, db_guild_id=ctx.guild.id)
         unlink_guild_from_group(server_id)
+        lb_cache_invalidate(server_id)
+        lb_cache_invalidate(ctx.guild.id)
 
         await ctx.send(
             embed=discord.Embed(

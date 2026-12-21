@@ -217,3 +217,81 @@ def test_join_warns_when_local_db_has_players_and_on_guild_remove_cleans_up(grou
     run(cog.on_guild_remove(primary_guild))
     assert scdb.is_group_primary(100) is False
     assert scdb.is_linked_secondary(202) is False
+
+
+def test_review_bug2_bug3_bug4_disband_cleanup_failed_send_and_cache_invalidation(group_env, monkeypatch):
+    from utils import lb_cache
+
+    lb_cache.invalidate_all()
+
+    # Bug #3: req_channel.send raises Forbidden -> request auto-canceled so retry succeeds
+    req_ch = _FakeChannel(9001, 100)
+    fail_send = AsyncMock(
+        side_effect=discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")
+    )
+    orig_send = req_ch.send
+    req_ch.send = fail_send
+
+    primary_guild = _make_guild(100, "Primary HQ", channels=[req_ch])
+    sec_guild = _make_guild(202, "Secondary Guild", manage_roles=True)
+
+    # Create a bot-created role on Secondary so we can verify Bug #2 cleanup while shut down
+    class _RoleStub:
+        def __init__(self, rid: int, name: str, position: int = 5):
+            self.id = rid
+            self.name = name
+            self.position = position
+            self.members = []
+            self.deleted = False
+
+        def __ge__(self, other):
+            return self.position >= other.position
+
+        async def delete(self, reason=None):
+            self.deleted = True
+
+    bot_role = _RoleStub(20201, "Gold", position=5)
+    sec_guild.roles = [bot_role]
+    sec_guild.me.top_role = _RoleStub(99999, "EloBot", position=100)
+
+    guilds = {100: primary_guild, 202: sec_guild}
+    bot = SimpleNamespace(
+        user=SimpleNamespace(id=1),
+        get_guild=lambda gid: guilds.get(gid),
+        get_channel=lambda cid: req_ch if cid == 9001 else None,
+        get_user=lambda uid: None,
+        wait_for=AsyncMock(return_value=(SimpleNamespace(emoji=YES_EMOJI), SimpleNamespace(id=42))),
+    )
+    cog = ServerGroupsCog(bot)
+    scdb.create_group(100, "Alpha", 9001)
+
+    ctx_sec = _make_ctx(sec_guild, bot, user_id=77)
+    run(cog.group_join.callback(cog, ctx_sec, group_name="Alpha"))
+    assert scdb.get_pending_request_for_pair(202, 100) is None
+    assert "Failed to Send" in ctx_sec.sent[-1].kwargs["embed"].title
+
+    # Restore send -> retry immediately succeeds (not blocked for 24h!)
+    req_ch.send = orig_send
+    run(cog.group_join.callback(cog, ctx_sec, group_name="Alpha"))
+    pending = scdb.get_pending_request_for_pair(202, 100)
+    assert pending is not None
+
+    # Bug #4: pre-existing standalone lb_cache on Secondary & Primary invalidated on approve
+    lb_cache.put(202, "elo", 0, b"old-standalone-png")
+    lb_cache.put(100, "elo", 0, b"old-primary-png")
+
+    ctx_pri = _make_ctx(primary_guild, bot, user_id=42)
+    run(cog.group_approve.callback(cog, ctx_pri, pending["id"]))
+    assert scdb.is_linked_secondary(202) is True
+    assert (202, "elo", 0) not in lb_cache._cache
+    assert (100, "elo", 0) not in lb_cache._cache
+
+    # Bug #2: Secondary is SHUT DOWN, yet -group_disband MUST still delete bot-created Discord role
+    scdb.set_server_active(202, False)
+    scdb.upsert_server_league_role(202, "Gold", 20201, created_by_bot=True)
+    lb_cache.put(100, "elo", 0, b"linked-primary-png")
+
+    run(cog.group_disband.callback(cog, ctx_pri))
+    assert bot_role.deleted is True
+    assert scdb.get_server_league_roles(202) == []
+    assert (100, "elo", 0) not in lb_cache._cache

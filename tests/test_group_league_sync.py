@@ -325,3 +325,45 @@ def test_shutdown_skips_fanout_reconcile_on_start_and_c_reg_clears_all_active_se
     assert res.roles.removed == 2
     assert p_gold not in p_alice.roles
     assert s_gold not in s_alice.roles
+
+
+def test_review_bug1_reconcile_on_start_strips_stale_roles_after_c_reg_while_shut_down(sync_env):
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, True)
+
+    p_gold = _FakeRole(1002, "Gold", colour=discord.Colour.gold())
+    s_gold = _FakeRole(2002, "Gold", colour=discord.Colour.gold())
+    scdb.upsert_server_league_role(sec_id, "Gold", 2002, created_by_bot=True)
+
+    p_alice = _FakeMember(10, "Alice", roles=[p_gold])
+    s_alice = _FakeMember(10, "Alice", roles=[s_gold])
+    p_gold.members.append(p_alice)
+    s_gold.members.append(s_alice)
+
+    primary_guild = _FakeGuild(primary_id, "Primary", roles=[p_gold], members=[p_alice])
+    sec_guild = _FakeGuild(sec_id, "Secondary", roles=[s_gold], members=[s_alice])
+
+    set_leagues(primary_id, [("Gold", 500, None, "n", "h", 1002, 1)])
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('10', 'Alice', 600, 3, 0)"
+        )
+        conn.commit()
+
+    bot = SimpleNamespace(get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid))
+
+    # 1. Secondary shuts down; Primary runs season-end -c_reg (skips shut-down Secondary & wipes players)
+    scdb.set_server_active(sec_id, False)
+    res = run(clear_all_registrations(bot, primary_id))
+    assert res.players_cleared == 1
+    assert p_gold not in p_alice.roles
+    assert s_gold in s_alice.roles  # Still wearing stale previous-season role while shut down
+
+    # 2. Secondary runs /start -> reconcile_secondary_on_start MUST strip stale Gold from Alice!
+    scdb.set_server_active(sec_id, True)
+    rec = run(reconcile_secondary_on_start(bot, sec_guild, delay=0.0))
+    assert rec["stripped_stale"] == 1
+    assert s_gold not in s_alice.roles

@@ -336,9 +336,6 @@ async def load_extensions():
 async def main():
     seed_existing_elo_servers_on_startup()
     await load_extensions()
-    from cogs.server_groups import GroupApprovalButton
-
-    bot.add_dynamic_items(GroupApprovalButton)
     await bot.start(get_discord_token())
 
 

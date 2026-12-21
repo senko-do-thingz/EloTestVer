@@ -579,6 +579,7 @@ async def _cleanup_single_secondary_role(
     created_by_bot: bool,
     reason: str,
     delay: float = 0.25,
+    db_guild_id: int | None = None,
 ) -> None:
     if role is None:
         return
@@ -611,8 +612,9 @@ async def _cleanup_single_secondary_role(
         members_by_id[m.id] = m
 
     # Fallback check against registered DB players in case cache is partial
-    if db_exists(secondary_guild.id):
-        with db_connection(secondary_guild.id) as (_conn, cursor):
+    lookup_gid = secondary_guild.id if db_guild_id is None else int(db_guild_id)
+    if db_exists(lookup_gid):
+        with db_connection(lookup_gid) as (_conn, cursor):
             cursor.execute("SELECT id FROM players")
             db_pids = [row[0] for row in cursor.fetchall()]
         for pid_raw in db_pids:
@@ -727,6 +729,7 @@ async def cleanup_secondary_league_roles(
     *,
     delay: float = 0.25,
     reason: str = "Left EloBot server group",
+    db_guild_id: int | None = None,
 ) -> int:
     """Clean up mapped league roles on secondary_guild respecting created_by_bot."""
     rows = get_server_league_roles(secondary_guild.id)
@@ -741,6 +744,7 @@ async def cleanup_secondary_league_roles(
             created_by_bot=row["created_by_bot"],
             reason=reason,
             delay=delay,
+            db_guild_id=db_guild_id,
         )
         cleaned += 1
 
@@ -812,6 +816,51 @@ async def reconcile_secondary_on_start(
         bot, primary_id, secondary_guild, delay=delay, backfill=True
     )
     stats["removed"] = removed
+
+    # Strip stale league roles from members who are no longer active registered
+    # players (for example, after Primary ran season-end -c_reg while this
+    # secondary server was shut down and the players table is now empty).
+    active_player_ids: set[int] = set()
+    if db_exists(primary_id):
+        with db_connection(primary_id) as (_conn, cursor):
+            cursor.execute("SELECT id, games_won, games_lost FROM players")
+            for pid_raw, gw, gl in cursor.fetchall():
+                try:
+                    if int(gw) + int(gl) > 0:
+                        active_player_ids.add(int(pid_raw))
+                except (TypeError, ValueError):
+                    continue
+
+    me = getattr(secondary_guild, "me", None)
+    can_manage = me is not None and getattr(me.guild_permissions, "manage_roles", False)
+    bot_top_role = getattr(me, "top_role", None) if me is not None else None
+    stripped_stale = 0
+
+    if can_manage:
+        fresh_role_by_id = {r.id: r for r in secondary_guild.roles}
+        for row in get_server_league_roles(secondary_guild.id):
+            role = fresh_role_by_id.get(row["role_id"])
+            if role is None:
+                continue
+            if bot_top_role is not None and role >= bot_top_role:
+                continue
+            for member in list(getattr(role, "members", []) or []):
+                if member.id in active_player_ids:
+                    continue
+                try:
+                    await member.remove_roles(
+                        role, reason="EloBot league reconcile on /start"
+                    )
+                    stripped_stale += 1
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                except Exception:
+                    logger.exception(
+                        "Failed to strip stale league role %s from member %s in guild %s",
+                        role.id, member.id, secondary_guild.id,
+                    )
+
+    stats["stripped_stale"] = stripped_stale
     return stats
 
 

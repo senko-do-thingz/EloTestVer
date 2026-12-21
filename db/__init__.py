@@ -50,6 +50,7 @@ from .counting_db import (  # noqa: F401
 from .server_control_db import (  # noqa: F401
     REQUEST_TTL_SECONDS,
     add_local_announce_channel_id,
+    approve_and_link_group_request,
     block_guild,
     cancel_pending_requests_for_guild,
     clear_local_announce_channels,

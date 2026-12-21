@@ -771,6 +771,102 @@ def transition_group_request(
         return updated
 
 
+def approve_and_link_group_request(
+    request_id: int,
+    *,
+    now: int | None = None,
+    handled_by: int | None = None,
+) -> tuple[dict | None, str | None]:
+    """Atomically approve a pending join request and link the server in one transaction.
+
+    Returns ``(updated_request, None)`` on success. On failure rolls back the
+    entire transaction so the request is never left stuck in ``approved`` while
+    unlinked, returning ``(None, error_reason)``.
+    """
+    ts = _now_ts(now)
+    with server_control_connection() as (conn, cursor):
+        cursor.execute(
+            """
+            SELECT id, requester_guild_id, primary_guild_id, requester_user_id,
+                   channel_id, message_id, status, created_at, expires_at,
+                   handled_by, handled_at
+            FROM server_group_requests
+            WHERE id=?
+            """,
+            (int(request_id),),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None, "Request not found."
+
+        req = _request_row_to_dict(row)
+        if req["status"] != "pending" or req["expires_at"] <= ts:
+            return None, "Request is no longer pending."
+
+        lid = req["requester_guild_id"]
+        pid = req["primary_guild_id"]
+        if lid == pid:
+            return None, "A server cannot link to itself."
+
+        # Validate star-topology invariants before committing any write
+        cursor.execute("SELECT 1 FROM server_groups WHERE primary_guild_id=?", (pid,))
+        if cursor.fetchone() is None:
+            return None, "Target server is not a registered group primary."
+
+        cursor.execute("SELECT 1 FROM server_group_members WHERE linked_guild_id=?", (pid,))
+        if cursor.fetchone() is not None:
+            return None, "Target primary server is itself a linked secondary."
+
+        cursor.execute("SELECT 1 FROM server_groups WHERE primary_guild_id=?", (lid,))
+        if cursor.fetchone() is not None:
+            return (
+                None,
+                "A server that owns a group cannot join another group. Disband its group first.",
+            )
+
+        cursor.execute("SELECT 1 FROM server_group_members WHERE linked_guild_id=?", (lid,))
+        if cursor.fetchone() is not None:
+            return None, "This server is already linked to a group."
+
+        cursor.execute(
+            """
+            UPDATE server_group_requests
+            SET status='approved', handled_by=?, handled_at=?
+            WHERE id=? AND status='pending' AND expires_at > ?
+            """,
+            (handled_by, ts, int(request_id), ts),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            return None, "Request is no longer pending."
+
+        try:
+            cursor.execute(
+                """
+                INSERT INTO server_group_members (linked_guild_id, primary_guild_id, joined_at)
+                VALUES (?, ?, ?)
+                """,
+                (lid, pid, ts),
+            )
+        except sqlite3.IntegrityError as exc:
+            conn.rollback()
+            return None, f"Failed to link server: {exc}"
+
+        cursor.execute(
+            """
+            SELECT id, requester_guild_id, primary_guild_id, requester_user_id,
+                   channel_id, message_id, status, created_at, expires_at,
+                   handled_by, handled_at
+            FROM server_group_requests
+            WHERE id=?
+            """,
+            (int(request_id),),
+        )
+        updated = _request_row_to_dict(cursor.fetchone())
+        conn.commit()
+        return updated, None
+
+
 def expire_stale_requests(*, now: int | None = None) -> list[dict]:
     """Mark all expired pending requests as 'expired' and return them."""
     ts = _now_ts(now)

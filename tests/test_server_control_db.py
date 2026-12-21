@@ -172,3 +172,26 @@ def test_league_roles_nocase_and_local_announce(isolated_control_db):
     assert scdb.get_local_announce_channel_ids(200) == [901, 902]
     assert scdb.remove_local_announce_channel_id(200, 901) is True
     assert scdb.get_local_announce_channel_ids(200) == [902]
+
+
+def test_approve_and_link_is_atomic_and_rolls_back_on_invariant_failure(isolated_control_db):
+    scdb.create_group(100, "Main", 5000, now=1000)
+    scdb.create_group(300, "Other", 5001, now=1000)
+
+    # Requester 200 submits request to Main, then links to Other before Main approves
+    req = scdb.create_group_request(200, 100, 777, ttl_seconds=3600, now=1000)
+    scdb.link_guild_to_group(200, 300, now=1010)
+
+    # Atomic approve+link must fail AND leave request in 'pending' (never stuck 'approved')
+    won, err = scdb.approve_and_link_group_request(req["id"], now=1020, handled_by=42)
+    assert won is None
+    assert err is not None
+    assert scdb.get_group_request(req["id"])["status"] == "pending"
+    assert scdb.resolve_canonical_guild_id(200) == 300
+
+    # Once unlinked from Other, approve+link succeeds atomically in one transaction
+    scdb.unlink_guild_from_group(200)
+    won2, err2 = scdb.approve_and_link_group_request(req["id"], now=1030, handled_by=42)
+    assert won2 is not None and err2 is None
+    assert won2["status"] == "approved"
+    assert scdb.resolve_canonical_guild_id(200) == 100

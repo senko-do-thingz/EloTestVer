@@ -82,12 +82,14 @@ def put(guild_id: int, category: str, page: int, png_bytes: bytes) -> None:
 
 
 def invalidate(guild_id: int) -> None:
-    """Clear the entire cache for a guild (call this after every Elo change)."""
-    cid = _canonical(guild_id)
-    keys = [k for k in _cache if k[0] == cid]
+    """Clear the cache for both physical guild_id and its canonical guild ID."""
+    gid = int(guild_id)
+    cid = _canonical(gid)
+    targets = {gid, cid}
+    keys = [k for k in _cache if k[0] in targets]
     for k in keys:
         del _cache[k]
-    logger.debug("LB cache invalidated for guild %s (%d entries removed)", cid, len(keys))
+    logger.debug("LB cache invalidated for guild %s (%d entries removed)", targets, len(keys))
 
 
 def invalidate_all() -> None:

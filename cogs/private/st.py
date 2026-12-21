@@ -106,7 +106,9 @@ class PrivateStCog(commands.Cog, name="PrivateSt"):
             rank = cursor.fetchone()[0] + 1
 
             leagues = get_leagues(server_id)
-            league_line = format_league_stat_line(leagues, elo, games_won, games_lost, cursor)
+            league_line = format_league_stat_line(
+                leagues, elo, games_won, games_lost, cursor, guild_id=server_id
+            )
             elo_line = f"🔥 Elo: {elo} (#{rank})" if total_games > 0 else "🔥 Elo: -"
             mention_inline = await self._safe_fetch_mention(player_id)
             header = f"**{name}** ({mention_inline})"
