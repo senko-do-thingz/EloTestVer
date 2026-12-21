@@ -40,7 +40,12 @@ from db.server_control_db import (
     unlink_guild_from_group,
     update_group_request_channel,
 )
-from utils.guards import is_admin, is_admin_interaction, is_special_check_error
+from utils.guards import (
+    check_view_server_active,
+    is_admin,
+    is_admin_interaction,
+    is_special_check_error,
+)
 from utils.lb_cache import invalidate as lb_cache_invalidate
 
 logger = logging.getLogger(__name__)
@@ -119,6 +124,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._provision_tasks: dict[int, asyncio.Task] = {}
 
     async def cog_load(self) -> None:
         if self.bot is not None and hasattr(self.bot, "add_dynamic_items"):
@@ -129,6 +135,10 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     def cog_unload(self) -> None:
         if self.sweep_expired_requests.is_running():
             self.sweep_expired_requests.cancel()
+        for task in list(self._provision_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._provision_tasks.clear()
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
         if is_special_check_error(error):
@@ -157,6 +167,37 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     # Internal hooks to Task 06 league provisioning / cleanup
     # ------------------------------------------------------------------
 
+    def _start_provision_task(
+        self, primary_guild_id: int, secondary_guild: discord.Guild
+    ) -> asyncio.Task:
+        sid = secondary_guild.id
+        existing = self._provision_tasks.get(sid)
+        if existing is not None and not existing.done():
+            existing.cancel()
+        task = asyncio.create_task(
+            self._run_provision_secondary(primary_guild_id, secondary_guild)
+        )
+        self._provision_tasks[sid] = task
+
+        def _done(_t: asyncio.Task) -> None:
+            if self._provision_tasks.get(sid) is _t:
+                self._provision_tasks.pop(sid, None)
+
+        task.add_done_callback(_done)
+        return task
+
+    async def _cancel_provision_task(self, secondary_guild_id: int) -> None:
+        task = self._provision_tasks.pop(int(secondary_guild_id), None)
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
     async def _run_provision_secondary(
         self, primary_guild_id: int, secondary_guild: discord.Guild
     ) -> None:
@@ -167,6 +208,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             return
         try:
             await fn(self.bot, primary_guild_id, secondary_guild)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             logger.exception(
                 "Background role provisioning failed for secondary guild %s",
@@ -176,6 +219,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     async def _run_cleanup_secondary(
         self, secondary_guild_id: int, *, db_guild_id: int | None = None
     ) -> None:
+        await self._cancel_provision_task(secondary_guild_id)
         import utils.league as _league_mod
 
         fn = getattr(_league_mod, "cleanup_secondary_league_roles", None)
@@ -377,9 +421,16 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 ),
                 color=discord.Color.green(),
             )
-            asyncio.create_task(
-                self._run_provision_secondary(primary_guild_id, target_guild)
-            )
+            for other_req in won.get("canceled_other_requests") or []:
+                await self._disable_request_message(
+                    other_req,
+                    status_title=f"Join Request #{other_req['id']} Canceled",
+                    status_note=(
+                        f"{self._guild_label(requester_guild_id)} joined another server group."
+                    ),
+                    color=discord.Color.light_grey(),
+                )
+            self._start_provision_task(primary_guild_id, target_guild)
             await self._notify_requester_dm(
                 req["requester_user_id"],
                 discord.Embed(
@@ -453,6 +504,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     async def handle_approval_button(
         self, interaction: discord.Interaction, action: str, request_id: int
     ) -> None:
+        if not await check_view_server_active(interaction):
+            return
         if not is_admin_interaction(interaction) or interaction.guild is None:
             await interaction.response.send_message(
                 "You need the `Elo Bot Manager` role on this server to handle join requests.",
@@ -502,6 +555,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         gid = guild.id
         if is_linked_secondary(gid):
+            await self._cancel_provision_task(gid)
             prev_primary = unlink_guild_from_group(gid)
             clear_server_league_roles(gid)
             clear_local_announce_channels(gid)
@@ -839,6 +893,19 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             )
             return
 
+        if not is_server_active(primary_id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Primary Server Shut Down",
+                    description=(
+                        f"Group **{discord.utils.escape_markdown(grp['group_name'])}** is currently "
+                        "not accepting join requests because its Primary server is shut down."
+                    ),
+                    color=discord.Color.orange(),
+                )
+            )
+            return
+
         existing_pending = get_pending_request_for_pair(guild.id, primary_id)
         if existing_pending is not None:
             await ctx.send(
@@ -906,6 +973,57 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     )
                     return
 
+                # Re-validate state after the confirmation wait window
+                if is_linked_secondary(guild.id) or is_group_primary(guild.id):
+                    await ctx.send(
+                        embed=discord.Embed(
+                            title="Join Request Aborted",
+                            description="This server's group membership changed while waiting for confirmation.",
+                            color=discord.Color.red(),
+                        )
+                    )
+                    return
+                grp = get_group_by_primary(primary_id)
+                if grp is None:
+                    await ctx.send(
+                        embed=discord.Embed(
+                            title="Group No Longer Exists",
+                            description="The target server group was disbanded while waiting for confirmation.",
+                            color=discord.Color.red(),
+                        )
+                    )
+                    return
+                if not is_server_active(primary_id):
+                    await ctx.send(
+                        embed=discord.Embed(
+                            title="Primary Server Shut Down",
+                            description="The target group's Primary server is currently shut down.",
+                            color=discord.Color.orange(),
+                        )
+                    )
+                    return
+                if is_guild_blocked(primary_id, guild.id):
+                    await ctx.send(
+                        embed=discord.Embed(
+                            title="Request Blocked",
+                            description=(
+                                f"This server is blocked from requesting to join "
+                                f"**{discord.utils.escape_markdown(grp['group_name'])}**."
+                            ),
+                            color=discord.Color.red(),
+                        )
+                    )
+                    return
+                if get_pending_request_for_pair(guild.id, primary_id) is not None:
+                    await ctx.send(
+                        embed=discord.Embed(
+                            title="Request Already Pending",
+                            description="A pending join request already exists for this group.",
+                            color=discord.Color.orange(),
+                        )
+                    )
+                    return
+
         primary_guild = self.bot.get_guild(primary_id) if self.bot else None
         req_channel = (
             primary_guild.get_channel(grp["request_channel_id"])
@@ -925,7 +1043,17 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             )
             return
 
-        req = create_group_request(guild.id, primary_id, ctx.author.id)
+        try:
+            req = create_group_request(guild.id, primary_id, ctx.author.id)
+        except ValueError as exc:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Cannot Send Join Request",
+                    description=str(exc),
+                    color=discord.Color.red(),
+                )
+            )
+            return
         manager_role = discord.utils.get(primary_guild.roles, name="Elo Bot Manager")
         ping_text = manager_role.mention if manager_role is not None else ""
 
@@ -979,7 +1107,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     description=(
                         "Could not deliver the approval message to the Primary server's "
                         "request channel (check bot permissions there).\n"
-                        f"Your request was canceled automatically so you can retry once fixed. ({exc})"
+                        "Your request was canceled automatically so you can retry once fixed."
                     ),
                     color=discord.Color.red(),
                 )

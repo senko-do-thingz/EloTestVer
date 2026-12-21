@@ -195,3 +195,23 @@ def test_approve_and_link_is_atomic_and_rolls_back_on_invariant_failure(isolated
     assert won2 is not None and err2 is None
     assert won2["status"] == "approved"
     assert scdb.resolve_canonical_guild_id(200) == 100
+
+
+def test_approve_cancels_pending_requests_to_other_primaries(isolated_control_db):
+    scdb.create_group(100, "GroupA", 5000, now=1000)
+    scdb.create_group(300, "GroupB", 5001, now=1000)
+
+    req_a = scdb.create_group_request(200, 100, 777, ttl_seconds=3600, now=1000)
+    req_b = scdb.create_group_request(200, 300, 777, ttl_seconds=3600, now=1005)
+    scdb.set_group_request_message(req_b["id"], 5001, 99999)
+
+    won, err = scdb.approve_and_link_group_request(req_a["id"], now=1010, handled_by=42)
+    assert won is not None and err is None
+    assert [r["id"] for r in won["canceled_other_requests"]] == [req_b["id"]]
+    assert scdb.get_group_request(req_b["id"])["status"] == "canceled"
+
+    # Even if 200 leaves GroupA immediately, Primary B cannot hijack it via stale req_b
+    scdb.unlink_guild_from_group(200)
+    hijack, hijack_err = scdb.approve_and_link_group_request(req_b["id"], now=1020, handled_by=99)
+    assert hijack is None and hijack_err is not None
+    assert scdb.is_linked_secondary(200) is False

@@ -666,8 +666,23 @@ async def provision_secondary_league_roles(
     failed = 0
 
     for name, _mi, _ma, _mik, _mak, primary_role_id, _disc in leagues:
+        # Abort immediately if the secondary server was unlinked mid-provisioning
+        if resolve_canonical_guild_id(secondary_guild.id) != int(primary_guild_id):
+            logger.info(
+                "Aborting league role provisioning for guild %s: no longer linked to %s",
+                secondary_guild.id, primary_guild_id,
+            )
+            return {
+                "created": created,
+                "reused": reused,
+                "failed": failed,
+                "backfilled": 0,
+            }
+
         existing = sec_roles_by_lower.get(name.casefold())
         if existing is not None:
+            if resolve_canonical_guild_id(secondary_guild.id) != int(primary_guild_id):
+                return {"created": created, "reused": reused, "failed": failed, "backfilled": 0}
             upsert_server_league_role(
                 secondary_guild.id, name, existing.id, created_by_bot=False
             )
@@ -690,6 +705,12 @@ async def provision_secondary_league_roles(
                 hoist=hoist,
                 reason="EloBot server group league provisioning",
             )
+            if resolve_canonical_guild_id(secondary_guild.id) != int(primary_guild_id):
+                try:
+                    await new_role.delete(reason="EloBot server unlinked during provisioning")
+                except Exception:
+                    pass
+                return {"created": created, "reused": reused, "failed": failed, "backfilled": 0}
             sec_roles_by_lower[name.casefold()] = new_role
             upsert_server_league_role(
                 secondary_guild.id, name, new_role.id, created_by_bot=True
@@ -697,6 +718,8 @@ async def provision_secondary_league_roles(
             created += 1
             if delay > 0:
                 await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             logger.exception(
                 "Failed to provision league role '%s' in guild %s",
@@ -705,7 +728,7 @@ async def provision_secondary_league_roles(
             failed += 1
 
     backfilled = 0
-    if backfill:
+    if backfill and resolve_canonical_guild_id(secondary_guild.id) == int(primary_guild_id):
         try:
             backfilled, _missing, _adds, _rems = await sync_league_roles(
                 secondary_guild, silent=True
@@ -1035,3 +1058,45 @@ async def sync_league_roles_for_group(
                 [(lname,) for lname in discovered_names],
             )
             conn.commit()
+
+
+def write_decay_league_changes_file(
+    guild_id: int,
+    changes: list[tuple[str, int, int, int]],
+    player_info: dict[str, tuple[str, int]],
+    league_changes_file: str,
+) -> int:
+    """Compute pre-decay vs. post-decay league changes across the entire shared DB.
+
+    Unlike member-cached role sync (which skips players not in Primary's guild),
+    this ensures Secondary-only players on the shared leaderboard appear in the
+    consolidated monthly decay league-changes summary.
+    Returns the number of league transitions written.
+    """
+    leagues = get_leagues(guild_id)
+    if not leagues or not changes:
+        return 0
+
+    lines: list[str] = []
+    for player_id_raw, old_elo, new_elo, _games_this_month in changes:
+        info = player_info.get(str(player_id_raw))
+        if not info:
+            continue
+        pname, total_games = info
+        if int(total_games) <= 0:
+            continue
+        old_league = pick_league_name_for_elo(leagues, int(old_elo))
+        new_league = pick_league_name_for_elo(leagues, int(new_elo))
+        if (
+            old_league is None
+            or new_league is None
+            or old_league.casefold() == new_league.casefold()
+        ):
+            continue
+        safe_name = discord.utils.escape_markdown(str(pname))
+        lines.append(f"**{safe_name}**: {old_league} -> {new_league}\n")
+
+    if lines:
+        with open(league_changes_file, "a", encoding="utf-8") as f:
+            f.writelines(lines)
+    return len(lines)

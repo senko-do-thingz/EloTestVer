@@ -142,8 +142,13 @@ def _run_migrations(conn: sqlite3.Connection, cursor: sqlite3.Cursor) -> None:
 
 
 @contextmanager
-def server_control_connection():
-    """Yield (conn, cursor) for server_control.db, creating/migrating safely."""
+def server_control_connection(*, immediate: bool = False):
+    """Yield (conn, cursor) for server_control.db, creating/migrating safely.
+
+    When ``immediate=True``, starts a ``BEGIN IMMEDIATE`` write transaction
+    upfront so concurrent topology checks cannot interleave before acquiring
+    a write lock.
+    """
     db_path = get_server_control_db_path()
     abs_path = os.path.abspath(db_path)
     parent = os.path.dirname(db_path)
@@ -151,7 +156,7 @@ def server_control_connection():
         os.makedirs(parent, exist_ok=True)
 
     existed_before = os.path.isfile(db_path)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, isolation_level=None if immediate else "")
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
@@ -165,8 +170,17 @@ def server_control_connection():
             with _migrated_control_dbs_lock:
                 _migrated_control_dbs.add(abs_path)
 
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
+
         yield conn, cursor
+    except BaseException:
+        if immediate and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
+        if immediate and conn.in_transaction:
+            conn.execute("COMMIT")
         conn.close()
 
 
@@ -416,7 +430,7 @@ def create_group(
         raise ValueError("Group name cannot be empty.")
 
     ts = _now_ts(now)
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         cursor.execute(
             "SELECT 1 FROM server_group_members WHERE linked_guild_id=?", (gid,)
         )
@@ -472,7 +486,7 @@ def link_guild_to_group(
         raise ValueError("A server cannot link to itself.")
 
     ts = _now_ts(now)
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         # Target must be an existing Primary and not itself a linked secondary
         cursor.execute("SELECT 1 FROM server_groups WHERE primary_guild_id=?", (pid,))
         if cursor.fetchone() is None:
@@ -507,7 +521,7 @@ def link_guild_to_group(
 def unlink_guild_from_group(linked_guild_id: int) -> int | None:
     """Remove linked_guild_id from its group. Returns previous primary_guild_id or None."""
     lid = int(linked_guild_id)
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         cursor.execute(
             "SELECT primary_guild_id FROM server_group_members WHERE linked_guild_id=?",
             (lid,),
@@ -538,7 +552,7 @@ def disband_group(
     """
     pid = int(primary_guild_id)
     ts = _now_ts(now)
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         cursor.execute(
             "SELECT linked_guild_id FROM server_group_members WHERE primary_guild_id=? ORDER BY joined_at ASC",
             (pid,),
@@ -608,7 +622,7 @@ def create_group_request(
     ts = _now_ts(now)
     expires_at = ts + int(ttl_seconds)
 
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         # Expire any already-stale pending request for this pair before inserting
         cursor.execute(
             """
@@ -734,7 +748,7 @@ def transition_group_request(
     transitioned, or had expired.
     """
     ts = _now_ts(now)
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         if require_unexpired:
             cursor.execute(
                 """
@@ -779,12 +793,16 @@ def approve_and_link_group_request(
 ) -> tuple[dict | None, str | None]:
     """Atomically approve a pending join request and link the server in one transaction.
 
+    Also cancels any other pending join requests submitted by the same
+    requester to other Primaries (returned under ``updated["canceled_other_requests"]``)
+    so stale approval buttons on other Primaries cannot later hijack the server.
+
     Returns ``(updated_request, None)`` on success. On failure rolls back the
     entire transaction so the request is never left stuck in ``approved`` while
     unlinked, returning ``(None, error_reason)``.
     """
     ts = _now_ts(now)
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         cursor.execute(
             """
             SELECT id, requester_guild_id, primary_guild_id, requester_user_id,
@@ -797,28 +815,34 @@ def approve_and_link_group_request(
         )
         row = cursor.fetchone()
         if not row:
+            conn.rollback()
             return None, "Request not found."
 
         req = _request_row_to_dict(row)
         if req["status"] != "pending" or req["expires_at"] <= ts:
+            conn.rollback()
             return None, "Request is no longer pending."
 
         lid = req["requester_guild_id"]
         pid = req["primary_guild_id"]
         if lid == pid:
+            conn.rollback()
             return None, "A server cannot link to itself."
 
         # Validate star-topology invariants before committing any write
         cursor.execute("SELECT 1 FROM server_groups WHERE primary_guild_id=?", (pid,))
         if cursor.fetchone() is None:
+            conn.rollback()
             return None, "Target server is not a registered group primary."
 
         cursor.execute("SELECT 1 FROM server_group_members WHERE linked_guild_id=?", (pid,))
         if cursor.fetchone() is not None:
+            conn.rollback()
             return None, "Target primary server is itself a linked secondary."
 
         cursor.execute("SELECT 1 FROM server_groups WHERE primary_guild_id=?", (lid,))
         if cursor.fetchone() is not None:
+            conn.rollback()
             return (
                 None,
                 "A server that owns a group cannot join another group. Disband its group first.",
@@ -826,6 +850,7 @@ def approve_and_link_group_request(
 
         cursor.execute("SELECT 1 FROM server_group_members WHERE linked_guild_id=?", (lid,))
         if cursor.fetchone() is not None:
+            conn.rollback()
             return None, "This server is already linked to a group."
 
         cursor.execute(
@@ -852,6 +877,33 @@ def approve_and_link_group_request(
             conn.rollback()
             return None, f"Failed to link server: {exc}"
 
+        # Cancel all other pending join requests from this requester to other Primaries
+        cursor.execute(
+            """
+            SELECT id, requester_guild_id, primary_guild_id, requester_user_id,
+                   channel_id, message_id, status, created_at, expires_at,
+                   handled_by, handled_at
+            FROM server_group_requests
+            WHERE requester_guild_id=? AND id != ? AND status='pending'
+            ORDER BY id ASC
+            """,
+            (lid, int(request_id)),
+        )
+        canceled_others = [_request_row_to_dict(r) for r in cursor.fetchall()]
+        if canceled_others:
+            cursor.execute(
+                """
+                UPDATE server_group_requests
+                SET status='canceled', handled_by=?, handled_at=?
+                WHERE requester_guild_id=? AND id != ? AND status='pending'
+                """,
+                (handled_by, ts, lid, int(request_id)),
+            )
+            for other in canceled_others:
+                other["status"] = "canceled"
+                other["handled_by"] = handled_by
+                other["handled_at"] = ts
+
         cursor.execute(
             """
             SELECT id, requester_guild_id, primary_guild_id, requester_user_id,
@@ -863,6 +915,7 @@ def approve_and_link_group_request(
             (int(request_id),),
         )
         updated = _request_row_to_dict(cursor.fetchone())
+        updated["canceled_other_requests"] = canceled_others
         conn.commit()
         return updated, None
 
@@ -957,7 +1010,7 @@ def block_guild(
         raise ValueError("A server cannot block itself.")
 
     ts = _now_ts(now)
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         cursor.execute(
             """
             INSERT INTO server_group_blocks (primary_guild_id, blocked_guild_id, blocked_at)

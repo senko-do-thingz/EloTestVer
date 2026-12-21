@@ -275,6 +275,19 @@ def check_guild_active_for_command(
     return is_server_active(guild_id)
 
 
+async def check_view_server_active(interaction: discord.Interaction) -> bool:
+    """Component-interaction counterpart of the global /shutdown execution gate.
+
+    Blocks button/select/modal interactions on shut-down guilds (since
+    CommandTree.interaction_check only runs for slash commands).
+    """
+    guild_id = interaction.guild_id
+    if guild_id is None or is_server_active(guild_id):
+        return True
+    await send_special_check_error(interaction, ServerInactiveAppError(guild_id))
+    return False
+
+
 def _resolve_primary_display_name(bot, primary_guild_id: int) -> str:
     if bot is not None:
         primary_guild = bot.get_guild(primary_guild_id)

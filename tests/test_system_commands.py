@@ -110,13 +110,13 @@ def test_admin_guard_requires_exact_manager_role():
     assert not is_admin(ctx("elo bot manager"))
 
 
-def test_private_access_is_scoped_to_management_or_dev_mode(monkeypatch):
-    monkeypatch.setattr(private_guard, "get_dev_mode", lambda _id: False)
+def test_private_access_is_locked_strictly_to_private_guild(guild_db):
     assert not is_private_allowed(None)
     assert not is_private_allowed(SimpleNamespace(id=987654321))
     assert is_private_allowed(SimpleNamespace(id=private_guard.PRIVATE_GUILD_ID))
-    monkeypatch.setattr(private_guard, "get_dev_mode", lambda _id: True)
-    assert is_private_allowed(SimpleNamespace(id=987654321))
+    # Enabling dev_mode on any external guild must NEVER grant private access
+    db.set_dev_mode(guild_db, True)
+    assert not is_private_allowed(SimpleNamespace(id=guild_db))
 
 
 @pytest.mark.parametrize("source,expected", [

@@ -263,3 +263,37 @@ def test_one_time_startup_seeding_ignores_new_servers_on_restart(isolated_env):
         conn.commit()
     assert elobot.seed_existing_elo_servers_on_startup() == 0
     assert scdb.is_server_active(2002) is False
+
+
+def test_botstate_optional_nickname_does_not_block_all_set(isolated_env):
+    gid = 505
+    scdb.set_server_active(gid, True)
+    elo_db.set_max_month(gid, 3)
+    elo_db.set_season_month(gid, 1, 1)
+    elo_db.set_decay_log_channel_id(gid, 9001)
+    with elo_db.db_connection(gid) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) "
+            "VALUES ('Gold', 500, NULL, 'l', 'h', 1111, 1)"
+        )
+        conn.commit()
+    scdb.add_local_announce_channel_id(gid, 9002)
+
+    guild = _make_guild(
+        gid,
+        "Standalone Ready",
+        roles=[_make_role(1111, "Gold", position=10)],
+        channels=[
+            SimpleNamespace(id=9001, mention="<#9001>"),
+            SimpleNamespace(id=9002, mention="<#9002>"),
+        ],
+    )
+    cog = ServerControlCog(SimpleNamespace(get_guild=lambda _id: guild))
+    embed = cog.build_botstate_embed(guild)
+    fields = {f.name: f.value for f in embed.fields}
+
+    # Nickname is NOT set, yet Verdict MUST be All Set (green) with Optional Recommendations
+    assert embed.color == discord.Color.green()
+    assert "All Set" in fields["Verdict"]
+    assert "Optional Recommendations" in fields["Verdict"]
+    assert "-nickname" in fields["Verdict"]

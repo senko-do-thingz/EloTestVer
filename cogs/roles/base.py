@@ -14,6 +14,7 @@ from utils import (
     get_leagues,
     get_leagues_for_guild,
     is_special_check_error,
+    pick_league_name_for_elo,
     pick_league_role_id_for_elo,
     sync_league_roles,
 )
@@ -170,6 +171,52 @@ class RolesBaseCog(commands.Cog):
         sep = "\n" if one_per_line else " "
         return sep.join(mentions), count
 
+    def _format_guild_member_entries(
+        self,
+        guild: discord.Guild,
+        user_ids: list[int],
+        name_by_id: dict[int, str],
+        *,
+        max_mentions: int | None = 25,
+        comma_wrap_every: int | None = None,
+    ) -> tuple[str, int]:
+        """Format players for a league roster without @unknown-user mentions.
+
+        Members present in *guild* render as mentions; cross-server players who
+        are not in *guild* render as bold escaped display names.
+        """
+        count = len(user_ids)
+        if count == 0:
+            return "*No players in this league.*", 0
+
+        limit = count if max_mentions is None else min(max_mentions, count)
+        slice_ids = user_ids[:limit]
+        extra = count - len(slice_ids)
+
+        def _fmt(uid: int) -> str:
+            member = guild.get_member(uid) if hasattr(guild, "get_member") else None
+            if member is not None:
+                return f"<@{uid}>"
+            pname = name_by_id.get(uid)
+            if pname:
+                return f"**{discord.utils.escape_markdown(pname)}**"
+            return f"**User {uid}**"
+
+        if comma_wrap_every is not None and comma_wrap_every > 0:
+            lines: list[str] = []
+            for i in range(0, len(slice_ids), comma_wrap_every):
+                chunk = slice_ids[i : i + comma_wrap_every]
+                lines.append(", ".join(_fmt(uid) for uid in chunk))
+            text = "\n".join(lines)
+            if extra > 0:
+                text += f"\n*...and {extra} more*"
+            return text, count
+
+        entries = [_fmt(uid) for uid in slice_ids]
+        if extra > 0:
+            entries.append(f"*...and {extra} more*")
+        return " ".join(entries), count
+
     def _population_notes_suffix(self, pop_stats: list[tuple[int, str]]) -> str:
         if not pop_stats:
             return "\n- Most populated: -\n- Least populated: -"
@@ -236,28 +283,58 @@ class RolesBaseCog(commands.Cog):
             )
             return header, footer
 
-        effective = [
-            (n, mi, ma, mik, mak, rid)
-            for (n, mi, ma, mik, mak, rid, _d) in leagues
-            if rid is not None and rid in role_by_id
-        ]
-        rid = pick_league_role_id_for_elo(effective, elo)
-        if rid is None:
+        lname = pick_league_name_for_elo(leagues, elo)
+        if lname is None:
             header = "**Your league:** - *(Elo is outside every configured range)*"
             footer = (
-                "*Your Elo does not fall into any league bracket yet (or leagues have "
-                "no valid roles on this server).*"
+                "*Your Elo does not fall into any league bracket yet.*"
             )
             return header, footer
 
-        lname = next(
-            (n for n, _a, _b, _c, _d, r in effective if r == rid),
-            "?",
+        matched_rid = next(
+            (rid for (n, _mi, _ma, _mik, _mak, rid, _d) in leagues if n.casefold() == lname.casefold()),
+            None,
         )
-        role = role_by_id.get(rid)
-        lab = role.mention if role else f"`{lname}`"
+        role = role_by_id.get(matched_rid) if matched_rid else None
+        lab = role.mention if role else f"**{discord.utils.escape_markdown(lname)}**"
         header = f"**Your league:** {lab}"
         return header, None
+
+    def _get_registered_players_grouped_by_league_name(
+        self,
+        guild_id: int,
+        leagues: list[LeagueRow],
+    ) -> tuple[dict[str, list[int]], dict[int, str]]:
+        """Group active registered players by league name (casefolded) and return name_by_id."""
+        grouped: dict[str, list[int]] = {}
+        name_by_id: dict[int, str] = {}
+        if not leagues:
+            return grouped, name_by_id
+
+        with db_connection(guild_id) as (_conn, cursor):
+            cursor.execute("SELECT id, name, elo, games_won, games_lost FROM players")
+            rows = cursor.fetchall()
+
+        for player_id_raw, pname, elo_raw, gw_raw, gl_raw in rows:
+            try:
+                player_id = int(player_id_raw)
+                elo = int(elo_raw)
+                gw = int(gw_raw)
+                gl = int(gl_raw)
+            except Exception:
+                continue
+            if pname:
+                name_by_id[player_id] = str(pname)
+            if gw + gl <= 0:
+                continue
+            lname = pick_league_name_for_elo(leagues, elo)
+            if lname is None:
+                continue
+            grouped.setdefault(lname.casefold(), []).append(player_id)
+
+        for key in grouped:
+            grouped[key].sort()
+        return grouped, name_by_id
 
     def _get_registered_players_grouped_by_target_league(
         self,

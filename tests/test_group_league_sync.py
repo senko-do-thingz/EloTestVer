@@ -367,3 +367,73 @@ def test_review_bug1_reconcile_on_start_strips_stale_roles_after_c_reg_while_shu
     rec = run(reconcile_secondary_on_start(bot, sec_guild, delay=0.0))
     assert rec["stripped_stale"] == 1
     assert s_gold not in s_alice.roles
+
+
+def test_round2_provisioning_aborts_if_unlinked_midflight_and_decay_summary_includes_secondary_players(sync_env, tmp_path):
+    from utils.league import write_decay_league_changes_file
+    from cogs.roles.view import RolesViewCog
+
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, True)
+
+    p_silver, p_gold = _FakeRole(1001, "Silver"), _FakeRole(1002, "Gold")
+    primary_guild = _FakeGuild(primary_id, "Primary", roles=[p_silver, p_gold])
+    sec_guild = _FakeGuild(sec_id, "Secondary", roles=[])
+
+    set_leagues(
+        primary_id,
+        [
+            ("Silver", None, 599, "l", "n", 1001, 1),
+            ("Gold", 600, None, "n", "h", 1002, 1),
+        ],
+    )
+
+    # Round 2 #3: Simulate server unlinking right after first create_role completes
+    orig_create = sec_guild.create_role
+
+    async def _create_then_unlink(**kwargs):
+        role = await orig_create(**kwargs)
+        scdb.unlink_guild_from_group(sec_id)
+        return role
+
+    sec_guild.create_role = _create_then_unlink
+    bot = SimpleNamespace(get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid))
+    res = run(provision_secondary_league_roles(bot, primary_id, sec_guild, delay=0.0))
+    assert res["created"] == 0
+    assert scdb.get_server_league_roles(sec_id) == []
+    assert all(r.deleted for r in sec_guild.roles)
+
+    # Round 2 #8: Monthly decay summary includes Secondary-only player (not in Primary guild!)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    changes_path = str(tmp_path / "decay_changes.txt")
+    written = write_decay_league_changes_file(
+        primary_id,
+        [("99", 620, 580, 5)],
+        {"99": ("SecOnlyPlayer", 10)},
+        changes_path,
+    )
+    assert written == 1
+    with open(changes_path, encoding="utf-8") as f:
+        contents = f.read()
+    assert "**SecOnlyPlayer**: Gold -> Silver" in contents
+
+    # Round 2 #5: -leagues <name> renders non-members as **Name** instead of @unknown-user
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('99', 'SecOnlyPlayer', 650, 4, 0)"
+        )
+        conn.commit()
+    roles_cog = RolesViewCog(bot)
+    sent = []
+
+    async def _send(*args, **kwargs):
+        sent.append(kwargs)
+
+    ctx = SimpleNamespace(guild=primary_guild, author=SimpleNamespace(id=1, display_name="Admin"), send=_send)
+    run(roles_cog._leagues_detail_by_name(ctx, primary_guild, get_leagues(primary_id), "Gold"))
+    desc = sent[-1]["embed"].description
+    assert "**SecOnlyPlayer**" in desc
+    assert "<@99>" not in desc

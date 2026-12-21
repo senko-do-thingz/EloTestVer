@@ -56,6 +56,11 @@ class CompareView(discord.ui.LayoutView):
         self.message = None
         self.refresh_button = CompareRefreshButton(self)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        from utils.guards import check_view_server_active
+
+        return await check_view_server_active(interaction)
+
     async def on_timeout(self) -> None:
         self.refresh_button.disabled = True
         if self.message:

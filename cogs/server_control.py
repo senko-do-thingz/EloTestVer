@@ -226,14 +226,15 @@ class ServerControlCog(commands.Cog):
         group = get_group_for_guild(physical_id)
         active = is_server_active(physical_id)
 
-        missing_items: list[str] = []
+        required_missing: list[str] = []
+        optional_notes: list[str] = []
 
         # 1. Bot State
         if active:
             state_val = "Active"
         else:
             state_val = "Shut down"
-            missing_items.append("Activate the bot with `/start` or `-start`.")
+            required_missing.append("Activate the bot with `/start` or `-start`.")
 
         # 2. Server Group
         primary_name = self._resolve_guild_name(canonical_id)
@@ -262,11 +263,11 @@ class ServerControlCog(commands.Cog):
             else:
                 season_val = f"Season {season} / Month {month} (total months not set)"
                 if not linked:
-                    missing_items.append("Set season length with `/months <total_months>`.")
+                    required_missing.append("Set season length with `/months <total_months>`.")
         else:
             season_val = "Not initialized yet"
             if not linked:
-                missing_items.append("Set season length with `/months <total_months>`.")
+                required_missing.append("Set season length with `/months <total_months>`.")
 
         # 4. Leagues & Roles
         leagues = get_leagues(canonical_id) if has_db else []
@@ -277,7 +278,7 @@ class ServerControlCog(commands.Cog):
         if not leagues:
             leagues_val = "None configured"
             if not linked:
-                missing_items.append("Configure leagues with `-ladd <number>`.")
+                required_missing.append("Configure leagues with `-ladd <number>`.")
         elif linked:
             mapped_rows = get_server_league_roles(physical_id)
             mapped_by_name = {row["league_name"].casefold(): row for row in mapped_rows}
@@ -293,13 +294,13 @@ class ServerControlCog(commands.Cog):
                         above_top.append(lname)
             leagues_val = f"{valid_count}/{len(leagues)} league role(s) mapped"
             if valid_count < len(leagues):
-                missing_items.append(
+                required_missing.append(
                     "Some group league roles are missing on this server "
                     "(run `/start` or ask Primary to run `-lapply`)."
                 )
             if above_top:
                 leagues_val += f" ({len(above_top)} above bot's top role)"
-                missing_items.append(
+                required_missing.append(
                     "Move the bot's role above these league role(s): "
                     + ", ".join(f"`{n}`" for n in above_top[:5])
                 )
@@ -307,7 +308,7 @@ class ServerControlCog(commands.Cog):
             valid_count = sum(1 for row in leagues if row[5] in role_by_id)
             leagues_val = f"{valid_count}/{len(leagues)} configured with valid server roles"
             if valid_count < len(leagues):
-                missing_items.append(
+                required_missing.append(
                     "Some configured leagues are missing Discord roles on this server."
                 )
 
@@ -328,13 +329,13 @@ class ServerControlCog(commands.Cog):
                     "Not set locally *(falls back to Primary's `-lannounce`)*"
                 )
             else:
-                announce_val = "Not set"
-                missing_items.append(
-                    "Optional: configure a local league announce channel with `-lannounce <#channel>`."
+                announce_val = "Not set *(optional)*"
+                optional_notes.append(
+                    "Configure a local league announce channel with `-lannounce <#channel>`."
                 )
         else:
             announce_val = "Not set"
-            missing_items.append(
+            required_missing.append(
                 "Configure a league announcement channel with `-lannounce <#channel>`."
             )
 
@@ -348,12 +349,12 @@ class ServerControlCog(commands.Cog):
                 decay_val = decay_ch.mention
             elif decay_cid is not None:
                 decay_val = f"Unknown channel (`{decay_cid}`)"
-                missing_items.append("Re-configure decay log channel with `-decay_setup <#channel>`.")
+                required_missing.append("Re-configure decay log channel with `-decay_setup <#channel>`.")
             else:
                 decay_val = "Not set"
-                missing_items.append("Set a decay log channel with `-decay_setup <#channel>`.")
+                required_missing.append("Set a decay log channel with `-decay_setup <#channel>`.")
 
-        # 7. Server Nickname (-nickname)
+        # 7. Server Nickname (-nickname, optional)
         if linked:
             nick_val = f"Managed by Primary (**{discord.utils.escape_markdown(primary_name)}**)"
         else:
@@ -361,8 +362,8 @@ class ServerControlCog(commands.Cog):
             if nick:
                 nick_val = f"`{nick}`"
             else:
-                nick_val = "Not set"
-                missing_items.append("Assign a server nickname with `-nickname <name>`.")
+                nick_val = "Not set *(optional)*"
+                optional_notes.append("Assign a short server nickname with `-nickname <name>`.")
 
         # 8. Bot Permissions
         missing_perms: list[str] = []
@@ -373,18 +374,27 @@ class ServerControlCog(commands.Cog):
                     missing_perms.append(label)
         if missing_perms:
             perms_val = "Missing: " + ", ".join(missing_perms)
-            missing_items.append(
+            required_missing.append(
                 "Grant bot permissions: " + ", ".join(missing_perms) + "."
             )
         else:
             perms_val = "All required permissions granted"
 
-        all_set = len(missing_items) == 0
-        verdict = (
-            "**All Set** - This server is fully configured and ready!"
-            if all_set
-            else "**Action Needed:**\n" + "\n".join(f"- {item}" for item in missing_items)
-        )
+        all_set = len(required_missing) == 0
+        if all_set:
+            verdict = "**All Set** - This server is fully configured and ready!"
+            if optional_notes:
+                verdict += "\n\n**Optional Recommendations:**\n" + "\n".join(
+                    f"- {item}" for item in optional_notes
+                )
+        else:
+            verdict = "**Action Needed (Required):**\n" + "\n".join(
+                f"- {item}" for item in required_missing
+            )
+            if optional_notes:
+                verdict += "\n\n**Optional Recommendations:**\n" + "\n".join(
+                    f"- {item}" for item in optional_notes
+                )
 
         embed = discord.Embed(
             title=f"Bot State - {guild.name}",

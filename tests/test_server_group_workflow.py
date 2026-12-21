@@ -122,7 +122,8 @@ def test_full_create_join_approve_leave_kick_block_and_expire_flow(group_env):
     )
     cog = ServerGroupsCog(bot)
 
-    # 1. Create group
+    # 1. Create group (Primary must be active to accept join requests)
+    scdb.set_server_active(100, True)
     ctx_p = _make_ctx(primary_guild, bot)
     run(cog.group_create.callback(cog, ctx_p, "Alpha", req_ch))
     assert scdb.is_group_primary(100) is True
@@ -196,6 +197,7 @@ def test_join_warns_when_local_db_has_players_and_on_guild_remove_cleans_up(grou
         conn.commit()
 
     scdb.create_group(100, "Alpha", 9001)
+    scdb.set_server_active(100, True)
     guilds = {100: primary_guild, 202: sec_guild}
     bot = SimpleNamespace(
         user=SimpleNamespace(id=1),
@@ -264,6 +266,7 @@ def test_review_bug2_bug3_bug4_disband_cleanup_failed_send_and_cache_invalidatio
     )
     cog = ServerGroupsCog(bot)
     scdb.create_group(100, "Alpha", 9001)
+    scdb.set_server_active(100, True)
 
     ctx_sec = _make_ctx(sec_guild, bot, user_id=77)
     run(cog.group_join.callback(cog, ctx_sec, group_name="Alpha"))
@@ -295,3 +298,73 @@ def test_review_bug2_bug3_bug4_disband_cleanup_failed_send_and_cache_invalidatio
     assert bot_role.deleted is True
     assert scdb.get_server_league_roles(202) == []
     assert (100, "elo", 0) not in lb_cache._cache
+
+
+def test_round2_shutdown_blocks_join_target_and_approval_buttons_and_confirm_rechecks(group_env):
+    req_ch = _FakeChannel(9001, 100)
+    primary_guild = _make_guild(100, "Primary HQ", channels=[req_ch])
+    sec_guild = _make_guild(202, "Secondary Guild", manage_roles=True)
+    guilds = {100: primary_guild, 202: sec_guild}
+
+    scdb.create_group(100, "Alpha", 9001)
+    # Primary is SHUT DOWN -> -group_join must be blocked immediately
+    scdb.set_server_active(100, False)
+
+    bot = SimpleNamespace(
+        user=SimpleNamespace(id=1),
+        get_guild=lambda gid: guilds.get(gid),
+        get_channel=lambda cid: req_ch if cid == 9001 else None,
+        get_user=lambda uid: None,
+    )
+    cog = ServerGroupsCog(bot)
+    ctx_sec = _make_ctx(sec_guild, bot, user_id=77)
+    run(cog.group_join.callback(cog, ctx_sec, group_name="Alpha"))
+    assert len(req_ch.sent) == 0
+    assert "Shut Down" in ctx_sec.sent[-1].kwargs["embed"].title
+
+    # Button click on shut-down Primary is also blocked by check_view_server_active
+    sent_msgs = []
+
+    async def _resp_send(*args, **kwargs):
+        sent_msgs.append(kwargs)
+
+    class _InterStub(discord.Interaction):
+        def __init__(self):
+            self._r = SimpleNamespace(is_done=lambda: False, send_message=_resp_send)
+            self._f = SimpleNamespace(send=_resp_send)
+            self._guild = primary_guild
+
+        @property
+        def guild(self):
+            return self._guild
+
+        @property
+        def guild_id(self):
+            return 100
+
+        @property
+        def response(self):
+            return self._r
+
+        @property
+        def followup(self):
+            return self._f
+
+    run(cog.handle_approval_button(_InterStub(), "approve", 1))
+    assert len(sent_msgs) == 1
+    assert sent_msgs[0]["embed"].title == "Bot Is Shut Down"
+
+    # Re-validation after 5-minute confirmation wait: Primary blocks Secondary mid-wait
+    scdb.set_server_active(100, True)
+    with elo_db.db_connection(202) as (conn, cursor):
+        cursor.execute("INSERT INTO players (id, name, elo) VALUES ('1', 'LocalP', 600)")
+        conn.commit()
+
+    async def _wait_then_block(*_a, **_kw):
+        scdb.block_guild(100, 202)
+        return (SimpleNamespace(emoji=YES_EMOJI), SimpleNamespace(id=77))
+
+    bot.wait_for = _wait_then_block
+    run(cog.group_join.callback(cog, ctx_sec, group_name="Alpha"))
+    assert len(req_ch.sent) == 0
+    assert "Blocked" in ctx_sec.sent[-1].kwargs["embed"].title

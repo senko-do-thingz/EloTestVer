@@ -42,7 +42,11 @@ from db.elo_db import (
     get_season_month,
     list_all_guild_ids,
 )
-from utils import sync_league_roles, sync_league_roles_for_group
+from utils import (
+    sync_league_roles,
+    sync_league_roles_for_group,
+    write_decay_league_changes_file,
+)
 from utils.elo_decay import (
     DECAY_AUTO_RUN_TIME_UTC,
     announce_league_changes,
@@ -146,6 +150,11 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
     # 2b. Regular month: apply Elo decay + reset monthly counts, exactly
     # like a manual -decay confirmation would, just without the prompt.
     with db_connection(guild_id) as (conn, cursor):
+        cursor.execute("SELECT id, name, games_won, games_lost FROM players")
+        player_info = {
+            str(pid): (name, int(gw) + int(gl))
+            for pid, name, gw, gl in cursor.fetchall()
+        }
         changes = apply_elo_decay_in_transaction(cursor)
         cursor.execute("UPDATE players SET games_played_this_month=0")
         old_season, old_month, new_season, new_month = advance_season_month_cursor(
@@ -160,9 +169,10 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
     os.close(tmp_fd)
     if guild is not None:
         lb_cache_rebuild(bot, guild_id)
-        await sync_league_roles_for_group(
-            bot, guild, silent=True, league_changes_file=league_changes_file
+        write_decay_league_changes_file(
+            guild_id, changes, player_info, league_changes_file
         )
+        await sync_league_roles_for_group(bot, guild, silent=True)
         await announce_league_changes(guild, league_changes_file)
     else:
         # No guild available - clean up the unused temp file

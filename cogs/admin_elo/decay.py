@@ -25,7 +25,12 @@ from db.elo_db import (
     set_decay_log_channel_id,
 )
 from db.server_control_db import resolve_canonical_guild_id
-from utils import is_primary_admin, sync_league_roles, sync_league_roles_for_group
+from utils import (
+    is_primary_admin,
+    sync_league_roles,
+    sync_league_roles_for_group,
+    write_decay_league_changes_file,
+)
 from utils.elo_decay import (
     announce_league_changes,
     apply_elo_decay_in_transaction,
@@ -443,6 +448,11 @@ class AdminEloDecayCog(AdminEloBaseCog):
         # Bug #8 fix: decay + monthly reset in a single transaction so a
         # mid-operation crash cannot leave decay applied without the reset.
         with db_connection(ctx.guild.id) as (conn, cursor):
+            cursor.execute("SELECT id, name, games_won, games_lost FROM players")
+            player_info = {
+                str(pid): (name, int(gw) + int(gl))
+                for pid, name, gw, gl in cursor.fetchall()
+            }
             changes = self._apply_elo_decay_in_transaction(cursor)
             cursor.execute("UPDATE players SET games_played_this_month=0")
             old_season, old_month, new_season, new_month = (
@@ -452,11 +462,13 @@ class AdminEloDecayCog(AdminEloBaseCog):
         lb_cache_invalidate(ctx.guild.id)
         lb_cache_rebuild(self.bot, ctx.guild.id)
         league_changes_file = _tempfile.mktemp(suffix=".txt", prefix="league_changes_")
+        write_decay_league_changes_file(
+            ctx.guild.id, changes, player_info, league_changes_file
+        )
         await sync_league_roles_for_group(
             self.bot,
             ctx.guild,
             silent=True,
-            league_changes_file=league_changes_file,
         )
         await self._announce_league_changes(ctx.guild, league_changes_file)
 

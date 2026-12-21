@@ -277,6 +277,11 @@ class HistoryView(discord.ui.LayoutView):
         self.graph_button = HistoryGraphToggleButton(self)
         self.legend_button = HistoryLegendButton()
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        from utils.guards import check_view_server_active
+
+        return await check_view_server_active(interaction)
+
     async def on_timeout(self) -> None:
         for item in (self.prev_button, self.next_button, self.refresh_button, self.graph_button, self.legend_button):
             item.disabled = True
