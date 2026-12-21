@@ -5,13 +5,17 @@ from __future__ import annotations
 import discord
 from discord import app_commands
 
-from db.elo_db import db_connection
+from db.elo_db import db_connection, db_exists
+from db.server_control_db import is_server_active
 
 
 async def registered_name_autocomplete(
     interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
     if interaction.guild is None:
+        return []
+    gid = interaction.guild.id
+    if not is_server_active(gid) or not db_exists(gid):
         return []
     needle = (current or "").strip()
     with db_connection(interaction.guild.id) as (_conn, cursor):
@@ -55,6 +59,9 @@ async def stats_top_elo_name_autocomplete(
     """Suggest the top 5 names on the Elo leaderboard (filtered by *current* if typed).
     Elo is intentionally not shown in the suggestion label."""
     if interaction.guild is None:
+        return []
+    gid = interaction.guild.id
+    if not is_server_active(gid) or not db_exists(gid):
         return []
     needle = (current or "").strip().lower()
     choices = []

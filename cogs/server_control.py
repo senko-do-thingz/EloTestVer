@@ -102,12 +102,14 @@ class ServerControlCog(commands.Cog):
         async def _runner():
             try:
                 await reconcile_fn(self.bot, guild)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception(
                     "Failed to reconcile league roles on /start for guild %s", guild.id
                 )
 
-        asyncio.create_task(_runner())
+        _league_mod.register_secondary_sync_task(guild.id, _runner())
         return True
 
     # ------------------------------------------------------------------

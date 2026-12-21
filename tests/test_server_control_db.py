@@ -215,3 +215,15 @@ def test_approve_cancels_pending_requests_to_other_primaries(isolated_control_db
     hijack, hijack_err = scdb.approve_and_link_group_request(req_b["id"], now=1020, handled_by=99)
     assert hijack is None and hijack_err is not None
     assert scdb.is_linked_secondary(200) is False
+
+
+def test_immediate_connection_rolls_back_uncommitted_writes_on_early_exit(isolated_control_db):
+    def _write_without_commit():
+        with scdb.server_control_connection(immediate=True) as (_conn, cursor):
+            cursor.execute(
+                "INSERT INTO server_control_meta (key, value) VALUES ('uncommitted_key', 'yes')"
+            )
+            return
+
+    _write_without_commit()
+    assert scdb.get_meta("uncommitted_key") is None

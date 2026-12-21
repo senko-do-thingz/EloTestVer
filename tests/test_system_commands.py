@@ -30,8 +30,12 @@ def run(coro):
 
 @pytest.fixture
 def guild_db(tmp_path, monkeypatch):
+    import db.server_control_db as scdb
+
     monkeypatch.setattr(db, "DB_FOLDER", str(tmp_path))
     monkeypatch.setattr(db, "_migrated_dbs", set())
+    monkeypatch.setattr(scdb, "_migrated_control_dbs", set())
+    scdb.set_server_active(100200300, True)
     return 100200300
 
 
@@ -189,6 +193,29 @@ def test_top_elo_autocomplete_excludes_unplayed_players(guild_db):
     context = SimpleNamespace(guild=SimpleNamespace(id=guild_db))
     result = run(autocomplete.stats_top_elo_name_autocomplete(context, ""))
     assert [choice.name for choice in result] == ["Dark Knight", "Sky Runner"]
+
+
+def test_autocomplete_blocks_shutdown_and_avoids_phantom_db(tmp_path, monkeypatch):
+    import db.server_control_db as scdb
+
+    monkeypatch.setattr(db, "DB_FOLDER", str(tmp_path))
+    monkeypatch.setattr(db, "_migrated_dbs", set())
+    monkeypatch.setattr(scdb, "_migrated_control_dbs", set())
+
+    brand_new_gid = 999888777
+    ctx = SimpleNamespace(guild=SimpleNamespace(id=brand_new_gid))
+    assert run(autocomplete.registered_name_autocomplete(ctx, "")) == []
+    assert run(autocomplete.stats_top_elo_name_autocomplete(ctx, "")) == []
+    assert not db.db_exists(brand_new_gid)
+
+    # Even if a DB already exists, a shut-down server returns no suggestions
+    with db.db_connection(brand_new_gid) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players(id, name, elo, games_won) VALUES ('1', 'Hidden', 700, 3)"
+        )
+        conn.commit()
+    assert run(autocomplete.registered_name_autocomplete(ctx, "")) == []
+    assert run(autocomplete.stats_top_elo_name_autocomplete(ctx, "")) == []
 
 
 def test_bot_token_validation(monkeypatch):

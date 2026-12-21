@@ -437,3 +437,52 @@ def test_round2_provisioning_aborts_if_unlinked_midflight_and_decay_summary_incl
     desc = sent[-1]["embed"].description
     assert "**SecOnlyPlayer**" in desc
     assert "<@99>" not in desc
+
+
+def test_round3_auto_decay_syncs_inactive_primary_and_start_reconcile_task_is_tracked(sync_env):
+    from cogs.server_control import ServerControlCog
+    from utils.league import cancel_secondary_sync_task, _secondary_sync_tasks
+
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    # Primary is SHUT DOWN -> monthly auto-decay with include_inactive_report_guild=True must STILL sync Primary roles
+    scdb.set_server_active(primary_id, False)
+    scdb.set_server_active(sec_id, False)
+
+    p_silver, p_gold = _FakeRole(1001, "Silver"), _FakeRole(1002, "Gold")
+    p_alice = _FakeMember(10, "Alice", roles=[p_gold])
+    primary_guild = _FakeGuild(primary_id, "Primary", roles=[p_silver, p_gold], members=[p_alice])
+    sec_guild = _FakeGuild(sec_id, "Secondary", roles=[])
+
+    set_leagues(
+        primary_id,
+        [
+            ("Silver", None, 599, "l", "n", 1001, 1),
+            ("Gold", 600, None, "n", "h", 1002, 1),
+        ],
+    )
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('10', 'Alice', 550, 3, 1)"
+        )
+        conn.commit()
+
+    bot = SimpleNamespace(get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid))
+    run(
+        sync_league_roles_for_group(
+            bot, primary_guild, silent=True, include_inactive_report_guild=True
+        )
+    )
+    assert p_silver in p_alice.roles and p_gold not in p_alice.roles
+
+    # Round 3 #4: /start reconciliation task is tracked in shared registry and cancellable
+    async def _verify_tracked_reconcile():
+        sc_cog = ServerControlCog(bot)
+        scheduled = await sc_cog._maybe_schedule_start_reconcile(sec_guild)
+        assert scheduled is True
+        assert sec_id in _secondary_sync_tasks
+        await cancel_secondary_sync_task(sec_id)
+        assert sec_id not in _secondary_sync_tasks
+
+    run(_verify_tracked_reconcile())

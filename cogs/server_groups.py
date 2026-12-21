@@ -124,7 +124,6 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._provision_tasks: dict[int, asyncio.Task] = {}
 
     async def cog_load(self) -> None:
         if self.bot is not None and hasattr(self.bot, "add_dynamic_items"):
@@ -135,10 +134,9 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     def cog_unload(self) -> None:
         if self.sweep_expired_requests.is_running():
             self.sweep_expired_requests.cancel()
-        for task in list(self._provision_tasks.values()):
-            if not task.done():
-                task.cancel()
-        self._provision_tasks.clear()
+        from utils.league import cancel_all_secondary_sync_tasks
+
+        cancel_all_secondary_sync_tasks()
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
         if is_special_check_error(error):
@@ -170,33 +168,17 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     def _start_provision_task(
         self, primary_guild_id: int, secondary_guild: discord.Guild
     ) -> asyncio.Task:
-        sid = secondary_guild.id
-        existing = self._provision_tasks.get(sid)
-        if existing is not None and not existing.done():
-            existing.cancel()
-        task = asyncio.create_task(
-            self._run_provision_secondary(primary_guild_id, secondary_guild)
+        from utils.league import register_secondary_sync_task
+
+        return register_secondary_sync_task(
+            secondary_guild.id,
+            self._run_provision_secondary(primary_guild_id, secondary_guild),
         )
-        self._provision_tasks[sid] = task
-
-        def _done(_t: asyncio.Task) -> None:
-            if self._provision_tasks.get(sid) is _t:
-                self._provision_tasks.pop(sid, None)
-
-        task.add_done_callback(_done)
-        return task
 
     async def _cancel_provision_task(self, secondary_guild_id: int) -> None:
-        task = self._provision_tasks.pop(int(secondary_guild_id), None)
-        if task is None or task.done():
-            return
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
+        from utils.league import cancel_secondary_sync_task
+
+        await cancel_secondary_sync_task(secondary_guild_id)
 
     async def _run_provision_secondary(
         self, primary_guild_id: int, secondary_guild: discord.Guild

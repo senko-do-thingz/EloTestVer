@@ -173,12 +173,12 @@ class LeaderboardView(discord.ui.LayoutView):
         self.prev_button = PreviousPageButton(self)
         self.next_button = NextPageButton(self)
         self.my_rank_button = LeaderboardMyRankButton(self)
+        self.refresh_button = LeaderboardRefreshButton(self)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         from utils.guards import check_view_server_active
 
         return await check_view_server_active(interaction)
-        self.refresh_button = LeaderboardRefreshButton(self)
 
     async def on_timeout(self) -> None:
         for item in (

@@ -281,7 +281,10 @@ async def check_view_server_active(interaction: discord.Interaction) -> bool:
     Blocks button/select/modal interactions on shut-down guilds (since
     CommandTree.interaction_check only runs for slash commands).
     """
-    guild_id = interaction.guild_id
+    guild_id = getattr(interaction, "guild_id", None)
+    if guild_id is None:
+        guild = getattr(interaction, "guild", None)
+        guild_id = getattr(guild, "id", None)
     if guild_id is None or is_server_active(guild_id):
         return True
     await send_special_check_error(interaction, ServerInactiveAppError(guild_id))

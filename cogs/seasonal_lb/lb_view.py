@@ -197,6 +197,10 @@ class PlayerSearchModal(discord.ui.Modal, title="Search Player Stats"):
         self.view = view
 
     async def on_submit(self, interaction: discord.Interaction):
+        from utils.guards import check_view_server_active
+
+        if not await check_view_server_active(interaction):
+            return
         search_name = self.player_name.value.strip().lower()
         mpath = self.view.mpath
         lb_guild_id = self.view.lb_guild_id

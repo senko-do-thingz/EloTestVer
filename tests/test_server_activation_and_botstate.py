@@ -297,3 +297,55 @@ def test_botstate_optional_nickname_does_not_block_all_set(isolated_env):
     assert "All Set" in fields["Verdict"]
     assert "Optional Recommendations" in fields["Verdict"]
     assert "-nickname" in fields["Verdict"]
+
+
+def test_round3_leaderboard_view_init_and_seasonal_views_modal_shutdown_gate(isolated_env):
+    from cogs.leaderboard import LeaderboardView
+    from cogs.seasonal_lb.season_view import MonthView, SeasonView
+    from cogs.seasonal_lb.lb_view import PlayerSearchModal
+
+    # Bug #1 regression: LeaderboardView must initialize refresh_button and rebuild layout
+    async def _check_views():
+        ctx = SimpleNamespace(
+            guild=SimpleNamespace(id=606),
+            author=SimpleNamespace(id=1),
+        )
+        lb_view = LeaderboardView(ctx)
+        assert hasattr(lb_view, "refresh_button")
+        lb_view._rebuild_layout("lb.png", None)
+
+        # Bug #5 regression: SeasonView, MonthView, and PlayerSearchModal enforce /shutdown gate
+        sent = []
+
+        async def _resp_send(*args, **kwargs):
+            sent.append(kwargs)
+
+        class _InterStub(discord.Interaction):
+            def __init__(self, gid: int):
+                self._gid = gid
+                self._r = SimpleNamespace(is_done=lambda: False, send_message=_resp_send)
+                self._f = SimpleNamespace(send=_resp_send)
+
+            @property
+            def guild_id(self):
+                return self._gid
+
+            @property
+            def response(self):
+                return self._r
+
+            @property
+            def followup(self):
+                return self._f
+
+        inter = _InterStub(606)  # 606 is shut down
+        assert await lb_view.interaction_check(inter) is False
+        assert await SeasonView(["Season 1"], "lb/606", 606).interaction_check(inter) is False
+        assert await MonthView("Season 1", ["Month 1"], "lb/606", 606).interaction_check(inter) is False
+
+        modal = PlayerSearchModal(SimpleNamespace(mpath="lb/606/Season 1/Month 1", lb_guild_id=606))
+        await modal.on_submit(inter)
+        assert len(sent) == 4
+        assert all(s["embed"].title == "Bot Is Shut Down" for s in sent)
+
+    run(_check_views())

@@ -180,7 +180,7 @@ def server_control_connection(*, immediate: bool = False):
         raise
     finally:
         if immediate and conn.in_transaction:
-            conn.execute("COMMIT")
+            conn.execute("ROLLBACK")
         conn.close()
 
 

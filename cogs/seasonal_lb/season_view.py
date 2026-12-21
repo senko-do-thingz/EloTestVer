@@ -33,6 +33,11 @@ class SeasonView(discord.ui.View):
         super().__init__(timeout=None)
         self.add_item(SeasonDropdown(seasons, base, lb_guild_id, invoker_id))
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        from utils.guards import check_view_server_active
+
+        return await check_view_server_active(interaction)
+
 
 class SeasonDropdown(discord.ui.Select):
     def __init__(
@@ -88,6 +93,11 @@ class MonthView(discord.ui.View):
         super().__init__(timeout=None)
         self.add_item(MonthDropdown(season, months, base, lb_guild_id, invoker_id))
         self.add_item(MonthBackBtn(base, lb_guild_id, invoker_id))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        from utils.guards import check_view_server_active
+
+        return await check_view_server_active(interaction)
 
 
 class MonthBackBtn(discord.ui.Button):

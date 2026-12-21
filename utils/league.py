@@ -26,6 +26,49 @@ from db.server_control_db import (
 
 logger = logging.getLogger(__name__)
 
+# Shared per-secondary-guild registry for background provisioning and /start
+# reconciliation tasks so leave/kick/disband/remove can always cancel them.
+_secondary_sync_tasks: dict[int, asyncio.Task] = {}
+
+
+def register_secondary_sync_task(secondary_guild_id: int, coro) -> asyncio.Task:
+    """Cancel any in-flight provisioning/reconcile task for guild and start a tracked one."""
+    sid = int(secondary_guild_id)
+    existing = _secondary_sync_tasks.get(sid)
+    if existing is not None and not existing.done():
+        existing.cancel()
+    task = asyncio.create_task(coro)
+    _secondary_sync_tasks[sid] = task
+
+    def _done(_t: asyncio.Task) -> None:
+        if _secondary_sync_tasks.get(sid) is _t:
+            _secondary_sync_tasks.pop(sid, None)
+
+    task.add_done_callback(_done)
+    return task
+
+
+async def cancel_secondary_sync_task(secondary_guild_id: int) -> None:
+    """Cancel and await any active provisioning/reconcile task for secondary_guild_id."""
+    task = _secondary_sync_tasks.pop(int(secondary_guild_id), None)
+    if task is None or task.done():
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
+
+
+def cancel_all_secondary_sync_tasks() -> None:
+    """Cancel every tracked provisioning/reconcile task (used on cog unload)."""
+    for task in list(_secondary_sync_tasks.values()):
+        if not task.done():
+            task.cancel()
+    _secondary_sync_tasks.clear()
+
 
 # ---------------------------------------------------------------------------
 # League data helpers
@@ -799,6 +842,8 @@ async def reconcile_secondary_on_start(
 
     removed = 0
     for row in existing_mappings:
+        if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+            return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
         lname_lower = row["league_name"].casefold()
         role = role_by_id.get(row["role_id"])
         if lname_lower not in primary_names:
@@ -808,6 +853,7 @@ async def reconcile_secondary_on_start(
                 created_by_bot=row["created_by_bot"],
                 reason="EloBot league removed on Primary server",
                 delay=delay,
+                db_guild_id=primary_id,
             )
             delete_server_league_role(secondary_guild.id, row["league_name"])
             removed += 1
@@ -826,6 +872,8 @@ async def reconcile_secondary_on_start(
                     and (getattr(role, "colour", None) != p_colour or getattr(role, "hoist", None) != p_hoist)
                     and hasattr(role, "edit")
                 ):
+                    if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+                        return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
                     try:
                         await role.edit(
                             colour=p_colour,
@@ -835,10 +883,17 @@ async def reconcile_secondary_on_start(
                     except Exception:
                         pass
 
+    if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+        return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
+
     stats = await provision_secondary_league_roles(
         bot, primary_id, secondary_guild, delay=delay, backfill=True
     )
     stats["removed"] = removed
+
+    if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+        stats["stripped_stale"] = 0
+        return stats
 
     # Strip stale league roles from members who are no longer active registered
     # players (for example, after Primary ran season-end -c_reg while this
@@ -862,12 +917,16 @@ async def reconcile_secondary_on_start(
     if can_manage:
         fresh_role_by_id = {r.id: r for r in secondary_guild.roles}
         for row in get_server_league_roles(secondary_guild.id):
+            if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+                break
             role = fresh_role_by_id.get(row["role_id"])
             if role is None:
                 continue
             if bot_top_role is not None and role >= bot_top_role:
                 continue
             for member in list(getattr(role, "members", []) or []):
+                if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+                    break
                 if member.id in active_player_ids:
                     continue
                 try:
@@ -877,6 +936,8 @@ async def reconcile_secondary_on_start(
                     stripped_stale += 1
                     if delay > 0:
                         await asyncio.sleep(delay)
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     logger.exception(
                         "Failed to strip stale league role %s from member %s in guild %s",
@@ -932,6 +993,7 @@ async def sync_league_roles_for_group(
     player_transitions: dict[int, tuple[int, int, int, int, str]] | None = None,
     silent: bool = False,
     league_changes_file: str | None = None,
+    include_inactive_report_guild: bool = False,
 ) -> None:
     """Sync league roles across all active servers in the group and announce once.
 
@@ -946,12 +1008,18 @@ async def sync_league_roles_for_group(
             ``report_guild``'s local ``-lannounce`` channel(s) (falling back to
             Primary's ``-lannounce`` only if ``report_guild`` has none configured and
             Primary is active).
+        include_inactive_report_guild: When True (e.g. automatic monthly decay),
+            still syncs ``report_guild``'s own Discord roles even if it is shut down.
     """
     group_guild_ids = get_group_guild_ids(report_guild.id)
 
     # Standalone fast-path when caller didn't pass Elo transitions
     if len(group_guild_ids) == 1 and player_transitions is None:
-        if is_server_active(report_guild.id) or league_changes_file is not None:
+        if (
+            is_server_active(report_guild.id)
+            or include_inactive_report_guild
+            or league_changes_file is not None
+        ):
             await sync_league_roles(
                 report_guild,
                 player_ids=player_ids,
@@ -968,7 +1036,10 @@ async def sync_league_roles_for_group(
 
     # 1. Silently fan-out Discord role updates to all active guilds in the group
     for gid in group_guild_ids:
-        if not is_server_active(gid) and not (gid == report_guild.id and league_changes_file is not None):
+        allow_inactive = gid == report_guild.id and (
+            include_inactive_report_guild or league_changes_file is not None
+        )
+        if not is_server_active(gid) and not allow_inactive:
             continue
         guild_obj = (
             report_guild

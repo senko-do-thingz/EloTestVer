@@ -172,7 +172,9 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
         write_decay_league_changes_file(
             guild_id, changes, player_info, league_changes_file
         )
-        await sync_league_roles_for_group(bot, guild, silent=True)
+        await sync_league_roles_for_group(
+            bot, guild, silent=True, include_inactive_report_guild=True
+        )
         await announce_league_changes(guild, league_changes_file)
     else:
         # No guild available - clean up the unused temp file
