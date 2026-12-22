@@ -553,3 +553,75 @@ def test_round8_group_block_rejects_currently_linked_server(group_env):
     assert len(ctx.sent) == 1
     assert ctx.sent[0].kwargs["embed"].title == "Server Is Currently Linked"
     assert scdb.is_guild_blocked(primary_id, sec_id) is False
+
+
+
+def test_round9_workflow_sweeper_shutdown_approve_remove_and_embed_limits(group_env, monkeypatch):
+    """Round 9 regressions: resilient sweeper, inactive secondary approval skips immediate provision, on_guild_remove resets is_active, offline guild auto-cancel, embed limits."""
+    import sqlite3
+
+    primary_id, sec_id = 100, 200
+    req_ch = _FakeChannel(9001, primary_id)
+    primary_guild = _make_guild(primary_id, "Primary", channels=[req_ch])
+    sec_guild = _make_guild(sec_id, "ShutDownSec", manage_roles=True)
+
+    scdb.create_group(primary_id, "Alpha", 9001)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, False)
+
+    guilds = {primary_id: primary_guild, sec_id: sec_guild}
+    bot = SimpleNamespace(
+        user=SimpleNamespace(id=1),
+        get_guild=lambda gid: guilds.get(gid),
+        get_channel=lambda cid: req_ch if cid == 9001 else None,
+        get_user=lambda _uid: None,
+        get_cog=lambda _name: None,
+    )
+    cog = ServerGroupsCog(bot)
+
+    # 1. Approving a shut-down secondary links it WITHOUT starting background provisioning
+    prov_calls = []
+    monkeypatch.setattr(cog, "_start_provision_task", lambda p, g: prov_calls.append((p, g.id)))
+    req = scdb.create_group_request(sec_id, primary_id, 50)
+    ok, msg = run(
+        cog.process_request_decision("approve", req["id"], actor_guild_id=primary_id, actor_user_id=1)
+    )
+    assert ok is True
+    assert "currently shut down" in msg
+    assert prov_calls == []
+    assert scdb.is_linked_secondary(sec_id) is True
+
+    # 2. Approving a request whose guild bot left offline auto-cancels the request
+    req_gone = scdb.create_group_request(999, primary_id, 55)
+    ok_g, msg_g = run(
+        cog.process_request_decision("approve", req_gone["id"], actor_guild_id=primary_id, actor_user_id=1)
+    )
+    assert ok_g is False
+    assert "canceled" in msg_g.lower()
+    assert scdb.get_group_request(req_gone["id"])["status"] == "canceled"
+
+    # 3. sweep_expired_requests catches sqlite3.Error without propagating
+    monkeypatch.setattr(
+        cog,
+        "run_expiry_sweep",
+        AsyncMock(side_effect=sqlite3.OperationalError("database is locked")),
+    )
+    run(cog.sweep_expired_requests.coro(cog))
+
+    # 4. -group_blocks and -group_info truncate cleanly within Discord embed limits
+    for idx in range(1, 120):
+        scdb.block_guild(primary_id, 10000 + idx)
+    ctx_p = _make_ctx(primary_guild, bot, user_id=1)
+    run(cog.group_blocks.callback(cog, ctx_p))
+    assert len(ctx_p.sent[-1].kwargs["embed"].description) <= 4096
+
+    for idx in range(1, 40):
+        scdb.link_guild_to_group(20000 + idx, primary_id)
+    run(cog.group_info.callback(cog, ctx_p))
+    linked_field = ctx_p.sent[-1].kwargs["embed"].fields[-1].value
+    assert len(linked_field) <= 1024
+
+    # 5. on_guild_remove resets server_state.is_active to False
+    scdb.set_server_active(primary_id, True)
+    run(cog.on_guild_remove(primary_guild))
+    assert scdb.is_server_active(primary_id) is False

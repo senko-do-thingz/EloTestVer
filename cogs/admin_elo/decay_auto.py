@@ -35,6 +35,7 @@ import os
 import discord
 from discord.ext import commands, tasks
 
+from config import PRIVATE_GUILD_ID
 from db.elo_db import (
     advance_season_month_cursor,
     db_connection,
@@ -42,15 +43,14 @@ from db.elo_db import (
     get_season_month,
     list_all_guild_ids,
 )
+from db.server_control_db import get_group_guild_ids, get_server_state
 from utils import (
-    sync_league_roles,
     sync_league_roles_for_group,
     write_decay_league_changes_file,
 )
 from utils.elo_decay import (
     DECAY_AUTO_RUN_TIME_UTC,
     announce_decay_league_changes_for_group,
-    announce_league_changes,
     apply_elo_decay_in_transaction,
     build_decay_summary_lines,
     chunk_decay_summary,
@@ -245,6 +245,17 @@ class AutoDecayCog(commands.Cog):
         guild_ids = list_all_guild_ids()
         processed = 0
         for guild_id in guild_ids:
+            # Skip standalone servers (or entire groups) where every guild is
+            # explicitly shut down via /shutdown; groups with at least one
+            # active member (or unseeded legacy DBs) still run as expected.
+            group_gids = get_group_guild_ids(guild_id)
+            if not any(
+                (gid == PRIVATE_GUILD_ID)
+                or (get_server_state(gid) is None)
+                or bool(get_server_state(gid)["is_active"])
+                for gid in group_gids
+            ):
+                continue
             try:
                 await run_monthly_decay_for_guild(self.bot, guild_id)
                 processed += 1

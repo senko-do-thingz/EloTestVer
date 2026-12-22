@@ -35,7 +35,28 @@ class RolesBaseCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._pending_league_task: dict[tuple[int, int, int], asyncio.Event] = {}
+        self._fallback_pending_league_task: dict[int, asyncio.Event] = {}
+        self._fallback_pending_league_owner: dict[int, int] = {}
+
+    @property
+    def _pending_league_task(self) -> dict[int, asyncio.Event]:
+        if self.bot is not None:
+            store = getattr(self.bot, "_shared_pending_league_tasks", None)
+            if store is None:
+                store = {}
+                setattr(self.bot, "_shared_pending_league_tasks", store)
+            return store
+        return self._fallback_pending_league_task
+
+    @property
+    def _pending_league_owner(self) -> dict[int, int]:
+        if self.bot is not None:
+            store = getattr(self.bot, "_shared_pending_league_owners", None)
+            if store is None:
+                store = {}
+                setattr(self.bot, "_shared_pending_league_owners", store)
+            return store
+        return self._fallback_pending_league_owner
 
     # ------------------------------------------------------------------
     # Error handler
@@ -113,8 +134,8 @@ class RolesBaseCog(commands.Cog):
             )
         )
 
-    def _league_task_key(self, ctx: commands.Context) -> tuple[int, int, int]:
-        return (ctx.guild.id, ctx.channel.id, ctx.author.id)
+    def _league_task_key(self, ctx: commands.Context) -> int:
+        return resolve_canonical_guild_id(ctx.guild.id)
 
     def _try_begin_league_task(self, ctx: commands.Context) -> asyncio.Event | None:
         key = self._league_task_key(ctx)
@@ -122,10 +143,22 @@ class RolesBaseCog(commands.Cog):
             return None
         ev = asyncio.Event()
         self._pending_league_task[key] = ev
+        self._pending_league_owner[key] = ctx.author.id
         return ev
 
-    def _end_league_task(self, ctx: commands.Context) -> None:
-        self._pending_league_task.pop(self._league_task_key(ctx), None)
+    def _end_league_task(
+        self, ctx: commands.Context, *, cancel_event: asyncio.Event | None = None
+    ) -> None:
+        if cancel_event is not None:
+            for k, ev in list(self._pending_league_task.items()):
+                if ev is cancel_event:
+                    self._pending_league_task.pop(k, None)
+                    self._pending_league_owner.pop(k, None)
+                    return
+            return
+        key = self._league_task_key(ctx)
+        self._pending_league_task.pop(key, None)
+        self._pending_league_owner.pop(key, None)
 
     # ------------------------------------------------------------------
     # Reaction helper
@@ -441,16 +474,26 @@ class RolesBaseCog(commands.Cog):
         removed: list[tuple[int, int]],
         *,
         role_id_to_label: dict[int, str] | None = None,
+        display_guild: discord.Guild | None = None,
+        player_names: dict[int, str] | None = None,
     ) -> str:
         def _fmt_role(rid: int) -> str:
             if role_id_to_label is not None and rid in role_id_to_label:
                 return role_id_to_label[rid]
             return f"<@&{rid}>"
 
+        def _fmt_user(uid: int) -> str:
+            if display_guild is not None:
+                get_member = getattr(display_guild, "get_member", None)
+                if callable(get_member) and get_member(uid) is None:
+                    fallback = (player_names or {}).get(uid) or f"User {uid}"
+                    return f"**{discord.utils.escape_markdown(fallback)}**"
+            return f"<@{uid}>"
+
         lines_added: list[str] = []
         if added:
             for uid, rid in sorted(added, key=lambda x: (x[0], x[1])):
-                lines_added.append(f"<@{uid}> -> {_fmt_role(rid)}")
+                lines_added.append(f"{_fmt_user(uid)} -> {_fmt_role(rid)}")
 
         lines_removed: list[str] = []
         if removed:
@@ -460,7 +503,7 @@ class RolesBaseCog(commands.Cog):
             for uid in sorted(by_user.keys()):
                 rids = sorted(set(by_user[uid]))
                 roles_part = " ".join(_fmt_role(r) for r in rids)
-                lines_removed.append(f"<@{uid}>: {roles_part}")
+                lines_removed.append(f"{_fmt_user(uid)}: {roles_part}")
 
         sec1 = "**Players who received a league role:**\n" + (
             "\n".join(lines_added) if lines_added else "*None.*"
@@ -555,8 +598,23 @@ class RolesBaseCog(commands.Cog):
                         f"**{discord.utils.escape_markdown(lname)}**"
                     )
 
+        player_names: dict[int, str] | None = None
+        if display_guild is not None and display_guild.id != guild.id and (added_log or removed_log):
+            player_names = {}
+            with db_connection(guild.id) as (_conn, cursor):
+                cursor.execute("SELECT id, name FROM players")
+                for pid_raw, pname in cursor.fetchall():
+                    try:
+                        player_names[int(pid_raw)] = str(pname)
+                    except (TypeError, ValueError):
+                        continue
+
         details = self._format_league_apply_delta(
-            added_log, removed_log, role_id_to_label=role_id_to_label
+            added_log,
+            removed_log,
+            role_id_to_label=role_id_to_label,
+            display_guild=display_guild,
+            player_names=player_names,
         )
         return updated, assigned_count, missing_from_db, details
 

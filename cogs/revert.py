@@ -28,9 +28,10 @@ from db.match_history_db import (
     get_match_history_rows_by_match_id,
     get_player_matches_count,
 )
-from utils import is_admin, is_admin_interaction, is_special_check_error, send_special_check_error, sync_league_roles, sync_league_roles_for_group
+from db.server_control_db import get_server_state, resolve_canonical_guild_id
+from utils import is_admin, is_admin_interaction, is_special_check_error, sync_league_roles_for_group
 from utils.lb_cache import invalidate as lb_cache_invalidate, schedule_rebuild as lb_cache_rebuild
-from config import YES_EMOJI, NO_EMOJI
+from config import PRIVATE_GUILD_ID, YES_EMOJI, NO_EMOJI
 from utils.slash_ctx import SlashContext
 
 logger = logging.getLogger(__name__)
@@ -178,6 +179,7 @@ class RevertCog(commands.Cog):
             ),
             color=discord.Color.orange(),
         )
+        locked_cid = resolve_canonical_guild_id(ctx.guild.id)
         message = await ctx.send(embed=embed)
         await message.add_reaction(YES_EMOJI)
         await message.add_reaction(NO_EMOJI)
@@ -214,6 +216,25 @@ class RevertCog(commands.Cog):
                     f"**{winner_name}**: {cur_winner_elo}\n"
                     f"**{loser_name}**: {cur_loser_elo}"
                 ),
+                color=discord.Color.red(),
+            ))
+            return
+
+        state_now = get_server_state(ctx.guild.id)
+        if ctx.guild.id != PRIVATE_GUILD_ID and state_now is not None and not bool(state_now["is_active"]):
+            await self._remove_bot_reactions(message)
+            await message.edit(embed=discord.Embed(
+                title="Match Revert Aborted",
+                description="EloBot was shut down on this server while waiting for confirmation. No changes were applied.",
+                color=discord.Color.orange(),
+            ))
+            return
+
+        if resolve_canonical_guild_id(ctx.guild.id) != locked_cid:
+            await self._remove_bot_reactions(message)
+            await message.edit(embed=discord.Embed(
+                title="Match Revert Aborted",
+                description="This server's group membership changed while waiting for confirmation. No changes were applied.",
                 color=discord.Color.red(),
             ))
             return
@@ -372,7 +393,7 @@ class RevertCog(commands.Cog):
         unanswered and Discord shows "The application did not respond"
         instead of a proper permission-denied message.
         """
-        if await send_special_check_error(interaction, error):
+        if is_special_check_error(error):
             return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(

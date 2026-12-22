@@ -512,11 +512,11 @@ def test_primary_only_error_produces_single_friendly_embed_on_prefix_and_slash(g
     assert embed.title == "Primary Server Only"
     assert "Main Server" in embed.description
 
-    # Slash command cog_app_command_error renders PrimaryServerOnlyAppError once
+    # Slash command cog_app_command_error defers to _EloCommandTree.on_error so
+    # PrimaryServerOnlyAppError is rendered ONCE (never duplicated via followup).
     inter = _interaction(linked_id, is_manager=True, primary_name="Main Server")
     app_err = PrimaryServerOnlyAppError(100, "Main Server")
-    # Make send_special_check_error recognize our stub interaction via monkeypatch? Wait -
-    # isinstance(inter, discord.Interaction) is False for SimpleNamespace; test with subclass!
+
     class _InterStub(discord.Interaction):
         def __init__(self, r, f):
             self._r = r
@@ -532,6 +532,8 @@ def test_primary_only_error_produces_single_friendly_embed_on_prefix_and_slash(g
 
     stub = _InterStub(inter.response, inter.followup)
     run(SeasonCog(SimpleNamespace()).cog_app_command_error(stub, app_err))
+    assert len(inter.sent) == 0
+    run(elobot.bot.tree.on_error(stub, app_err))
     assert len(inter.sent) == 1
     assert inter.sent[0][1]["embed"].title == "Primary Server Only"
 

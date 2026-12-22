@@ -496,6 +496,19 @@ _register_many(
         is_slash=False,
     ),
     _cmd(
+        "reset_e",
+        description=(
+            "Reset every registered player's Elo to 500 and re-sync league roles "
+            "(admin only, requires confirmation)."
+        ),
+        syntax="-reset_e",
+        slash_syntax="Not available as a slash command.",
+        permission="Elo Bot Manager (Primary / Mother server)",
+        examples=("-reset_e",),
+        admin=True,
+        is_slash=False,
+    ),
+    _cmd(
         "say",
         description=(
             "Send a message to a specific channel in another server the bot "

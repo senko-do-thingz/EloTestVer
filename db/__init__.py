@@ -60,6 +60,7 @@ from .server_control_db import (  # noqa: F401
     create_group,
     create_group_request,
     delete_server_league_role,
+    deny_and_block_group_request,
     disband_group,
     ensure_server_state_row,
     expire_stale_requests,

@@ -36,6 +36,11 @@ _cache: dict[tuple[int, str, int], bytes] = {}
 # Track in-progress rebuild tasks to avoid running two at once for the same guild
 _rebuild_tasks: dict[int, asyncio.Task] = {}
 
+# Monotonic invalidation counters so an in-flight rebuild can never write stale
+# data back after invalidate() / invalidate_all() even when invoked directly.
+_invalidation_gen: dict[int, int] = {}
+_global_gen: int = 0
+
 CATEGORIES = ("elo", "wins", "losses", "win_rate", "games_played_this_month")
 PER_PAGE = 10
 
@@ -82,10 +87,16 @@ def put(guild_id: int, category: str, page: int, png_bytes: bytes) -> None:
 
 
 def invalidate(guild_id: int) -> None:
-    """Clear the cache for both physical guild_id and its canonical guild ID."""
+    """Clear the cache and cancel any in-flight rebuild for both physical
+    guild_id and its canonical guild ID."""
     gid = int(guild_id)
     cid = _canonical(gid)
     targets = {gid, cid}
+    for target in targets:
+        _invalidation_gen[target] = _invalidation_gen.get(target, 0) + 1
+        task = _rebuild_tasks.pop(target, None)
+        if task is not None and not task.done():
+            task.cancel()
     keys = [k for k in _cache if k[0] in targets]
     for k in keys:
         del _cache[k]
@@ -93,7 +104,13 @@ def invalidate(guild_id: int) -> None:
 
 
 def invalidate_all() -> None:
-    """Clear the entire cache (used on bot restart or mass reset)."""
+    """Clear the entire cache and cancel all in-flight rebuilds."""
+    global _global_gen
+    _global_gen += 1
+    for task in list(_rebuild_tasks.values()):
+        if not task.done():
+            task.cancel()
+    _rebuild_tasks.clear()
     _cache.clear()
     logger.debug("LB cache fully cleared")
 
@@ -122,15 +139,33 @@ def schedule_rebuild(bot: "discord.ext.commands.Bot", guild_id: int) -> None:
 async def _rebuild_guild(bot: "discord.ext.commands.Bot", guild_id: int) -> None:
     """Re-render all pages of every category for the guild."""
     guild_id = _canonical(guild_id)
+    current_task = asyncio.current_task()
+    start_gen = (_global_gen, _invalidation_gen.get(guild_id, 0))
     try:
         from db.elo_db import db_connection
         from utils.rendering import render_leaderboard_image
-        from utils.lb_cache import put
         from utils import calculate_win_rate
 
         await asyncio.sleep(0)  # yield before starting to render
 
+        def _still_valid() -> bool:
+            if _canonical(guild_id) != guild_id:
+                return False
+            if (_global_gen, _invalidation_gen.get(guild_id, 0)) != start_gen:
+                return False
+            tracked = _rebuild_tasks.get(guild_id)
+            if current_task is not None and tracked is not None and tracked is not current_task:
+                return False
+            return True
+
+        if not _still_valid():
+            logger.debug("LB cache rebuild aborted (invalidated/relinked) for guild %s", guild_id)
+            return
+
         for category in CATEGORIES:
+            if not _still_valid():
+                logger.debug("LB cache rebuild aborted mid-loop for guild %s", guild_id)
+                return
             try:
                 entries_all = _fetch_entries(guild_id, category)
             except Exception:
@@ -157,7 +192,13 @@ async def _rebuild_guild(bot: "discord.ext.commands.Bot", guild_id: int) -> None
                         page=page + 1,
                         total_pages=total_pages,
                     )
-                    put(guild_id, category, page, buf.read())
+                    if not _still_valid():
+                        logger.debug(
+                            "LB cache rebuild discarded stale render for guild %s cat %s page %d",
+                            guild_id, category, page,
+                        )
+                        return
+                    _cache[(guild_id, category, page)] = buf.read()
                 except Exception:
                     logger.exception(
                         "LB cache: render failed guild %s cat %s page %d", guild_id, category, page
@@ -169,6 +210,9 @@ async def _rebuild_guild(bot: "discord.ext.commands.Bot", guild_id: int) -> None
         logger.debug("LB cache rebuild cancelled for guild %s (superseded by newer rebuild)", guild_id)
     except Exception:
         logger.exception("LB cache: unexpected error rebuilding guild %s", guild_id)
+    finally:
+        if current_task is not None and _rebuild_tasks.get(guild_id) is current_task:
+            _rebuild_tasks.pop(guild_id, None)
 
 
 def _fetch_entries(guild_id: int, category: str) -> list[tuple[str, str]]:

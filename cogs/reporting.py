@@ -20,10 +20,10 @@ from db.match_history_db import (
     next_match_id,
     trim_match_history,
 )
-from db.server_control_db import resolve_canonical_guild_id
-from utils import calculate_elo_detailed, is_admin, is_admin_interaction, is_special_check_error, send_special_check_error, sync_league_roles, sync_league_roles_for_group
+from db.server_control_db import get_server_state, resolve_canonical_guild_id
+from utils import calculate_elo_detailed, is_admin, is_admin_interaction, is_special_check_error, sync_league_roles_for_group
 from utils.lb_cache import invalidate as lb_cache_invalidate, schedule_rebuild as lb_cache_rebuild
-from config import YES_EMOJI, NO_EMOJI
+from config import PRIVATE_GUILD_ID, YES_EMOJI, NO_EMOJI
 from utils.score_parsing import parse_combined_score
 from utils.slash_ctx import SlashContext
 
@@ -39,6 +39,55 @@ class ReportingCog(commands.Cog):
         # Maps (physical_guild_id, player_id) -> canonical_id locked under, so
         # mid-report link/unlink changes never strand players in an orphaned bucket.
         self._pending_report_lock_cids: dict[tuple[int, int], int] = {}
+        # Active report coroutine tasks keyed by physical guild_id so
+        # on_guild_remove / leave / kick / disband can release locks immediately.
+        self._pending_report_tasks: dict[int, set[asyncio.Task]] = {}
+
+    @staticmethod
+    def _is_guild_explicitly_shut_down(guild_id: int) -> bool:
+        if int(guild_id) == PRIVATE_GUILD_ID:
+            return False
+        state = get_server_state(guild_id)
+        return state is not None and not bool(state["is_active"])
+
+    def _track_report_task(self, guild_id: int) -> asyncio.Task | None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._pending_report_tasks.setdefault(int(guild_id), set()).add(task)
+        return task
+
+    def _untrack_report_task(self, guild_id: int, task: asyncio.Task | None) -> None:
+        if task is None:
+            return
+        gid = int(guild_id)
+        bucket = self._pending_report_tasks.get(gid)
+        if bucket:
+            bucket.discard(task)
+            if not bucket:
+                self._pending_report_tasks.pop(gid, None)
+
+    def cancel_pending_reports_for_guild(self, guild_id: int) -> int:
+        """Cancel all in-flight report confirmations originating on guild_id,
+        immediately releasing any locks held in pending_report_players."""
+        gid = int(guild_id)
+        tasks = list(self._pending_report_tasks.pop(gid, ()))
+        cancelled = 0
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+                cancelled += 1
+        # Also release any orphaned lock entries for gid if a task wasn't tracked
+        orphaned_pids = [
+            pid for (pgid, pid) in list(self._pending_report_lock_cids.keys())
+            if pgid == gid
+        ]
+        if orphaned_pids:
+            self._release_pending_report_lock(gid, set(orphaned_pids))
+        return cancelled
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        self.cancel_pending_reports_for_guild(guild.id)
 
     # ------------------------------------------------------------------
     # Pending-report lock
@@ -76,14 +125,15 @@ class ReportingCog(commands.Cog):
         if canonical_id is not None:
             cid = int(canonical_id)
             guild_set = self.pending_report_players.get(cid)
-            if guild_set:
-                guild_set.difference_update(player_ids)
-                if not guild_set:
-                    self.pending_report_players.pop(cid, None)
             for pid in player_ids:
-                key = (gid, int(pid))
+                pid_int = int(pid)
+                key = (gid, pid_int)
                 if self._pending_report_lock_cids.get(key) == cid:
                     self._pending_report_lock_cids.pop(key, None)
+                    if guild_set is not None:
+                        guild_set.discard(pid_int)
+            if guild_set is not None and not guild_set:
+                self.pending_report_players.pop(cid, None)
             return
 
         fallback_cid: int | None = None
@@ -268,6 +318,7 @@ class ReportingCog(commands.Cog):
             ))
             return
         lock_acquired = True
+        tracked_task = self._track_report_task(guild_id)
 
         try:
             # --- Pre-flight: verify both players are registered and get display names ---
@@ -385,6 +436,18 @@ class ReportingCog(commands.Cog):
                 return
 
             if not confirmed:
+                return
+
+            if self._is_guild_explicitly_shut_down(guild_id):
+                await self._remove_bot_reactions(message)
+                await message.edit(embed=discord.Embed(
+                    title="Match Report Aborted",
+                    description=(
+                        "EloBot was shut down on this server while the report was pending.\n"
+                        "No Elo changes were applied."
+                    ),
+                    color=discord.Color.orange(),
+                ))
                 return
 
             if resolve_canonical_guild_id(guild_id) != locked_cid:
@@ -553,6 +616,7 @@ class ReportingCog(commands.Cog):
                 color=discord.Color.red(),
             ))
         finally:
+            self._untrack_report_task(guild_id, tracked_task)
             if lock_acquired:
                 self._release_pending_report_lock(
                     guild_id, lock_player_ids, canonical_id=locked_cid
@@ -573,6 +637,8 @@ class ReportingCog(commands.Cog):
         """Shared implementation for -ad_rp."""
         lock_player_ids: set[int] = set()
         lock_acquired = False
+        tracked_task: asyncio.Task | None = None
+        guild_id: int | None = None
 
         try:
             winner = await self.bot.fetch_user(winner_id)
@@ -638,6 +704,7 @@ class ReportingCog(commands.Cog):
                 ))
                 return
             lock_acquired = True
+            tracked_task = self._track_report_task(guild_id)
 
             # --- Read player data, close connection right away ---
             with db_connection(ctx.guild.id) as (conn, cursor):
@@ -716,6 +783,17 @@ class ReportingCog(commands.Cog):
                         color=discord.Color.red(),
                     ))
                     return
+                if self._is_guild_explicitly_shut_down(guild_id):
+                    await self._remove_bot_reactions(message)
+                    await message.edit(embed=discord.Embed(
+                        title="Match Report Aborted",
+                        description=(
+                            "EloBot was shut down on this server while the report was pending.\n"
+                            "No Elo changes were applied."
+                        ),
+                        color=discord.Color.orange(),
+                    ))
+                    return
                 if resolve_canonical_guild_id(guild_id) != locked_cid:
                     await self._remove_bot_reactions(message)
                     await message.edit(embed=discord.Embed(
@@ -741,8 +819,38 @@ class ReportingCog(commands.Cog):
                 ))
                 return
 
-            # --- Commit, close connection, then sync roles ---
+            # --- Re-read Elo fresh at commit time, close connection, then sync roles ---
             with db_connection(ctx.guild.id) as (conn, cursor):
+                cursor.execute(
+                    "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                    (winner.id,),
+                )
+                winner_fresh = cursor.fetchone()
+                cursor.execute(
+                    "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                    (loser.id,),
+                )
+                loser_fresh = cursor.fetchone()
+
+                if not winner_fresh or not loser_fresh:
+                    await self._remove_bot_reactions(message)
+                    await message.edit(embed=discord.Embed(
+                        title="Match Report Error",
+                        description="A player was unregistered while the report was pending. No changes applied.",
+                        color=discord.Color.red(),
+                    ))
+                    return
+
+                winner_elo, winner_wins, winner_losses = winner_fresh
+                loser_elo, loser_wins, loser_losses = loser_fresh
+                calc = calculate_elo_detailed(
+                    winner_elo, loser_elo, winner_score, loser_score,
+                )
+                new_winner_elo = calc["new_winner_elo"]
+                new_loser_elo = calc["new_loser_elo"]
+                winner_delta = new_winner_elo - winner_elo
+                loser_delta = new_loser_elo - loser_elo
+
                 cursor.execute(
                     """
                     UPDATE players
@@ -857,6 +965,8 @@ class ReportingCog(commands.Cog):
                 color=discord.Color.red(),
             ))
         finally:
+            if guild_id is not None:
+                self._untrack_report_task(guild_id, tracked_task)
             if lock_acquired:
                 self._release_pending_report_lock(
                     guild_id, lock_player_ids, canonical_id=locked_cid
@@ -953,7 +1063,7 @@ class ReportingCog(commands.Cog):
         unanswered and Discord shows "The application did not respond"
         instead of a proper permission-denied message.
         """
-        if await send_special_check_error(interaction, error):
+        if is_special_check_error(error):
             return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(

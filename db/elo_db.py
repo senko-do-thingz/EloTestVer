@@ -121,7 +121,7 @@ def list_all_db_paths() -> list[str]:
         if gid is not None:
             if is_linked_secondary(gid):
                 return
-            cid = _canonical_guild_id(gid)
+            cid = gid
             if cid in seen_canonical_ids:
                 return
             seen_canonical_ids.add(cid)
@@ -137,7 +137,7 @@ def list_all_db_paths() -> list[str]:
         full = os.path.join(DB_FOLDER, entry)
         if os.path.isfile(full) and not _is_ignored_elo_db_filename(entry):
             _maybe_add(full)
-        elif os.path.isdir(full):
+        elif os.path.isdir(full) and re.match(r"^(\d+)", entry):
             for name in sorted(os.listdir(full)):
                 if not _is_ignored_elo_db_filename(name):
                     sub_path = os.path.join(full, name)
@@ -822,23 +822,25 @@ def advance_season_month_cursor(cursor, guild_id: int) -> tuple[int, int, int, i
 
 
 def get_log_channel_id(guild_id: int) -> int | None:
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
-            "SELECT log_channel_id FROM settings WHERE guild_id=?", (guild_id,)
+            "SELECT log_channel_id FROM settings WHERE guild_id=?", (cid,)
         )
         row = cursor.fetchone()
         return row[0] if row and row[0] is not None else None
 
 
 def set_log_channel_id(guild_id: int, channel_id: int | None) -> None:
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             """
             INSERT INTO settings (guild_id, log_channel_id)
             VALUES (?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET log_channel_id = excluded.log_channel_id
             """,
-            (guild_id, channel_id),
+            (cid, channel_id),
         )
         conn.commit()
 
@@ -849,23 +851,25 @@ def set_log_channel_id(guild_id: int, channel_id: int | None) -> None:
 
 def get_support_channel_id(guild_id: int) -> int | None:
     """Return the configured destination channel for DM support relays."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
-            "SELECT support_channel_id FROM settings WHERE guild_id=?", (guild_id,)
+            "SELECT support_channel_id FROM settings WHERE guild_id=?", (cid,)
         )
         row = cursor.fetchone()
         return row[0] if row and row[0] is not None else None
 
 
 def set_support_channel_id(guild_id: int, channel_id: int | None) -> None:
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             """
             INSERT INTO settings (guild_id, support_channel_id)
             VALUES (?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET support_channel_id = excluded.support_channel_id
             """,
-            (guild_id, channel_id),
+            (cid, channel_id),
         )
         conn.commit()
 
@@ -873,24 +877,26 @@ def set_support_channel_id(guild_id: int, channel_id: int | None) -> None:
 def get_support_thread_id(guild_id: int, user_id: int) -> int | None:
     """Return the thread ID previously created for this user's DM support
     conversation, or None if no thread has been created yet."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             "SELECT thread_id FROM support_threads WHERE guild_id=? AND user_id=?",
-            (guild_id, user_id),
+            (cid, user_id),
         )
         row = cursor.fetchone()
         return row[0] if row else None
 
 
 def set_support_thread_id(guild_id: int, user_id: int, thread_id: int) -> None:
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             """
             INSERT INTO support_threads (guild_id, user_id, thread_id)
             VALUES (?, ?, ?)
             ON CONFLICT(guild_id, user_id) DO UPDATE SET thread_id = excluded.thread_id
             """,
-            (guild_id, user_id, thread_id),
+            (cid, user_id, thread_id),
         )
         conn.commit()
 
@@ -899,10 +905,11 @@ def get_support_user_id_by_thread(guild_id: int, thread_id: int) -> int | None:
     """Reverse of get_support_thread_id: given a support thread, return the
     ID of the user it was created for, or None if it isn't a known support
     thread. Used to relay staff replies in the thread back to the user."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             "SELECT user_id FROM support_threads WHERE guild_id=? AND thread_id=?",
-            (guild_id, thread_id),
+            (cid, thread_id),
         )
         row = cursor.fetchone()
         return row[0] if row else None
@@ -911,10 +918,11 @@ def get_support_user_id_by_thread(guild_id: int, thread_id: int) -> int | None:
 def get_msg_ban_reason(guild_id: int, user_id: int) -> str | None:
     """Return the reason this user was banned from /msg, or None if they
     aren't currently banned."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             "SELECT reason FROM msg_bans WHERE guild_id=? AND user_id=?",
-            (guild_id, user_id),
+            (cid, user_id),
         )
         row = cursor.fetchone()
         return row[0] if row else None
@@ -922,14 +930,15 @@ def get_msg_ban_reason(guild_id: int, user_id: int) -> str | None:
 
 def set_msg_ban(guild_id: int, user_id: int, reason: str) -> None:
     """Ban a user from using /msg (see -ban_msg)."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             """
             INSERT INTO msg_bans (guild_id, user_id, reason)
             VALUES (?, ?, ?)
             ON CONFLICT(guild_id, user_id) DO UPDATE SET reason = excluded.reason
             """,
-            (guild_id, user_id, reason),
+            (cid, user_id, reason),
         )
         conn.commit()
 
@@ -937,10 +946,11 @@ def set_msg_ban(guild_id: int, user_id: int, reason: str) -> None:
 def clear_msg_ban(guild_id: int, user_id: int) -> bool:
     """Unban a user from /msg (see -unban_msg). Returns True if they were
     actually banned, False if there was nothing to clear."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             "DELETE FROM msg_bans WHERE guild_id=? AND user_id=?",
-            (guild_id, user_id),
+            (cid, user_id),
         )
         conn.commit()
         return cursor.rowcount > 0
@@ -950,10 +960,11 @@ def get_support_notify_message_id(guild_id: int, user_id: int) -> int | None:
     """Return the ID of the last support "message sent" receipt the bot sent
     this user, or None if there isn't one yet. Used to check whether an
     incoming DM reply is continuing that conversation."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             "SELECT notify_message_id FROM support_threads WHERE guild_id=? AND user_id=?",
-            (guild_id, user_id),
+            (cid, user_id),
         )
         row = cursor.fetchone()
         return row[0] if row and row[0] is not None else None
@@ -965,13 +976,14 @@ def set_support_notify_message_id(guild_id: int, user_id: int, message_id: int |
     times out), so a stray reply to the old receipt no longer relays.
     Requires a support_threads row to already exist (i.e. a thread was
     already created for this user), since it just updates that row."""
-    with db_connection(guild_id) as (conn, cursor):
+    cid = _canonical_guild_id(guild_id)
+    with db_connection(cid) as (conn, cursor):
         cursor.execute(
             """
             UPDATE support_threads SET notify_message_id = ?
             WHERE guild_id = ? AND user_id = ?
             """,
-            (message_id, guild_id, user_id),
+            (message_id, cid, user_id),
         )
         conn.commit()
 

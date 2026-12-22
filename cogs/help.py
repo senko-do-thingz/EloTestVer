@@ -14,7 +14,7 @@ from utils.command_registry import (
     private_command_names,
     public_command_names,
 )
-from utils.guards import is_admin, is_special_check_error, send_special_check_error
+from utils.guards import is_admin, is_admin_interaction, is_special_check_error
 from utils.logger import PRIVATE_GUILD_ID
 
 
@@ -48,6 +48,8 @@ async def help_command_autocomplete(
 async def adhelp_command_autocomplete(
     interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
+    if not is_admin_interaction(interaction):
+        return []
     names = admin_command_names()
     guild_id = interaction.guild.id if interaction.guild else None
     if guild_id != PRIVATE_GUILD_ID:
@@ -204,13 +206,15 @@ class HelpCog(commands.Cog):
         if is_special_check_error(error):
             return
         if isinstance(error, commands.CheckFailure):
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Permission Denied",
-                    description="You do not have permission to use this admin command.",
-                    color=discord.Color.red(),
-                )
+            embed = discord.Embed(
+                title="Permission Denied",
+                description="You do not have permission to use this admin command.",
+                color=discord.Color.red(),
             )
+            if getattr(ctx, "interaction", None) is not None:
+                await ctx.send(embed=embed, ephemeral=True)
+            else:
+                await ctx.send(embed=embed)
             return
         raise error
 
@@ -223,7 +227,7 @@ class HelpCog(commands.Cog):
         a non-admin user on /adhelp) is never caught, so the interaction is
         left unanswered instead of showing a proper permission-denied message.
         """
-        if await send_special_check_error(interaction, error):
+        if is_special_check_error(error):
             return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(

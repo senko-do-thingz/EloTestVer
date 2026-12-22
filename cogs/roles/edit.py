@@ -52,38 +52,40 @@ class RolesEditCog(RolesBaseCog):
             )
             return
 
-        # ---- Step 0: choose edit mode (1 = one league, 2 = all leagues) ----
-        mode = await self._ask_reply_number(
-            ctx,
-            discord.Embed(
-                title="League Editor",
-                description=(
-                    "Which edit mode would you like?\n"
-                    "- Reply `1`: Edit **one league**\n"
-                    "- Reply `2`: Edit **all leagues**\n\n"
-                    "Reply to this message with `1` or `2`."
+        try:
+            # ---- Step 0: choose edit mode (1 = one league, 2 = all leagues) ----
+            mode = await self._ask_reply_number(
+                ctx,
+                discord.Embed(
+                    title="League Editor",
+                    description=(
+                        "Which edit mode would you like?\n"
+                        "- Reply `1`: Edit **one league**\n"
+                        "- Reply `2`: Edit **all leagues**\n\n"
+                        "Reply to this message with `1` or `2`."
+                    ),
+                    color=discord.Color.orange(),
                 ),
-                color=discord.Color.orange(),
-            ),
-            min_value=1,
-            max_value=2,
-            cancel_event=cancel_event,
-        )
-        if mode is None:
-            self._end_league_task(ctx)
-            return
+                min_value=1,
+                max_value=2,
+                cancel_event=cancel_event,
+            )
+            if mode is None:
+                return
 
-        # ----------------------------------------------------------------
-        # Mode 2: replace all leagues at once
-        # ----------------------------------------------------------------
-        if mode == 2:
-            await self._ledit_all(ctx, leagues, cancel_event)
-            return
+            # ----------------------------------------------------------------
+            # Mode 2: replace all leagues at once
+            # ----------------------------------------------------------------
+            if mode == 2:
+                await self._ledit_all(ctx, leagues, cancel_event)
+                return
 
-        # ----------------------------------------------------------------
-        # Mode 1: interactive boundary edits for one selected league
-        # ----------------------------------------------------------------
-        await self._ledit_one(ctx, leagues, cancel_event)
+            # ----------------------------------------------------------------
+            # Mode 1: interactive boundary edits for one selected league
+            # ----------------------------------------------------------------
+            await self._ledit_one(ctx, leagues, cancel_event)
+        finally:
+            self._end_league_task(ctx, cancel_event=cancel_event)
 
     # ------------------------------------------------------------------
     # Mode 2 helper: replace-all
@@ -102,210 +104,248 @@ class RolesEditCog(RolesBaseCog):
         )
         primary_guild = self._resolve_primary_guild(ctx)
         if primary_guild is None:
-            self._end_league_task(ctx)
+            self._end_league_task(ctx, cancel_event=cancel_event)
             await self._send_primary_unavailable(ctx)
             return
-        display_leagues = get_leagues_for_guild(ctx.guild.id)
-        display_role_ids = {row[0].casefold(): row[5] for row in display_leagues}
-        role_by_id = {r.id: r for r in ctx.guild.roles}
-        current_lines: list[str] = []
-        for i, (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) in enumerate(
-            leagues_sorted, start=1
-        ):
-            local_rid = display_role_ids.get(name.casefold(), role_id)
-            role_display = self._format_league_display(role_by_id, name, local_rid)
-            rng = self._format_range(min_elo, max_elo, min_kind, max_kind)
-            status = "discovered" if discovered else "undiscovered"
-            current_lines.append(f"**{i}.** {role_display} - **{rng}** ({status})")
 
-        expected_lines = len(leagues_sorted)
-        example = "Silver l 599 1\nGold 600 699 1\nPlatinum 700 h 0"
-        prompt = await ctx.send(
-            embed=discord.Embed(
-                title="Edit All Leagues",
-                description=(
-                    "Current leagues:\n" + "\n".join(current_lines) + "\n\n"
-                    f"Please **reply** to this message with exactly **{expected_lines}** line(s).\n"
-                    "Each line must follow this format:\n"
-                    "`league_name minimum_elo maximum_elo [discovered]`\n\n"
-                    "Special values:\n"
-                    "- Use `l` as `minimum_elo` to mean **Lower** (from `maximum_elo` and below)\n"
-                    "- Use `h` as `maximum_elo` to mean **Higher** (from `minimum_elo` and above)\n"
-                    "- `discovered` (optional): `1` = discovered, `0` = undiscovered (default: `0`)\n\n"
-                    "League name:\n"
-                    "- If it has **2+ characters**, `_` represents a space. Example: `Diamond_League` -> `Diamond League`\n\n"
-                    f"Example:\n```\n{example}\n```"
-                ),
-                color=discord.Color.orange(),
-            )
-        )
-
-        def check(m: discord.Message):
+        def _still_linked() -> bool:
             return (
-                m.author.id == ctx.author.id
-                and m.channel.id == ctx.channel.id
-                and m.reference is not None
-                and m.reference.message_id == prompt.id
+                ctx.guild.id == primary_guild.id
+                or resolve_canonical_guild_id(ctx.guild.id) == primary_guild.id
             )
 
-        message_task = asyncio.create_task(
-            self.bot.wait_for("message", timeout=300.0, check=check)
-        )
-        cancel_task = asyncio.create_task(cancel_event.wait())
         try:
-            done, pending = await asyncio.wait(
-                {message_task, cancel_task},
-                return_when=asyncio.FIRST_COMPLETED,
+            display_leagues = get_leagues_for_guild(ctx.guild.id)
+            display_role_ids = {row[0].casefold(): row[5] for row in display_leagues}
+            role_by_id = {r.id: r for r in ctx.guild.roles}
+            current_lines: list[str] = []
+            for i, (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) in enumerate(
+                leagues_sorted, start=1
+            ):
+                local_rid = display_role_ids.get(name.casefold(), role_id)
+                role_display = self._format_league_display(role_by_id, name, local_rid)
+                rng = self._format_range(min_elo, max_elo, min_kind, max_kind)
+                status = "discovered" if discovered else "undiscovered"
+                current_lines.append(f"**{i}.** {role_display} - **{rng}** ({status})")
+
+            expected_lines = len(leagues_sorted)
+            example = "Silver l 599 1\nGold 600 699 1\nPlatinum 700 h 0"
+            prompt = await ctx.send(
+                embed=discord.Embed(
+                    title="Edit All Leagues",
+                    description=(
+                        "Current leagues:\n" + "\n".join(current_lines) + "\n\n"
+                        f"Please **reply** to this message with exactly **{expected_lines}** line(s).\n"
+                        "Each line must follow this format:\n"
+                        "`league_name minimum_elo maximum_elo [discovered]`\n\n"
+                        "Special values:\n"
+                        "- Use `l` as `minimum_elo` to mean **Lower** (from `maximum_elo` and below)\n"
+                        "- Use `h` as `maximum_elo` to mean **Higher** (from `minimum_elo` and above)\n"
+                        "- `discovered` (optional): `1` = discovered, `0` = undiscovered (default: `0`)\n\n"
+                        "League name:\n"
+                        "- If it has **2+ characters**, `_` represents a space. Example: `Diamond_League` -> `Diamond League`\n\n"
+                        f"Example:\n```\n{example}\n```"
+                    ),
+                    color=discord.Color.orange(),
+                )
             )
-            for t in pending:
-                t.cancel()
-            if cancel_task in done and cancel_event.is_set():
+
+            def check(m: discord.Message):
+                return (
+                    m.author.id == ctx.author.id
+                    and m.channel.id == ctx.channel.id
+                    and m.reference is not None
+                    and m.reference.message_id == prompt.id
+                )
+
+            message_task = asyncio.create_task(
+                self.bot.wait_for("message", timeout=300.0, check=check)
+            )
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {message_task, cancel_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for t in pending:
+                    t.cancel()
+                if cancel_task in done and cancel_event.is_set():
+                    await ctx.send(
+                        embed=discord.Embed(
+                            title="Canceled",
+                            description="League task has been canceled.",
+                            color=discord.Color.red(),
+                        )
+                    )
+                    return
+                reply: discord.Message = message_task.result()
+            except Exception:
                 await ctx.send(
                     embed=discord.Embed(
-                        title="Canceled",
-                        description="League task has been canceled.",
+                        title="Timeout",
+                        description="Timed out. Please run `-ledit` again.",
                         color=discord.Color.red(),
                     )
                 )
                 return
-            reply: discord.Message = message_task.result()
-        except Exception:
+
+            if not self._is_guild_active_for_role_sync(ctx.guild.id):
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Edit Aborted",
+                        description="EloBot was shut down on this server while waiting for your reply. No changes were applied.",
+                        color=discord.Color.orange(),
+                    )
+                )
+                return
+
+            if not _still_linked():
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Edit Aborted",
+                        description="This server is no longer linked to the group primary. No changes were applied.",
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+
+            raw_lines = [
+                ln.strip() for ln in (reply.content or "").splitlines() if ln.strip()
+            ]
+            if len(raw_lines) != int(expected_lines):
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Invalid Lines",
+                        description=(
+                            f"Expected exactly **{expected_lines}** line(s), "
+                            f"but received **{len(raw_lines)}**."
+                        ),
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+
+            leagues_to_store, bad_lines, missing_roles = self._parse_league_lines(
+                ctx, raw_lines, target_guild=primary_guild
+            )
+
+            if bad_lines:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Invalid League Lines",
+                        description="These lines have an invalid format:\n"
+                        + "\n".join(f"- `{x}`" for x in bad_lines),
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+
+            if missing_roles:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Missing League Roles",
+                        description=(
+                            "Could not find a server role for these leagues (skipped):\n"
+                            + "\n".join(f"- `{x}`" for x in missing_roles)
+                        ),
+                        color=discord.Color.red(),
+                    )
+                )
+
+            if not leagues_to_store:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="No Valid Leagues",
+                        description="No valid leagues to save.",
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+
+            def _eff(row):
+                _, min_elo, max_elo, min_kind, max_kind, _r, _d = row
+                low = -(10**18) if min_kind == "l" else int(min_elo)
+                high = 10**18 if max_kind == "h" else int(max_elo)
+                return low, high
+
+            sorted_rows = sorted(
+                leagues_to_store,
+                key=lambda r: (_eff(r)[0], _eff(r)[1], r[0].lower()),
+            )
+            overlaps: list[str] = []
+            gaps: list[str] = []
+            prev = None
+            for row in sorted_rows:
+                low, high = _eff(row)
+                if prev is not None:
+                    _p_low, p_high, p_name = prev
+                    if low <= p_high:
+                        overlaps.append(f"`{p_name}` overlaps `{row[0]}`")
+                    elif low > p_high + 1:
+                        gaps.append(f"`{p_name}` -> `{row[0]}` (Elo {p_high + 1}–{low - 1} is unassigned)")
+                prev = (low, high, row[0])
+
+            if overlaps:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Overlapping Leagues",
+                        description=(
+                            "Each league must be strictly separate (no shared Elo).\n"
+                            "Fix these overlaps and try again:\n"
+                            + "\n".join(f"- {x}" for x in overlaps)
+                        ),
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+
+            if gaps:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Gap Between Leagues",
+                        description=(
+                            "Players with Elo in the gap will not be assigned any league.\n"
+                            "Fix these gaps and try again:\n"
+                            + "\n".join(f"- {x}" for x in gaps)
+                        ),
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+
+            if not _still_linked() or not self._is_guild_active_for_role_sync(ctx.guild.id):
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Edit Aborted",
+                        description="This server's status or group membership changed before saving. No changes were applied.",
+                        color=discord.Color.red(),
+                    )
+                )
+                return
+
+            self._queue_deferred_primary_role_cleanup(primary_guild.id, leagues_to_store)
+            set_leagues(primary_guild.id, leagues_to_store)
+            _u, _assigned_count, missing_from_db, apply_details = await self._apply_leagues(
+                primary_guild, display_guild=ctx.guild
+            )
+            await propagate_primary_league_changes(self.bot, primary_guild)
+
+            missing_all = sorted(set(missing_roles + missing_from_db))
+            desc = f"Saved **{len(leagues_to_store)}** league(s).\n\n{apply_details}"
+            if missing_all:
+                desc += "\n\nLeague roles not found (skipped):\n" + "\n".join(
+                    f"- `{x}`" for x in missing_all
+                )
+
             await ctx.send(
                 embed=discord.Embed(
-                    title="Timeout",
-                    description="Timed out. Please run `-ledit` again.",
-                    color=discord.Color.red(),
+                    title="Leagues Updated",
+                    description=desc,
+                    color=discord.Color.green(),
                 )
             )
-            return
         finally:
-            self._end_league_task(ctx)
-
-        raw_lines = [
-            ln.strip() for ln in (reply.content or "").splitlines() if ln.strip()
-        ]
-        if len(raw_lines) != int(expected_lines):
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Invalid Lines",
-                    description=(
-                        f"Expected exactly **{expected_lines}** line(s), "
-                        f"but received **{len(raw_lines)}**."
-                    ),
-                    color=discord.Color.red(),
-                )
-            )
-            return
-
-        leagues_to_store, bad_lines, missing_roles = self._parse_league_lines(
-            ctx, raw_lines, target_guild=primary_guild
-        )
-
-        if bad_lines:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Invalid League Lines",
-                    description="These lines have an invalid format:\n"
-                    + "\n".join(f"- `{x}`" for x in bad_lines),
-                    color=discord.Color.red(),
-                )
-            )
-            return
-
-        if missing_roles:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Missing League Roles",
-                    description=(
-                        "Could not find a server role for these leagues (skipped):\n"
-                        + "\n".join(f"- `{x}`" for x in missing_roles)
-                    ),
-                    color=discord.Color.red(),
-                )
-            )
-
-        if not leagues_to_store:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="No Valid Leagues",
-                    description="No valid leagues to save.",
-                    color=discord.Color.red(),
-                )
-            )
-            return
-
-        def _eff(row):
-            _, min_elo, max_elo, min_kind, max_kind, _r, _d = row
-            low = -(10**18) if min_kind == "l" else int(min_elo)
-            high = 10**18 if max_kind == "h" else int(max_elo)
-            return low, high
-
-        sorted_rows = sorted(
-            leagues_to_store,
-            key=lambda r: (_eff(r)[0], _eff(r)[1], r[0].lower()),
-        )
-        overlaps: list[str] = []
-        gaps: list[str] = []
-        prev = None
-        for row in sorted_rows:
-            low, high = _eff(row)
-            if prev is not None:
-                _p_low, p_high, p_name = prev
-                if low <= p_high:
-                    overlaps.append(f"`{p_name}` overlaps `{row[0]}`")
-                elif low > p_high + 1:
-                    gaps.append(f"`{p_name}` -> `{row[0]}` (Elo {p_high + 1}–{low - 1} is unassigned)")
-            prev = (low, high, row[0])
-
-        if overlaps:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Overlapping Leagues",
-                    description=(
-                        "Each league must be strictly separate (no shared Elo).\n"
-                        "Fix these overlaps and try again:\n"
-                        + "\n".join(f"- {x}" for x in overlaps)
-                    ),
-                    color=discord.Color.red(),
-                )
-            )
-            return
-
-        if gaps:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Gap Between Leagues",
-                    description=(
-                        "Players with Elo in the gap will not be assigned any league.\n"
-                        "Fix these gaps and try again:\n"
-                        + "\n".join(f"- {x}" for x in gaps)
-                    ),
-                    color=discord.Color.red(),
-                )
-            )
-            return
-
-        self._queue_deferred_primary_role_cleanup(primary_guild.id, leagues_to_store)
-        set_leagues(primary_guild.id, leagues_to_store)
-        _u, _assigned_count, missing_from_db, apply_details = await self._apply_leagues(
-            primary_guild, display_guild=ctx.guild
-        )
-        await propagate_primary_league_changes(self.bot, primary_guild)
-
-        missing_all = sorted(set(missing_roles + missing_from_db))
-        desc = f"Saved **{len(leagues_to_store)}** league(s).\n\n{apply_details}"
-        if missing_all:
-            desc += "\n\nLeague roles not found (skipped):\n" + "\n".join(
-                f"- `{x}`" for x in missing_all
-            )
-
-        await ctx.send(
-            embed=discord.Embed(
-                title="Leagues Updated",
-                description=desc,
-                color=discord.Color.green(),
-            )
-        )
+            self._end_league_task(ctx, cancel_event=cancel_event)
 
     # ------------------------------------------------------------------
     # Mode 1 helper: single-league interactive edit
@@ -322,7 +362,7 @@ class RolesEditCog(RolesBaseCog):
         )
         primary_guild = self._resolve_primary_guild(ctx)
         if primary_guild is None:
-            self._end_league_task(ctx)
+            self._end_league_task(ctx, cancel_event=cancel_event)
             await self._send_primary_unavailable(ctx)
             return
         display_leagues = get_leagues_for_guild(ctx.guild.id)
@@ -353,7 +393,7 @@ class RolesEditCog(RolesBaseCog):
             cancel_event=cancel_event,
         )
         if idx is None:
-            self._end_league_task(ctx)
+            self._end_league_task(ctx, cancel_event=cancel_event)
             return
 
         sel_i = idx - 1
@@ -381,13 +421,17 @@ class RolesEditCog(RolesBaseCog):
 
         def _still_linked() -> bool:
             return (
-                ctx.guild.id == primary_guild.id
-                or resolve_canonical_guild_id(ctx.guild.id) == primary_guild.id
+                self._is_guild_active_for_role_sync(ctx.guild.id)
+                and (
+                    ctx.guild.id == primary_guild.id
+                    or resolve_canonical_guild_id(ctx.guild.id) == primary_guild.id
+                )
             )
 
         def _update_pair(
             name_a, min_a, max_a, min_kind_a, max_kind_a,
             name_b, min_b, max_b, min_kind_b, max_kind_b,
+            extra=None,
         ) -> bool:
             if not _still_linked():
                 return False
@@ -400,6 +444,12 @@ class RolesEditCog(RolesBaseCog):
                     "UPDATE leagues SET min_elo=?, max_elo=?, min_kind=?, max_kind=? WHERE name=?",
                     (min_b, max_b, min_kind_b, max_kind_b, name_b),
                 )
+                if extra is not None:
+                    name_c, min_c, max_c, min_kind_c, max_kind_c = extra
+                    cursor.execute(
+                        "UPDATE leagues SET min_elo=?, max_elo=?, min_kind=?, max_kind=? WHERE name=?",
+                        (min_c, max_c, min_kind_c, max_kind_c, name_c),
+                    )
                 conn.commit()
             return True
 
@@ -426,7 +476,7 @@ class RolesEditCog(RolesBaseCog):
                 cancel_event=cancel_event,
             )
             if new_max is None:
-                self._end_league_task(ctx)
+                self._end_league_task(ctx, cancel_event=cancel_event)
                 return
 
             n_new_min = int(new_max) + 1
@@ -444,7 +494,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                self._end_league_task(ctx)
+                self._end_league_task(ctx, cancel_event=cancel_event)
                 return
 
             if not _update_pair(
@@ -458,7 +508,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                self._end_league_task(ctx)
+                self._end_league_task(ctx, cancel_event=cancel_event)
                 return
             await ctx.send(
                 embed=discord.Embed(
@@ -494,7 +544,7 @@ class RolesEditCog(RolesBaseCog):
                 cancel_event=cancel_event,
             )
             if new_min is None:
-                self._end_league_task(ctx)
+                self._end_league_task(ctx, cancel_event=cancel_event)
                 return
 
             sel_new_min = int(new_min)
@@ -512,7 +562,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                self._end_league_task(ctx)
+                self._end_league_task(ctx, cancel_event=cancel_event)
                 return
 
             if not _update_pair(
@@ -526,7 +576,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                self._end_league_task(ctx)
+                self._end_league_task(ctx, cancel_event=cancel_event)
                 return
             await ctx.send(
                 embed=discord.Embed(
@@ -551,7 +601,7 @@ class RolesEditCog(RolesBaseCog):
                 display_role_ids=display_role_ids,
             )
             if not updated_ok:
-                self._end_league_task(ctx)
+                self._end_league_task(ctx, cancel_event=cancel_event)
                 return
 
         # Final safety overlap check
@@ -577,7 +627,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                self._end_league_task(ctx)
+                self._end_league_task(ctx, cancel_event=cancel_event)
                 return
             prev_high = high
 
@@ -590,7 +640,7 @@ class RolesEditCog(RolesBaseCog):
                 color=discord.Color.green(),
             )
         )
-        self._end_league_task(ctx)
+        self._end_league_task(ctx, cancel_event=cancel_event)
 
     async def _ledit_middle(
         self,
@@ -846,14 +896,12 @@ class RolesEditCog(RolesBaseCog):
             if not _update_pair(
                 p_name, p_min, p_new_max, p_min_kind, "n",
                 sel_name, sel_new_min, sel_new_max, "n", "n",
-            ) or not _update_pair(
-                sel_name, sel_new_min, sel_new_max, "n", "n",
-                n_name, n_new_min, n_max, "n", n_max_kind,
+                extra=(n_name, n_new_min, n_max, "n", n_max_kind),
             ):
                 await ctx.send(
                     embed=discord.Embed(
                         title="Edit Aborted",
-                        description="This server is no longer linked to the group primary. No changes were applied.",
+                        description="This server is no longer linked to the group primary or was shut down. No changes were applied.",
                         color=discord.Color.red(),
                     )
                 )

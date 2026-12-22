@@ -41,6 +41,12 @@ class _EloCommandTree(app_commands.CommandTree):
     """CommandTree with a global per-server activation gate and error renderer."""
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # Autocomplete interactions must NOT raise an AppCommandError that sends
+        # a message response (Discord rejects type-4 message responses on
+        # autocomplete with HTTP 400). Let autocomplete callbacks run so they
+        # return [] cleanly via is_server_active().
+        if interaction.type is discord.InteractionType.autocomplete:
+            return True
         cmd = interaction.command
         root_parent = getattr(cmd, "root_parent", None) if cmd is not None else None
         root_name = root_parent.name if root_parent is not None else (

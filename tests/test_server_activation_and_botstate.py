@@ -437,3 +437,93 @@ def test_round8_shutdown_cancels_inflight_start_reconcile_task(isolated_env):
         assert scdb.is_server_active(gid) is False
 
     run(_run_case())
+
+
+
+def test_round9_autocomplete_bypasses_tree_gate_and_start_repairs_active_guild(isolated_env):
+    """High #1, Medium #5, Low #5/#6/#7 regressions: autocomplete bypass, /start repair, hierarchy check, ephemeral hybrid deny, adhelp autocomplete gate."""
+    from discord.ext import commands
+    from cogs.help import adhelp_command_autocomplete
+    from utils.command_registry import lookup_command_help
+    from utils.league import _secondary_sync_tasks, cancel_secondary_sync_task, set_leagues
+
+    # High #1: autocomplete on a shut-down guild must NOT raise ServerInactiveAppError
+    scdb.set_server_active(777001, False)
+    ac_inter = SimpleNamespace(
+        type=discord.InteractionType.autocomplete,
+        guild_id=777001,
+        command=SimpleNamespace(name="compare", root_parent=None),
+    )
+    assert run(elobot.bot.tree.interaction_check(ac_inter)) is True
+
+    # Low #7: reset_e registered in COMMAND_HELP with accurate description; adhelp autocomplete gated to admins
+    reset_e_entry = lookup_command_help("reset_e")
+    assert reset_e_entry is not None
+    assert "wins/losses" not in reset_e_entry.description.lower()
+    non_admin_inter = SimpleNamespace(
+        guild=SimpleNamespace(id=777002),
+        user=SimpleNamespace(id=1, roles=[]),
+    )
+    assert run(adhelp_command_autocomplete(non_admin_inter, "")) == []
+
+    # Low #6: hybrid admin slash Permission Denied uses ephemeral=True
+    sent_hybrid = []
+
+    async def _send_hybrid(*args, **kwargs):
+        sent_hybrid.append((args, kwargs))
+
+    hybrid_ctx = SimpleNamespace(
+        interaction=SimpleNamespace(id=123),
+        send=_send_hybrid,
+    )
+    sc_cog = ServerControlCog(
+        SimpleNamespace(get_guild=lambda _gid: None, get_channel=lambda _cid: None)
+    )
+    run(sc_cog.cog_command_error(hybrid_ctx, commands.CheckFailure("denied")))
+    assert len(sent_hybrid) == 1
+    assert sent_hybrid[0][1].get("ephemeral") is True
+
+    # Low #5: /botstate flags role hierarchy issue on Standalone/Primary servers
+    p_id = 777010
+    scdb.set_server_active(p_id, True)
+    set_leagues(p_id, [("Gold", 500, None, "n", "h", 5001, 1)])
+
+    class _RolePos:
+        def __init__(self, rid, name, pos):
+            self.id = rid
+            self.name = name
+            self.position = pos
+
+        def __ge__(self, other):
+            return self.position >= other.position
+
+    r_gold = _RolePos(5001, "Gold", 10)
+    r_bot = _RolePos(9999, "EloBot", 5)
+    p_guild = _make_guild(p_id, "Primary", roles=[r_gold, r_bot])
+    p_guild.me.top_role = r_bot
+    embed = sc_cog.build_botstate_embed(p_guild)
+    assert "above bot's top role" in embed.fields[3].value
+    assert any("Move the bot's role above" in f.value for f in embed.fields)
+
+    # Medium #5: /start on an ALREADY ACTIVE linked secondary with missing role mappings still reconciles
+    s_id = 777020
+    scdb.create_group(p_id, "RepairGroup", 9000)
+    scdb.link_guild_to_group(s_id, p_id)
+    scdb.set_server_active(s_id, True)
+    s_guild = _make_guild(s_id, "Secondary", roles=[])
+    s_ctx = _make_ctx(s_guild, is_manager=True, cmd_name="start")
+    bot = SimpleNamespace(get_guild=lambda gid: {p_id: p_guild, s_id: s_guild}.get(gid), get_channel=lambda _cid: None)
+    sc_cog2 = ServerControlCog(bot)
+
+    async def _run_repair():
+        await sc_cog2.start.callback(sc_cog2, s_ctx)
+        assert "Reconciling linked group league roles" in s_ctx.sent[0][1]["embed"].description
+        await cancel_secondary_sync_task(s_id)
+        assert s_id not in _secondary_sync_tasks
+
+    run(_run_repair())
+
+    # Active linked secondary with retained stale role mapping after Primary cleared all leagues still needs reconcile
+    set_leagues(p_id, [])
+    scdb.upsert_server_league_role(s_id, "StaleRemoved", 6001, created_by_bot=True)
+    assert sc_cog2._needs_active_reconcile(s_guild) is True

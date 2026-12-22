@@ -33,7 +33,6 @@ from utils.guards import (
     is_admin,
     is_local_admin,
     is_special_check_error,
-    send_special_check_error,
 )
 from utils.league import (
     get_league_announce_channel_ids,
@@ -64,20 +63,22 @@ class ServerControlCog(commands.Cog):
         if is_special_check_error(error):
             return
         if isinstance(error, commands.CheckFailure):
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Permission Denied",
-                    description="You do not have permission to use this admin command.",
-                    color=discord.Color.red(),
-                )
+            embed = discord.Embed(
+                title="Permission Denied",
+                description="You do not have permission to use this admin command.",
+                color=discord.Color.red(),
             )
+            if getattr(ctx, "interaction", None) is not None:
+                await ctx.send(embed=embed, ephemeral=True)
+            else:
+                await ctx.send(embed=embed)
             return
         raise error
 
     async def cog_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
-        if await send_special_check_error(interaction, error):
+        if is_special_check_error(error):
             return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(
@@ -124,6 +125,30 @@ class ServerControlCog(commands.Cog):
         _league_mod.register_secondary_sync_task(guild.id, _runner())
         return True
 
+    def _needs_active_reconcile(self, guild: discord.Guild) -> bool:
+        """Return True if an already-active guild still has missing or stale
+        league role mappings, or queued deferred Primary role strips to repair."""
+        if is_linked_secondary(guild.id):
+            canonical_id = resolve_canonical_guild_id(guild.id)
+            leagues = get_leagues(canonical_id) if db_exists(canonical_id) else []
+            mapped_rows = get_server_league_roles(guild.id)
+            primary_names = {row[0].casefold() for row in leagues}
+            if any(row["league_name"].casefold() not in primary_names for row in mapped_rows):
+                return True
+            if not leagues:
+                return False
+            role_ids = {r.id for r in getattr(guild, "roles", []) or []}
+            mapped = {
+                row["league_name"].casefold(): row["role_id"]
+                for row in mapped_rows
+            }
+            for row in leagues:
+                rid = mapped.get(row[0].casefold())
+                if rid is None or rid not in role_ids:
+                    return True
+            return False
+        return bool(get_pending_primary_strip_roles(guild.id))
+
     # ------------------------------------------------------------------
     # /start & -start
     # ------------------------------------------------------------------
@@ -145,7 +170,7 @@ class ServerControlCog(commands.Cog):
         set_server_active(guild.id, True, updated_by=ctx.author.id)
 
         reconcile_scheduled = False
-        if not was_active:
+        if not was_active or self._needs_active_reconcile(guild):
             reconcile_scheduled = await self._maybe_schedule_start_reconcile(guild)
 
         extra = ""
@@ -338,11 +363,24 @@ class ServerControlCog(commands.Cog):
                     + ", ".join(f"`{n}`" for n in above_top[:5])
                 )
         else:
-            valid_count = sum(1 for row in leagues if row[5] in role_by_id)
+            valid_count = 0
+            above_top: list[str] = []
+            for row in leagues:
+                r_obj = role_by_id.get(row[5])
+                if r_obj is not None:
+                    valid_count += 1
+                    if bot_top_role is not None and r_obj >= bot_top_role:
+                        above_top.append(row[0])
             leagues_val = f"{valid_count}/{len(leagues)} configured with valid server roles"
             if valid_count < len(leagues):
                 required_missing.append(
                     "Some configured leagues are missing Discord roles on this server."
+                )
+            if above_top:
+                leagues_val += f" ({len(above_top)} above bot's top role)"
+                required_missing.append(
+                    "Move the bot's role above these league role(s): "
+                    + ", ".join(f"`{n}`" for n in above_top[:5])
                 )
 
         # 5. League Announce Channels (local physical server)

@@ -12,7 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from db.elo_db import get_max_month, set_max_month, set_season_month
-from utils import is_primary_admin_interaction, send_special_check_error
+from utils import is_primary_admin_interaction, is_special_check_error
 
 
 class SeasonCog(commands.Cog):
@@ -26,7 +26,7 @@ class SeasonCog(commands.Cog):
         (used on /months and /season) is never caught, so the interaction is
         left unanswered and Discord shows "The application did not respond"
         instead of a proper permission-denied message."""
-        if await send_special_check_error(interaction, error):
+        if is_special_check_error(error):
             return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(

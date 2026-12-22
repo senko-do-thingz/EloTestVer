@@ -20,6 +20,7 @@ from db.server_control_db import (
     clear_server_league_roles,
     create_group,
     create_group_request,
+    deny_and_block_group_request,
     disband_group,
     expire_stale_requests,
     get_group_by_name,
@@ -28,6 +29,7 @@ from db.server_control_db import (
     get_group_request,
     get_linked_guild_ids,
     get_pending_request_for_pair,
+    get_server_state,
     is_group_primary,
     is_guild_blocked,
     is_linked_secondary,
@@ -35,6 +37,7 @@ from db.server_control_db import (
     list_blocked_guilds,
     list_pending_requests_for_primary,
     set_group_request_message,
+    set_server_active,
     transition_group_request,
     unblock_guild,
     unlink_guild_from_group,
@@ -126,6 +129,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._owned_sync_guilds: set[int] = set()
 
     async def cog_load(self) -> None:
         if self.bot is not None and hasattr(self.bot, "add_dynamic_items"):
@@ -136,9 +140,18 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     def cog_unload(self) -> None:
         if self.sweep_expired_requests.is_running():
             self.sweep_expired_requests.cancel()
-        from utils.league import cancel_all_secondary_sync_tasks
+        if self.bot is not None and hasattr(self.bot, "remove_dynamic_items"):
+            try:
+                self.bot.remove_dynamic_items(GroupApprovalButton)
+            except Exception:
+                pass
+        from utils.league import _secondary_sync_tasks
 
-        cancel_all_secondary_sync_tasks()
+        for gid in list(self._owned_sync_guilds):
+            task = _secondary_sync_tasks.pop(gid, None)
+            if task is not None and not task.done():
+                task.cancel()
+        self._owned_sync_guilds.clear()
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
         if is_special_check_error(error):
@@ -172,15 +185,77 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     ) -> asyncio.Task:
         from utils.league import register_secondary_sync_task
 
-        return register_secondary_sync_task(
-            secondary_guild.id,
-            self._run_provision_secondary(primary_guild_id, secondary_guild),
-        )
+        gid = secondary_guild.id
+        self._owned_sync_guilds.add(gid)
+
+        async def _tracked():
+            try:
+                await self._run_provision_secondary(primary_guild_id, secondary_guild)
+            finally:
+                self._owned_sync_guilds.discard(gid)
+
+        return register_secondary_sync_task(gid, _tracked())
 
     async def _cancel_provision_task(self, secondary_guild_id: int) -> None:
         from utils.league import cancel_secondary_sync_task
 
+        self._owned_sync_guilds.discard(int(secondary_guild_id))
         await cancel_secondary_sync_task(secondary_guild_id)
+
+    def _cancel_pending_reports(self, guild_id: int) -> None:
+        if self.bot is None or not hasattr(self.bot, "get_cog"):
+            return
+        reporting_cog = self.bot.get_cog("ReportingCog")
+        cancel_fn = getattr(reporting_cog, "cancel_pending_reports_for_guild", None)
+        if callable(cancel_fn):
+            try:
+                cancel_fn(guild_id)
+            except Exception:
+                logger.exception("Failed to cancel pending reports for guild %s", guild_id)
+
+    def _is_still_local_admin(self, ctx: commands.Context) -> bool:
+        guild = ctx.guild
+        if guild is None:
+            return False
+        author = ctx.author
+        get_member = getattr(guild, "get_member", None)
+        if callable(get_member):
+            fresh = get_member(author.id)
+            if fresh is not None:
+                author = fresh
+        fresh_ctx = type("_CtxCheck", (), {"guild": guild, "author": author, "bot": self.bot})()
+        return is_local_admin(fresh_ctx)
+
+    async def _safe_edit_or_send(
+        self,
+        ctx: commands.Context,
+        message: discord.Message,
+        *,
+        embed: discord.Embed,
+    ) -> None:
+        try:
+            await message.edit(embed=embed)
+        except Exception:
+            try:
+                await ctx.send(embed=embed)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _truncate_lines(lines: list[str], max_len: int) -> str:
+        out: list[str] = []
+        total = 0
+        for idx, line in enumerate(lines):
+            remaining = len(lines) - idx - 1
+            reserve = len(f"\n*...and {remaining} more.*") if remaining > 0 else 0
+            add_len = len(line) + (1 if out else 0)
+            if total + add_len + reserve > max_len:
+                left = len(lines) - idx
+                out.append(f"*...and {left} more.*")
+                break
+            out.append(line)
+            total += add_len
+        return "\n".join(out)
 
     async def _run_provision_secondary(
         self, primary_guild_id: int, secondary_guild: discord.Guild
@@ -202,7 +277,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
 
     async def _run_cleanup_secondary(
         self, secondary_guild_id: int, *, db_guild_id: int | None = None
-    ) -> None:
+    ) -> bool:
         await self._cancel_provision_task(secondary_guild_id)
         import utils.league as _league_mod
 
@@ -211,12 +286,16 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         if fn is not None and guild is not None:
             try:
                 await fn(self.bot, guild, db_guild_id=db_guild_id)
-                return
+                from db.server_control_db import get_server_league_roles
+
+                return len(get_server_league_roles(secondary_guild_id)) == 0
             except Exception:
                 logger.exception(
                     "Role cleanup failed for secondary guild %s", secondary_guild_id
                 )
+                return False
         clear_server_league_roles(secondary_guild_id)
+        return True
 
     async def _disable_request_message(
         self,
@@ -225,36 +304,38 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         status_title: str,
         status_note: str,
         color: discord.Color,
+        fallback_message: discord.Message | None = None,
     ) -> None:
-        channel_id = req.get("channel_id")
-        message_id = req.get("message_id")
-        if not channel_id or not message_id or self.bot is None:
-            return
-
-        channel = self.bot.get_channel(channel_id)
-        if channel is None:
-            try:
-                channel = await self.bot.fetch_channel(channel_id)
-            except Exception:
-                return
-        if not hasattr(channel, "fetch_message"):
-            return
-
-        try:
-            msg = await channel.fetch_message(message_id)
-        except Exception:
-            return
-
         embed = discord.Embed(
             title=status_title,
             description=status_note,
             color=color,
         )
+        view = build_group_approval_view(req["id"], disabled=True)
+
+        msg = None
+        channel_id = req.get("channel_id")
+        message_id = req.get("message_id")
+        if channel_id and message_id and self.bot is not None:
+            channel = self.bot.get_channel(channel_id)
+            if channel is None:
+                try:
+                    channel = await self.bot.fetch_channel(channel_id)
+                except Exception:
+                    channel = None
+            if channel is not None and hasattr(channel, "fetch_message"):
+                try:
+                    msg = await channel.fetch_message(message_id)
+                except Exception:
+                    msg = None
+
+        if msg is None:
+            msg = fallback_message
+        if msg is None:
+            return
+
         try:
-            await msg.edit(
-                embed=embed,
-                view=build_group_approval_view(req["id"], disabled=True),
-            )
+            await msg.edit(embed=embed, view=view)
         except Exception:
             pass
 
@@ -307,6 +388,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             return False, msg
 
         ts = int(time.time()) if now is None else int(now)
+        fallback_msg = getattr(interaction, "message", None) if interaction is not None else None
 
         # Handle already-expired request before atomic transition
         if req["status"] == "pending" and req["expires_at"] <= ts:
@@ -320,15 +402,16 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             msg = f"Join request `#{request_id}` has expired."
             if interaction is not None:
                 await interaction.response.send_message(msg, ephemeral=True)
-            if expired:
+            if expired or fallback_msg is not None:
                 await self._disable_request_message(
-                    expired,
+                    expired or req,
                     status_title=f"Join Request #{request_id} Expired",
                     status_note=(
                         f"Request from {self._guild_label(req['requester_guild_id'])} "
                         "expired after 24 hours."
                     ),
                     color=discord.Color.light_grey(),
+                    fallback_message=fallback_msg,
                 )
             return False, msg
 
@@ -336,6 +419,14 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             msg = f"Join request `#{request_id}` was already handled (`{req['status']}`)."
             if interaction is not None:
                 await interaction.response.send_message(msg, ephemeral=True)
+                if fallback_msg is not None:
+                    await self._disable_request_message(
+                        req,
+                        status_title=f"Join Request #{request_id} ({req['status'].title()})",
+                        status_note=msg,
+                        color=discord.Color.light_grey(),
+                        fallback_message=fallback_msg,
+                    )
             return False, msg
 
         requester_guild_id = req["requester_guild_id"]
@@ -346,12 +437,30 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         if action == "approve":
             target_guild = self.bot.get_guild(requester_guild_id) if self.bot else None
             if target_guild is None:
+                canceled = transition_group_request(
+                    request_id,
+                    "canceled",
+                    require_unexpired=False,
+                    now=ts,
+                    handled_by=actor_user_id,
+                )
                 msg = (
                     f"Cannot approve request `#{request_id}`: bot is no longer in "
-                    f"server `{requester_guild_id}`."
+                    f"server `{requester_guild_id}`. Request has been canceled."
                 )
                 if interaction is not None:
                     await interaction.response.send_message(msg, ephemeral=True)
+                if canceled or fallback_msg is not None:
+                    await self._disable_request_message(
+                        canceled or req,
+                        status_title=f"Join Request #{request_id} Canceled",
+                        status_note=(
+                            f"Request from `{requester_guild_id}` canceled: "
+                            "EloBot is no longer in that server."
+                        ),
+                        color=discord.Color.light_grey(),
+                        fallback_message=fallback_msg,
+                    )
                 return False, msg
 
             me = getattr(target_guild, "me", None)
@@ -387,11 +496,25 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             lb_cache_invalidate(requester_guild_id)
             lb_cache_invalidate(primary_guild_id)
 
+            target_active = is_server_active(requester_guild_id)
+            if target_active:
+                role_note = "Provisioning league roles in the background..."
+                dm_role_note = "League roles are being provisioned in the background."
+            else:
+                role_note = (
+                    "That server is currently shut down; league roles will be "
+                    "provisioned automatically when an admin runs `/start` there."
+                )
+                dm_role_note = (
+                    "Run `/start` on your server to activate EloBot and automatically "
+                    "provision league roles."
+                )
+
             # Acknowledge interaction immediately (< 3s Discord deadline) before background backfill
             ack_msg = (
                 f"Approved request `#{request_id}`! {self._guild_label(requester_guild_id)} "
                 f"is now linked to **{discord.utils.escape_markdown(group_name)}**. "
-                "Provisioning league roles in the background..."
+                f"{role_note}"
             )
             if interaction is not None:
                 await interaction.response.send_message(ack_msg, ephemeral=True)
@@ -404,6 +527,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     f"<@{actor_user_id}> and linked to **{discord.utils.escape_markdown(group_name)}**."
                 ),
                 color=discord.Color.green(),
+                fallback_message=fallback_msg,
             )
             for other_req in won.get("canceled_other_requests") or []:
                 await self._disable_request_message(
@@ -414,7 +538,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     ),
                     color=discord.Color.light_grey(),
                 )
-            self._start_provision_task(primary_guild_id, target_guild)
+            if target_active:
+                self._start_provision_task(primary_guild_id, target_guild)
             await self._notify_requester_dm(
                 req["requester_user_id"],
                 discord.Embed(
@@ -422,38 +547,40 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     description=(
                         f"Your request (`#{request_id}`) to link {self._guild_label(requester_guild_id)} "
                         f"to group **{discord.utils.escape_markdown(group_name)}** has been **approved**!\n"
-                        "League roles are being provisioned in the background."
+                        f"{dm_role_note}"
                     ),
                     color=discord.Color.green(),
                 ),
             )
             return True, ack_msg
 
-        # Deny or Deny & Block
-        new_status = "blocked" if action == "block" else "denied"
-        won = transition_group_request(
-            request_id,
-            new_status,
-            require_unexpired=True,
-            now=ts,
-            handled_by=actor_user_id,
-        )
-        if won is None:
-            msg = f"Join request `#{request_id}` is no longer pending."
-            if interaction is not None:
-                await interaction.response.send_message(msg, ephemeral=True)
-            return False, msg
-
+        # Deny or Deny & Block (atomic for Deny & Block)
         if action == "block":
-            block_guild(
-                primary_guild_id,
-                requester_guild_id,
+            won, err_reason = deny_and_block_group_request(
+                request_id,
                 now=ts,
                 handled_by=actor_user_id,
             )
+            if won is None:
+                msg = f"Cannot deny & block request `#{request_id}`: {err_reason}"
+                if interaction is not None:
+                    await interaction.response.send_message(msg, ephemeral=True)
+                return False, msg
             verb = "denied and blocked"
             title = f"Join Request #{request_id} Denied & Blocked"
         else:
+            won = transition_group_request(
+                request_id,
+                "denied",
+                require_unexpired=True,
+                now=ts,
+                handled_by=actor_user_id,
+            )
+            if won is None:
+                msg = f"Join request `#{request_id}` is no longer pending."
+                if interaction is not None:
+                    await interaction.response.send_message(msg, ephemeral=True)
+                return False, msg
             verb = "denied"
             title = f"Join Request #{request_id} Denied"
 
@@ -471,6 +598,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 f"{self._guild_label(requester_guild_id)} was **{verb}** by <@{actor_user_id}>."
             ),
             color=discord.Color.red(),
+            fallback_message=fallback_msg,
         )
         await self._notify_requester_dm(
             req["requester_user_id"],
@@ -522,16 +650,21 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
 
     @tasks.loop(hours=1)
     async def sweep_expired_requests(self) -> None:
-        await self.run_expiry_sweep()
+        try:
+            await self.run_expiry_sweep(delay=0.15)
+        except Exception:
+            logger.exception("Hourly group join-request expiry sweep failed")
 
     @sweep_expired_requests.before_loop
     async def before_sweep_expired_requests(self) -> None:
         if self.bot is not None:
             await self.bot.wait_until_ready()
 
-    async def run_expiry_sweep(self, *, now: int | None = None) -> int:
+    async def run_expiry_sweep(
+        self, *, now: int | None = None, delay: float = 0.0
+    ) -> int:
         expired_rows = expire_stale_requests(now=now)
-        for req in expired_rows:
+        for idx, req in enumerate(expired_rows):
             await self._disable_request_message(
                 req,
                 status_title=f"Join Request #{req['id']} Expired",
@@ -541,6 +674,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 ),
                 color=discord.Color.light_grey(),
             )
+            if delay > 0 and idx + 1 < len(expired_rows):
+                await asyncio.sleep(delay)
         return len(expired_rows)
 
     # ------------------------------------------------------------------
@@ -550,8 +685,12 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         gid = guild.id
+        await self._cancel_provision_task(gid)
+        self._cancel_pending_reports(gid)
+        if gid != PRIVATE_GUILD_ID:
+            set_server_active(gid, False)
+
         if is_linked_secondary(gid):
-            await self._cancel_provision_task(gid)
             prev_primary = unlink_guild_from_group(gid)
             clear_server_league_roles(gid)
             clear_local_announce_channels(gid)
@@ -569,6 +708,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     color=discord.Color.light_grey(),
                 )
             for lid in linked_ids:
+                self._cancel_pending_reports(lid)
                 lb_cache_invalidate(lid)
                 await self._run_cleanup_secondary(lid, db_guild_id=gid)
 
@@ -618,12 +758,15 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         me = ctx.guild.me
         if me is not None:
             perms = request_channel.permissions_for(me)
-            if not perms.send_messages or not perms.embed_links:
+            view_ok = getattr(perms, "view_channel", True)
+            history_ok = getattr(perms, "read_message_history", True)
+            if not perms.send_messages or not perms.embed_links or not view_ok or not history_ok:
                 await ctx.send(
                     embed=discord.Embed(
                         title="Missing Channel Permissions",
                         description=(
-                            f"EloBot needs `Send Messages` and `Embed Links` in {request_channel.mention}."
+                            f"EloBot needs `View Channel`, `Send Messages`, `Embed Links`, and "
+                            f"`Read Message History` in {request_channel.mention}."
                         ),
                         color=discord.Color.red(),
                     )
@@ -641,6 +784,16 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 )
             )
             return
+
+        for out_req in grp.get("canceled_outgoing_requests") or []:
+            await self._disable_request_message(
+                out_req,
+                status_title=f"Join Request #{out_req['id']} Canceled",
+                status_note=(
+                    f"{self._guild_label(ctx.guild.id)} created its own server group."
+                ),
+                color=discord.Color.light_grey(),
+            )
 
         await ctx.send(
             embed=discord.Embed(
@@ -687,12 +840,15 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         me = ctx.guild.me
         if me is not None:
             perms = request_channel.permissions_for(me)
-            if not perms.send_messages or not perms.embed_links:
+            view_ok = getattr(perms, "view_channel", True)
+            history_ok = getattr(perms, "read_message_history", True)
+            if not perms.send_messages or not perms.embed_links or not view_ok or not history_ok:
                 await ctx.send(
                     embed=discord.Embed(
                         title="Missing Channel Permissions",
                         description=(
-                            f"EloBot needs `Send Messages` and `Embed Links` in {request_channel.mention}."
+                            f"EloBot needs `View Channel`, `Send Messages`, `Embed Links`, and "
+                            f"`Read Message History` in {request_channel.mention}."
                         ),
                         color=discord.Color.red(),
                     )
@@ -741,8 +897,20 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             color=discord.Color.orange(),
         )
         message = await ctx.send(embed=confirm_embed)
-        await message.add_reaction(YES_EMOJI)
-        await message.add_reaction(NO_EMOJI)
+        try:
+            await message.add_reaction(YES_EMOJI)
+            await message.add_reaction(NO_EMOJI)
+        except discord.HTTPException:
+            await self._safe_edit_or_send(
+                ctx,
+                message,
+                embed=discord.Embed(
+                    title="Missing Permissions",
+                    description="EloBot needs the `Add Reactions` permission in this channel to confirm group disband.",
+                    color=discord.Color.red(),
+                ),
+            )
+            return
 
         def check(reaction, user):
             return (
@@ -755,39 +923,71 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             reaction, _ = await self.bot.wait_for("reaction_add", timeout=300.0, check=check)
         except asyncio.TimeoutError:
             await self._remove_bot_reactions(message)
-            await message.edit(
+            await self._safe_edit_or_send(
+                ctx,
+                message,
                 embed=discord.Embed(
                     title="Disband Timed Out",
                     description="Group disband confirmation timed out.",
                     color=discord.Color.red(),
-                )
+                ),
             )
             return
 
         await self._remove_bot_reactions(message)
         if str(reaction.emoji) != YES_EMOJI:
-            await message.edit(
+            await self._safe_edit_or_send(
+                ctx,
+                message,
                 embed=discord.Embed(
                     title="Disband Canceled",
                     description="Group disband has been canceled.",
                     color=discord.Color.red(),
-                )
+                ),
+            )
+            return
+
+        state_now = get_server_state(ctx.guild.id)
+        if ctx.guild.id != PRIVATE_GUILD_ID and state_now is not None and not bool(state_now["is_active"]):
+            await self._safe_edit_or_send(
+                ctx,
+                message,
+                embed=discord.Embed(
+                    title="Disband Aborted",
+                    description="EloBot was shut down on this server while waiting for confirmation.",
+                    color=discord.Color.orange(),
+                ),
+            )
+            return
+
+        if not self._is_still_local_admin(ctx):
+            await self._safe_edit_or_send(
+                ctx,
+                message,
+                embed=discord.Embed(
+                    title="Permission Denied",
+                    description="You no longer have the `Elo Bot Manager` role on this server.",
+                    color=discord.Color.red(),
+                ),
             )
             return
 
         if get_group_by_primary(ctx.guild.id) is None:
-            await message.edit(
+            await self._safe_edit_or_send(
+                ctx,
+                message,
                 embed=discord.Embed(
                     title="Group Already Disbanded",
                     description="This server group was already disbanded while waiting for confirmation.",
                     color=discord.Color.orange(),
-                )
+                ),
             )
             return
 
         unlinked_ids, canceled_reqs = disband_group(
             ctx.guild.id, handled_by=ctx.author.id
         )
+        self._cancel_pending_reports(ctx.guild.id)
         lb_cache_invalidate(ctx.guild.id)
         for req in canceled_reqs:
             await self._disable_request_message(
@@ -796,19 +996,31 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 status_note="Group was disbanded by Primary admin.",
                 color=discord.Color.light_grey(),
             )
+        partial_cleanup = 0
         for lid in unlinked_ids:
+            self._cancel_pending_reports(lid)
             lb_cache_invalidate(lid)
-            await self._run_cleanup_secondary(lid, db_guild_id=ctx.guild.id)
+            if not await self._run_cleanup_secondary(lid, db_guild_id=ctx.guild.id):
+                partial_cleanup += 1
 
-        await message.edit(
+        cleanup_note = (
+            f"\nWarning: Role cleanup was incomplete on **{partial_cleanup}** server(s) "
+            "(check bot `Manage Roles` permission / role hierarchy there)."
+            if partial_cleanup
+            else ""
+        )
+        await self._safe_edit_or_send(
+            ctx,
+            message,
             embed=discord.Embed(
                 title="Server Group Disbanded",
                 description=(
                     f"Group **{discord.utils.escape_markdown(grp['group_name'])}** has been disbanded.\n"
                     f"Unlinked **{len(unlinked_ids)}** server(s) and canceled **{len(canceled_reqs)}** pending request(s)."
+                    f"{cleanup_note}"
                 ),
                 color=discord.Color.green(),
-            )
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -959,8 +1171,20 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     color=discord.Color.orange(),
                 )
                 warn_msg = await ctx.send(embed=warn_embed)
-                await warn_msg.add_reaction(YES_EMOJI)
-                await warn_msg.add_reaction(NO_EMOJI)
+                try:
+                    await warn_msg.add_reaction(YES_EMOJI)
+                    await warn_msg.add_reaction(NO_EMOJI)
+                except discord.HTTPException:
+                    await self._safe_edit_or_send(
+                        ctx,
+                        warn_msg,
+                        embed=discord.Embed(
+                            title="Missing Permissions",
+                            description="EloBot needs the `Add Reactions` permission in this channel to confirm your join request.",
+                            color=discord.Color.red(),
+                        ),
+                    )
+                    return
 
                 def check(reaction, user):
                     return (
@@ -973,27 +1197,53 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     reaction, _ = await self.bot.wait_for("reaction_add", timeout=300.0, check=check)
                 except asyncio.TimeoutError:
                     await self._remove_bot_reactions(warn_msg)
-                    await warn_msg.edit(
+                    await self._safe_edit_or_send(
+                        ctx,
+                        warn_msg,
                         embed=discord.Embed(
                             title="Join Request Timed Out",
                             description="Confirmation timed out. No join request was sent.",
                             color=discord.Color.red(),
-                        )
+                        ),
                     )
                     return
 
                 await self._remove_bot_reactions(warn_msg)
                 if str(reaction.emoji) != YES_EMOJI:
-                    await warn_msg.edit(
+                    await self._safe_edit_or_send(
+                        ctx,
+                        warn_msg,
                         embed=discord.Embed(
                             title="Join Request Canceled",
                             description="No join request was sent.",
                             color=discord.Color.red(),
-                        )
+                        ),
                     )
                     return
 
-                # Re-validate state after the confirmation wait window
+                # Re-validate auth, bot permissions, and state after the confirmation wait window
+                if not self._is_still_local_admin(ctx):
+                    await ctx.send(
+                        embed=discord.Embed(
+                            title="Permission Denied",
+                            description="You no longer have the `Elo Bot Manager` role on this server.",
+                            color=discord.Color.red(),
+                        )
+                    )
+                    return
+                me_now = getattr(guild, "me", None)
+                if me_now is None or not getattr(me_now.guild_permissions, "manage_roles", False):
+                    await ctx.send(
+                        embed=discord.Embed(
+                            title="Missing Bot Permission",
+                            description=(
+                                "EloBot no longer has the `Manage Roles` permission on this server. "
+                                "Please grant `Manage Roles` and try again."
+                            ),
+                            color=discord.Color.red(),
+                        )
+                    )
+                    return
                 if is_linked_secondary(guild.id) or is_group_primary(guild.id):
                     await ctx.send(
                         embed=discord.Embed(
@@ -1135,6 +1385,17 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             return
 
         set_group_request_message(req["id"], req_channel.id, sent_msg.id)
+        # Guard against a race where the request was handled/canceled/expired
+        # while req_channel.send() was in flight (before message_id was persisted).
+        latest_req = get_group_request(req["id"])
+        if latest_req is not None and latest_req["status"] != "pending":
+            await self._disable_request_message(
+                latest_req,
+                status_title=f"Join Request #{req['id']} ({latest_req['status'].title()})",
+                status_note=f"Request `#{req['id']}` was already handled (`{latest_req['status']}`).",
+                color=discord.Color.light_grey(),
+                fallback_message=sent_msg,
+            )
 
         await ctx.send(
             embed=discord.Embed(
@@ -1261,6 +1522,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             )
             return
 
+        grp = get_group_by_primary(ctx.guild.id)
+        group_name = grp["group_name"] if grp else f"Group {ctx.guild.id}"
         for req in auto_denied:
             await self._disable_request_message(
                 req,
@@ -1269,6 +1532,17 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     f"{self._guild_label(server_id)} was blocked by <@{ctx.author.id}>."
                 ),
                 color=discord.Color.red(),
+            )
+            await self._notify_requester_dm(
+                req["requester_user_id"],
+                discord.Embed(
+                    title="Server Group Request Denied",
+                    description=(
+                        f"Your request (`#{req['id']}`) to link {self._guild_label(server_id)} "
+                        f"to group **{discord.utils.escape_markdown(group_name)}** was **denied and blocked**."
+                    ),
+                    color=discord.Color.red(),
+                ),
             )
 
         extra = (
@@ -1340,10 +1614,11 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         if not blocked:
             desc = "*No servers are currently blocked.*"
         else:
-            desc = "\n".join(
+            lines = [
                 f"- {self._guild_label(bid)} (blocked <t:{ts}:R>)"
                 for bid, ts in blocked
-            )
+            ]
+            desc = self._truncate_lines(lines, 4096)
         await ctx.send(
             embed=discord.Embed(
                 title="Group Blocklist",
@@ -1378,17 +1653,26 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         gname = grp["group_name"] if grp else "Unknown Group"
         primary_id = grp["primary_guild_id"] if grp else None
         unlink_guild_from_group(ctx.guild.id)
+        self._cancel_pending_reports(ctx.guild.id)
         lb_cache_invalidate(ctx.guild.id)
         if primary_id is not None:
             lb_cache_invalidate(primary_id)
-        await self._run_cleanup_secondary(ctx.guild.id, db_guild_id=primary_id)
+        cleanup_ok = await self._run_cleanup_secondary(ctx.guild.id, db_guild_id=primary_id)
+        cleanup_note = (
+            "Bot-created league roles have been cleaned up and this server is now Standalone."
+            if cleanup_ok
+            else (
+                "This server is now Standalone, but some league roles could not be cleaned up "
+                "(check bot `Manage Roles` permission / role hierarchy)."
+            )
+        )
 
         await ctx.send(
             embed=discord.Embed(
                 title="Left Server Group",
                 description=(
                     f"This server has left **{discord.utils.escape_markdown(gname)}**.\n"
-                    "Bot-created league roles have been cleaned up and this server is now Standalone."
+                    f"{cleanup_note}"
                 ),
                 color=discord.Color.green(),
             )
@@ -1424,16 +1708,25 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             return
 
         unlink_guild_from_group(server_id)
+        self._cancel_pending_reports(server_id)
         lb_cache_invalidate(server_id)
         lb_cache_invalidate(ctx.guild.id)
-        await self._run_cleanup_secondary(server_id, db_guild_id=ctx.guild.id)
+        cleanup_ok = await self._run_cleanup_secondary(server_id, db_guild_id=ctx.guild.id)
+        cleanup_note = (
+            "and its bot-created league roles were cleaned up."
+            if cleanup_ok
+            else (
+                "but some league roles could not be cleaned up on that server "
+                "(check bot `Manage Roles` permission / role hierarchy there)."
+            )
+        )
 
         await ctx.send(
             embed=discord.Embed(
                 title="Server Kicked From Group",
                 description=(
                     f"{self._guild_label(server_id)} has been unlinked from this group "
-                    "and its bot-created league roles were cleaned up."
+                    f"{cleanup_note}"
                 ),
                 color=discord.Color.green(),
             )
@@ -1485,7 +1778,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 f"- {self._guild_label(lid)} ({'Active' if is_server_active(lid) else 'Shut down'})"
                 for lid in linked_ids
             ]
-            linked_val = "\n".join(lines)
+            linked_val = self._truncate_lines(lines, 1024)
         else:
             linked_val = "*None yet.*"
         embed.add_field(

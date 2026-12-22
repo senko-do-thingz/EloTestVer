@@ -309,3 +309,46 @@ def test_round8_create_group_request_enforces_db_invariants_and_exports(isolated
     scdb.block_guild(100, 400, now=1020)
     with pytest.raises(ValueError, match="blocked"):
         scdb.create_group_request(400, 100, 1, now=1025)
+
+
+
+def test_round9_create_group_cancels_outgoing_and_atomic_deny_block(isolated_control_db):
+    """Round 9 DB invariants: create_group cancels outgoing pending requests, block_guild checks invariants, deny_and_block is atomic, disband_group updates returned dicts."""
+    scdb.create_group(100, "Alpha", 5000, now=1000)
+
+    # Server 200 sends outgoing join request to Alpha, then creates its own group Beta
+    out_req = scdb.create_group_request(200, 100, 10, now=1010)
+    beta = scdb.create_group(200, "Beta", 5001, now=1020)
+    assert len(beta["canceled_outgoing_requests"]) == 1
+    assert beta["canceled_outgoing_requests"][0]["id"] == out_req["id"]
+    assert beta["canceled_outgoing_requests"][0]["status"] == "canceled"
+    assert scdb.get_group_request(out_req["id"])["status"] == "canceled"
+
+    # disband_group returns canceled_reqs with updated status/handled_by/handled_at
+    in_req = scdb.create_group_request(300, 200, 20, now=1030)
+    _linked, canceled = scdb.disband_group(200, now=1040, handled_by=99)
+    assert len(canceled) == 1
+    assert canceled[0]["id"] == in_req["id"]
+    assert canceled[0]["status"] == "canceled"
+    assert canceled[0]["handled_by"] == 99
+    assert canceled[0]["handled_at"] == 1040
+
+    # block_guild raises ValueError (not raw sqlite3.IntegrityError) when primary doesn't exist or target is linked
+    with pytest.raises(ValueError, match="not a registered group primary"):
+        scdb.block_guild(200, 300, now=1050)
+
+    scdb.link_guild_to_group(300, 100, now=1060)
+    with pytest.raises(ValueError, match="currently linked"):
+        scdb.block_guild(100, 300, now=1070)
+
+    # Atomic deny_and_block_group_request transitions request AND adds blocklist row in one txn
+    req_blk = scdb.create_group_request(400, 100, 40, now=1080)
+    won, err = scdb.deny_and_block_group_request(req_blk["id"], now=1090, handled_by=77)
+    assert err == ""
+    assert won is not None and won["status"] == "blocked"
+    assert scdb.is_guild_blocked(100, 400) is True
+    assert scdb.get_group_request(req_blk["id"])["status"] == "blocked"
+
+    # Calling again fails cleanly
+    won2, err2 = scdb.deny_and_block_group_request(req_blk["id"], now=1095, handled_by=77)
+    assert won2 is None and "already handled" in err2

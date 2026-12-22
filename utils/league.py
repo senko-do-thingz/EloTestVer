@@ -33,6 +33,33 @@ logger = logging.getLogger(__name__)
 # reconciliation tasks so leave/kick/disband/remove can always cancel them.
 _secondary_sync_tasks: dict[int, asyncio.Task] = {}
 
+# Per-guild asyncio.Lock registry to serialize provisioning, reconciliation,
+# propagation, and cleanup so leave -> quick re-join can never race and wipe
+# newly provisioned server_league_roles rows.
+_guild_sync_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_guild_sync_lock(guild_id: int) -> asyncio.Lock:
+    gid = int(guild_id)
+    lock = _guild_sync_locks.get(gid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _guild_sync_locks[gid] = lock
+    return lock
+
+
+async def _retry_discord_op(op, *, max_retries: int = 3):
+    """Run an async Discord API operation with retry on HTTP 429 rate limits."""
+    for attempt in range(max_retries):
+        try:
+            return await op()
+        except discord.HTTPException as exc:
+            if getattr(exc, "status", None) == 429 and attempt < max_retries - 1:
+                retry_after = float(getattr(exc, "retry_after", 1.5) or 1.5)
+                await asyncio.sleep(retry_after + 0.25)
+                continue
+            raise
+
 
 def register_secondary_sync_task(secondary_guild_id: int, coro) -> asyncio.Task:
     """Cancel and await any in-flight sync task for guild before running *coro*."""
@@ -373,7 +400,7 @@ async def _sync_member_role(
     role_id_to_name: dict[int, str],
     role_rank: dict[int, int],
     announce_channels: list[discord.TextChannel],
-    discovered_role_ids: set[int],
+    discovered_role_ids: set[str],
     *,
     silent: bool = False,
     league_changes_file: str | None = None,
@@ -641,31 +668,39 @@ async def _cleanup_single_secondary_role(
     reason: str,
     delay: float = 0.25,
     db_guild_id: int | None = None,
-) -> None:
+) -> bool:
+    """Clean up one mapped secondary role. Returns True if fully cleaned (or
+    already absent on Discord), False if blocked by permissions/hierarchy or
+    an API error so the caller can retain the DB mapping for retry."""
     if role is None:
-        return
+        return True
     me = getattr(secondary_guild, "me", None)
     if me is None or not getattr(me.guild_permissions, "manage_roles", False):
-        return
+        return False
     top_role = getattr(me, "top_role", None)
     if top_role is not None and role >= top_role:
         logger.warning(
             "Skipping cleanup of role %s (%s) in guild %s: above bot top role",
             role.name, role.id, secondary_guild.id,
         )
-        return
+        return False
 
     if created_by_bot:
         try:
-            await role.delete(reason=reason)
+            await _retry_discord_op(lambda: role.delete(reason=reason))
             if delay > 0:
                 await asyncio.sleep(delay)
+            return True
+        except discord.NotFound:
+            return True
+        except asyncio.CancelledError:
+            raise
         except Exception:
             logger.exception(
                 "Failed to delete bot-created role %s in guild %s",
                 role.id, secondary_guild.id,
             )
-        return
+            return False
 
     # Pre-existing role (created_by_bot == False): strip from members, NEVER delete
     members_by_id: dict[int, discord.Member] = {}
@@ -674,6 +709,7 @@ async def _cleanup_single_secondary_role(
 
     # Fallback check against registered DB players in case cache is partial
     lookup_gid = secondary_guild.id if db_guild_id is None else int(db_guild_id)
+    is_chunked = getattr(secondary_guild, "chunked", True)
     if db_exists(lookup_gid):
         with db_connection(lookup_gid) as (_conn, cursor):
             cursor.execute("SELECT id FROM players")
@@ -686,30 +722,45 @@ async def _cleanup_single_secondary_role(
             if uid in members_by_id:
                 continue
             m = secondary_guild.get_member(uid)
+            if m is None and not is_chunked and hasattr(secondary_guild, "fetch_member"):
+                m = await _resolve_member_in_guild(secondary_guild, uid)
+                if delay > 0:
+                    await asyncio.sleep(min(delay, 0.1))
             if m is not None and role in getattr(m, "roles", []):
                 members_by_id[uid] = m
 
+    all_ok = True
     for member in members_by_id.values():
         try:
-            await member.remove_roles(role, reason=reason)
+            await _retry_discord_op(lambda m=member: m.remove_roles(role, reason=reason))
             if delay > 0:
                 await asyncio.sleep(delay)
+        except discord.NotFound:
+            continue
+        except asyncio.CancelledError:
+            raise
         except Exception:
+            all_ok = False
             logger.exception(
                 "Failed to remove pre-existing league role %s from member %s in guild %s",
                 role.id, member.id, secondary_guild.id,
             )
+    return all_ok
 
 
-async def provision_secondary_league_roles(
+async def _provision_secondary_league_roles_unlocked(
     bot,
     primary_guild_id: int,
     secondary_guild: discord.Guild,
     *,
     delay: float = 0.25,
     backfill: bool = True,
+    require_active: bool = False,
 ) -> dict[str, int]:
     """Create/map Primary's leagues on secondary_guild and silently backfill members."""
+    if require_active and not is_server_active(secondary_guild.id):
+        return {"created": 0, "reused": 0, "failed": 0, "backfilled": 0}
+
     leagues = get_leagues(primary_guild_id)
     if not leagues:
         return {"created": 0, "reused": 0, "failed": 0, "backfilled": 0}
@@ -722,6 +773,7 @@ async def provision_secondary_league_roles(
         r["league_name"].casefold(): r
         for r in get_server_league_roles(secondary_guild.id)
     }
+    sec_roles_by_id = {r.id: r for r in secondary_guild.roles}
     sec_roles_by_lower = {r.name.casefold(): r for r in secondary_guild.roles}
     me = getattr(secondary_guild, "me", None)
     bot_top_role = getattr(me, "top_role", None) if me is not None else None
@@ -731,10 +783,12 @@ async def provision_secondary_league_roles(
     failed = 0
 
     for name, _mi, _ma, _mik, _mak, primary_role_id, _disc in leagues:
-        # Abort immediately if the secondary server was unlinked mid-provisioning
-        if resolve_canonical_guild_id(secondary_guild.id) != int(primary_guild_id):
+        # Abort immediately if the secondary server was unlinked or shut down mid-provisioning
+        if resolve_canonical_guild_id(secondary_guild.id) != int(primary_guild_id) or (
+            require_active and not is_server_active(secondary_guild.id)
+        ):
             logger.info(
-                "Aborting league role provisioning for guild %s: no longer linked to %s",
+                "Aborting league role provisioning for guild %s: no longer linked/active for %s",
                 secondary_guild.id, primary_guild_id,
             )
             return {
@@ -744,11 +798,19 @@ async def provision_secondary_league_roles(
                 "backfilled": 0,
             }
 
-        existing = sec_roles_by_lower.get(name.casefold())
+        prev = existing_db.get(name.casefold())
+        # Prefer the already-tracked role_id over name-matching so duplicate
+        # role names on Discord never rebind/orphan a bot-created league role.
+        existing = (
+            sec_roles_by_id.get(prev["role_id"])
+            if prev is not None and prev.get("role_id") in sec_roles_by_id
+            else sec_roles_by_lower.get(name.casefold())
+        )
         if existing is not None:
-            if resolve_canonical_guild_id(secondary_guild.id) != int(primary_guild_id):
+            if resolve_canonical_guild_id(secondary_guild.id) != int(primary_guild_id) or (
+                require_active and not is_server_active(secondary_guild.id)
+            ):
                 return {"created": created, "reused": reused, "failed": failed, "backfilled": 0}
-            prev = existing_db.get(name.casefold())
             keep_created_flag = bool(
                 prev is not None
                 and prev["role_id"] == existing.id
@@ -770,18 +832,47 @@ async def provision_secondary_league_roles(
         hoist = bool(getattr(primary_role, "hoist", False)) if primary_role else False
 
         try:
-            new_role = await secondary_guild.create_role(
-                name=name,
-                colour=colour,
-                hoist=hoist,
-                reason="EloBot server group league provisioning",
+            create_task = asyncio.ensure_future(
+                _retry_discord_op(
+                    lambda n=name, c=colour, h=hoist: secondary_guild.create_role(
+                        name=n,
+                        colour=c,
+                        hoist=h,
+                        reason="EloBot server group league provisioning",
+                    )
+                )
             )
+            try:
+                new_role = await asyncio.shield(create_task)
+            except asyncio.CancelledError:
+                # If create_role already completed or completes shortly on Discord,
+                # record or delete the created role so it is never orphaned.
+                def _cleanup_created(t: asyncio.Future, _name=name) -> None:
+                    if t.cancelled() or t.exception() is not None:
+                        return
+                    role_obj = t.result()
+                    if resolve_canonical_guild_id(secondary_guild.id) == int(primary_guild_id):
+                        upsert_server_league_role(
+                            secondary_guild.id, _name, role_obj.id, created_by_bot=True
+                        )
+                    else:
+                        try:
+                            asyncio.create_task(
+                                role_obj.delete(reason="EloBot server unlinked during provisioning")
+                            )
+                        except Exception:
+                            pass
+
+                create_task.add_done_callback(_cleanup_created)
+                raise
+
             if resolve_canonical_guild_id(secondary_guild.id) != int(primary_guild_id):
                 try:
                     await new_role.delete(reason="EloBot server unlinked during provisioning")
                 except Exception:
                     pass
                 return {"created": created, "reused": reused, "failed": failed, "backfilled": 0}
+            sec_roles_by_id[new_role.id] = new_role
             sec_roles_by_lower[name.casefold()] = new_role
             upsert_server_league_role(
                 secondary_guild.id, name, new_role.id, created_by_bot=True
@@ -799,11 +890,17 @@ async def provision_secondary_league_roles(
             failed += 1
 
     backfilled = 0
-    if backfill and resolve_canonical_guild_id(secondary_guild.id) == int(primary_guild_id):
+    if (
+        backfill
+        and resolve_canonical_guild_id(secondary_guild.id) == int(primary_guild_id)
+        and (not require_active or is_server_active(secondary_guild.id))
+    ):
         try:
             backfilled, _missing, _adds, _rems = await sync_league_roles(
                 secondary_guild, silent=True
             )
+        except asyncio.CancelledError:
+            raise
         except Exception:
             logger.exception(
                 "Silent backfill failed for secondary guild %s", secondary_guild.id
@@ -817,6 +914,27 @@ async def provision_secondary_league_roles(
     }
 
 
+async def provision_secondary_league_roles(
+    bot,
+    primary_guild_id: int,
+    secondary_guild: discord.Guild,
+    *,
+    delay: float = 0.25,
+    backfill: bool = True,
+    require_active: bool = False,
+) -> dict[str, int]:
+    """Create/map Primary's leagues on secondary_guild and silently backfill members."""
+    async with _get_guild_sync_lock(secondary_guild.id):
+        return await _provision_secondary_league_roles_unlocked(
+            bot,
+            primary_guild_id,
+            secondary_guild,
+            delay=delay,
+            backfill=backfill,
+            require_active=require_active,
+        )
+
+
 async def cleanup_secondary_league_roles(
     bot,
     secondary_guild: discord.Guild,
@@ -825,25 +943,32 @@ async def cleanup_secondary_league_roles(
     reason: str = "Left EloBot server group",
     db_guild_id: int | None = None,
 ) -> int:
-    """Clean up mapped league roles on secondary_guild respecting created_by_bot."""
-    rows = get_server_league_roles(secondary_guild.id)
-    role_by_id = {r.id: r for r in secondary_guild.roles}
-    cleaned = 0
+    """Clean up mapped league roles on secondary_guild respecting created_by_bot.
 
-    for row in rows:
-        role = role_by_id.get(row["role_id"])
-        await _cleanup_single_secondary_role(
-            secondary_guild,
-            role,
-            created_by_bot=row["created_by_bot"],
-            reason=reason,
-            delay=delay,
-            db_guild_id=db_guild_id,
-        )
-        cleaned += 1
+    Only deletes a tracking row from ``server_league_roles`` once that role was
+    actually cleaned (or no longer exists on Discord), retaining failed or
+    hierarchy-blocked rows so they are never silently orphaned.
+    """
+    async with _get_guild_sync_lock(secondary_guild.id):
+        rows = get_server_league_roles(secondary_guild.id)
+        role_by_id = {r.id: r for r in secondary_guild.roles}
+        cleaned = 0
 
-    clear_server_league_roles(secondary_guild.id)
-    return cleaned
+        for row in rows:
+            role = role_by_id.get(row["role_id"])
+            ok = await _cleanup_single_secondary_role(
+                secondary_guild,
+                role,
+                created_by_bot=row["created_by_bot"],
+                reason=reason,
+                delay=delay,
+                db_guild_id=db_guild_id,
+            )
+            if ok:
+                delete_server_league_role(secondary_guild.id, row["league_name"])
+                cleaned += 1
+
+        return cleaned
 
 
 async def reconcile_secondary_on_start(
@@ -854,141 +979,154 @@ async def reconcile_secondary_on_start(
     require_active: bool = False,
 ) -> dict[str, int]:
     """Reconcile a linked secondary's league roles & members when re-activated via /start."""
-    if not is_linked_secondary(secondary_guild.id):
-        return {"removed": 0, "created": 0, "reused": 0, "failed": 0, "backfilled": 0}
-    if require_active and not is_server_active(secondary_guild.id):
-        return {"removed": 0, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
+    async with _get_guild_sync_lock(secondary_guild.id):
+        if not is_linked_secondary(secondary_guild.id):
+            return {"removed": 0, "created": 0, "reused": 0, "failed": 0, "backfilled": 0}
+        if require_active and not is_server_active(secondary_guild.id):
+            return {"removed": 0, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
 
-    primary_id = resolve_canonical_guild_id(secondary_guild.id)
-    primary_leagues = get_leagues(primary_id)
-    primary_names = {row[0].casefold() for row in primary_leagues}
-    primary_guild = bot.get_guild(primary_id) if bot else None
-    primary_roles = (
-        {r.id: r for r in primary_guild.roles} if primary_guild is not None else {}
-    )
-    primary_by_name = {row[0].casefold(): row for row in primary_leagues}
+        primary_id = resolve_canonical_guild_id(secondary_guild.id)
+        primary_leagues = get_leagues(primary_id)
+        primary_names = {row[0].casefold() for row in primary_leagues}
+        primary_guild = bot.get_guild(primary_id) if bot else None
+        primary_roles = (
+            {r.id: r for r in primary_guild.roles} if primary_guild is not None else {}
+        )
+        primary_by_name = {row[0].casefold(): row for row in primary_leagues}
 
-    existing_mappings = get_server_league_roles(secondary_guild.id)
-    role_by_id = {r.id: r for r in secondary_guild.roles}
+        existing_mappings = get_server_league_roles(secondary_guild.id)
+        role_by_id = {r.id: r for r in secondary_guild.roles}
 
-    removed = 0
-    for row in existing_mappings:
+        removed = 0
+        for row in existing_mappings:
+            if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+                require_active and not is_server_active(secondary_guild.id)
+            ):
+                return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
+            lname_lower = row["league_name"].casefold()
+            role = role_by_id.get(row["role_id"])
+            if lname_lower not in primary_names:
+                ok = await _cleanup_single_secondary_role(
+                    secondary_guild,
+                    role,
+                    created_by_bot=row["created_by_bot"],
+                    reason="EloBot league removed on Primary server",
+                    delay=delay,
+                    db_guild_id=primary_id,
+                )
+                if ok:
+                    delete_server_league_role(secondary_guild.id, row["league_name"])
+                    removed += 1
+            elif role is None:
+                # Mapped role was deleted manually on secondary -> clear stale mapping so provisioning recreates it
+                delete_server_league_role(secondary_guild.id, row["league_name"])
+            elif row["created_by_bot"]:
+                # Sync colour / hoist changes for bot-created roles
+                p_row = primary_by_name.get(lname_lower)
+                p_role = primary_roles.get(p_row[5]) if (p_row and p_row[5]) else None
+                if p_role is not None:
+                    p_colour = getattr(p_role, "colour", None)
+                    p_hoist = getattr(p_role, "hoist", None)
+                    if (
+                        p_colour is not None
+                        and (getattr(role, "colour", None) != p_colour or getattr(role, "hoist", None) != p_hoist)
+                        and hasattr(role, "edit")
+                    ):
+                        if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+                            require_active and not is_server_active(secondary_guild.id)
+                        ):
+                            return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
+                        try:
+                            await _retry_discord_op(
+                                lambda r=role, c=p_colour, h=bool(p_hoist): r.edit(
+                                    colour=c,
+                                    hoist=h,
+                                    reason="EloBot league sync from Primary",
+                                )
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            pass
+
         if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
             require_active and not is_server_active(secondary_guild.id)
         ):
             return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
-        lname_lower = row["league_name"].casefold()
-        role = role_by_id.get(row["role_id"])
-        if lname_lower not in primary_names:
-            await _cleanup_single_secondary_role(
-                secondary_guild,
-                role,
-                created_by_bot=row["created_by_bot"],
-                reason="EloBot league removed on Primary server",
-                delay=delay,
-                db_guild_id=primary_id,
-            )
-            delete_server_league_role(secondary_guild.id, row["league_name"])
-            removed += 1
-        elif role is None:
-            # Mapped role was deleted manually on secondary -> clear stale mapping so provisioning recreates it
-            delete_server_league_role(secondary_guild.id, row["league_name"])
-        elif row["created_by_bot"]:
-            # Sync colour / hoist changes for bot-created roles
-            p_row = primary_by_name.get(lname_lower)
-            p_role = primary_roles.get(p_row[5]) if (p_row and p_row[5]) else None
-            if p_role is not None:
-                p_colour = getattr(p_role, "colour", None)
-                p_hoist = getattr(p_role, "hoist", None)
-                if (
-                    p_colour is not None
-                    and (getattr(role, "colour", None) != p_colour or getattr(role, "hoist", None) != p_hoist)
-                    and hasattr(role, "edit")
-                ):
-                    if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
-                        require_active and not is_server_active(secondary_guild.id)
-                    ):
-                        return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
+
+        stats = await _provision_secondary_league_roles_unlocked(
+            bot,
+            primary_id,
+            secondary_guild,
+            delay=delay,
+            backfill=True,
+            require_active=require_active,
+        )
+        stats["removed"] = removed
+
+        if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+            require_active and not is_server_active(secondary_guild.id)
+        ):
+            stats["stripped_stale"] = 0
+            return stats
+
+        # Strip stale league roles from members who are no longer active registered
+        # players (for example, after Primary ran season-end -c_reg while this
+        # secondary server was shut down and the players table is now empty).
+        active_player_ids: set[int] = set()
+        if db_exists(primary_id):
+            with db_connection(primary_id) as (_conn, cursor):
+                cursor.execute("SELECT id, games_won, games_lost FROM players")
+                for pid_raw, gw, gl in cursor.fetchall():
                     try:
-                        await role.edit(
-                            colour=p_colour,
-                            hoist=bool(p_hoist),
-                            reason="EloBot league sync from Primary",
-                        )
-                    except Exception:
-                        pass
+                        if int(gw) + int(gl) > 0:
+                            active_player_ids.add(int(pid_raw))
+                    except (TypeError, ValueError):
+                        continue
 
-    if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
-        require_active and not is_server_active(secondary_guild.id)
-    ):
-        return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
+        me = getattr(secondary_guild, "me", None)
+        can_manage = me is not None and getattr(me.guild_permissions, "manage_roles", False)
+        bot_top_role = getattr(me, "top_role", None) if me is not None else None
+        stripped_stale = 0
 
-    stats = await provision_secondary_league_roles(
-        bot, primary_id, secondary_guild, delay=delay, backfill=True
-    )
-    stats["removed"] = removed
-
-    if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
-        require_active and not is_server_active(secondary_guild.id)
-    ):
-        stats["stripped_stale"] = 0
-        return stats
-
-    # Strip stale league roles from members who are no longer active registered
-    # players (for example, after Primary ran season-end -c_reg while this
-    # secondary server was shut down and the players table is now empty).
-    active_player_ids: set[int] = set()
-    if db_exists(primary_id):
-        with db_connection(primary_id) as (_conn, cursor):
-            cursor.execute("SELECT id, games_won, games_lost FROM players")
-            for pid_raw, gw, gl in cursor.fetchall():
-                try:
-                    if int(gw) + int(gl) > 0:
-                        active_player_ids.add(int(pid_raw))
-                except (TypeError, ValueError):
-                    continue
-
-    me = getattr(secondary_guild, "me", None)
-    can_manage = me is not None and getattr(me.guild_permissions, "manage_roles", False)
-    bot_top_role = getattr(me, "top_role", None) if me is not None else None
-    stripped_stale = 0
-
-    if can_manage:
-        fresh_role_by_id = {r.id: r for r in secondary_guild.roles}
-        for row in get_server_league_roles(secondary_guild.id):
-            if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
-                require_active and not is_server_active(secondary_guild.id)
-            ):
-                break
-            role = fresh_role_by_id.get(row["role_id"])
-            if role is None:
-                continue
-            if bot_top_role is not None and role >= bot_top_role:
-                continue
-            for member in list(getattr(role, "members", []) or []):
+        if can_manage:
+            fresh_role_by_id = {r.id: r for r in secondary_guild.roles}
+            for row in get_server_league_roles(secondary_guild.id):
                 if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
                     require_active and not is_server_active(secondary_guild.id)
                 ):
                     break
-                if member.id in active_player_ids:
+                role = fresh_role_by_id.get(row["role_id"])
+                if role is None:
                     continue
-                try:
-                    await member.remove_roles(
-                        role, reason="EloBot league reconcile on /start"
-                    )
-                    stripped_stale += 1
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception(
-                        "Failed to strip stale league role %s from member %s in guild %s",
-                        role.id, member.id, secondary_guild.id,
-                    )
+                if bot_top_role is not None and role >= bot_top_role:
+                    continue
+                for member in list(getattr(role, "members", []) or []):
+                    if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+                        require_active and not is_server_active(secondary_guild.id)
+                    ):
+                        break
+                    if member.id in active_player_ids:
+                        continue
+                    try:
+                        await _retry_discord_op(
+                            lambda m=member, r=role: m.remove_roles(
+                                r, reason="EloBot league reconcile on /start"
+                            )
+                        )
+                        stripped_stale += 1
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Failed to strip stale league role %s from member %s in guild %s",
+                            role.id, member.id, secondary_guild.id,
+                        )
 
-    stats["stripped_stale"] = stripped_stale
-    return stats
+        stats["stripped_stale"] = stripped_stale
+        return stats
 
 
 async def reconcile_primary_on_start(
@@ -1124,33 +1262,52 @@ async def propagate_primary_league_changes(
     clear_all: bool = False,
     delay: float = 0.25,
 ) -> int:
-    """Propagate -ladd / -ledit / -lapply / -lclear changes to all active linked servers."""
+    """Propagate -ladd / -ledit / -lapply / -lclear changes to all active linked servers.
+
+    Registers each secondary's propagation inside ``_secondary_sync_tasks[lid]``
+    and enforces ``require_active=True`` so ``/shutdown``, leave/kick/disband,
+    or a newer propagation can cancel it cleanly without racing.
+    """
     linked_ids = get_linked_guild_ids(primary_guild.id)
     if not linked_ids or bot is None:
         return 0
 
     processed = 0
     for lid in linked_ids:
-        try:
-            await cancel_secondary_sync_task(lid)
-        except Exception:
-            logger.exception("Failed to cancel in-flight sync task for linked guild %s", lid)
         if not is_server_active(lid):
+            try:
+                await cancel_secondary_sync_task(lid)
+            except Exception:
+                logger.exception("Failed to cancel in-flight sync task for linked guild %s", lid)
             continue
         sec_guild = bot.get_guild(lid)
         if sec_guild is None:
             continue
-        try:
+
+        async def _prop_one(sg=sec_guild) -> None:
             if clear_all:
                 await cleanup_secondary_league_roles(
                     bot,
-                    sec_guild,
+                    sg,
                     delay=delay,
                     reason="Leagues cleared on Primary server",
                 )
             else:
-                await reconcile_secondary_on_start(bot, sec_guild, delay=delay)
+                await reconcile_secondary_on_start(
+                    bot, sg, delay=delay, require_active=True
+                )
+
+        task = register_secondary_sync_task(lid, _prop_one())
+        try:
+            await task
             processed += 1
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            if cur is not None and cur.cancelling():
+                raise
+            logger.info(
+                "Propagation to linked guild %s was canceled/superseded", lid
+            )
         except Exception:
             logger.exception(
                 "Failed to propagate Primary league changes to linked guild %s", lid

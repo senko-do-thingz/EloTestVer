@@ -859,3 +859,114 @@ def test_round8_reconcile_primary_preserves_blocked_and_failed_strip_roles(sync_
     assert stats_inactive["stripped_stale"] == 0
     assert r_high in alice.roles
     assert scdb.get_pending_primary_strip_roles(primary_id) == [1002, 1003]
+
+
+
+def test_round9_cleanup_retains_blocked_rows_duplicate_role_and_shared_lcancel(sync_env):
+    """Round 9 regressions: failed/blocked cleanup keeps DB tracking rows, duplicate role names keep tracked role_id, shared _pending_league_task lets -lcancel cancel -ledit, and Secondary delta avoids raw unknown-user mentions."""
+    from cogs.roles.edit import RolesEditCog
+    from cogs.roles.manage import RolesManageCog
+
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, True)
+
+    # 1. cleanup_secondary_league_roles retains hierarchy-blocked row instead of wiping server_league_roles
+    bot_top = _FakeRole(9999, "EloBot", position=5)
+    r_ok = _FakeRole(2001, "Bronze", position=2)
+    r_high = _FakeRole(2002, "Mythic", position=9)
+    sec_guild = _FakeGuild(sec_id, "Secondary", roles=[r_ok, r_high, bot_top])
+    sec_guild.me.top_role = bot_top
+    scdb.upsert_server_league_role(sec_id, "Bronze", 2001, created_by_bot=True)
+    scdb.upsert_server_league_role(sec_id, "Mythic", 2002, created_by_bot=True)
+
+    bot = SimpleNamespace(get_guild=lambda gid: sec_guild if gid == sec_id else None)
+    cleaned = run(cleanup_secondary_league_roles(bot, sec_guild, delay=0))
+    assert cleaned == 1
+    assert r_ok.deleted is True
+    assert r_high.deleted is False
+    remaining = scdb.get_server_league_roles(sec_id)
+    assert len(remaining) == 1 and remaining[0]["league_name"] == "Mythic"
+
+    # 2. Duplicate role names on Secondary: provision prefers tracked role_id over name overwrite
+    scdb.clear_server_league_roles(sec_id)
+    p_gold = _FakeRole(1001, "Gold", position=2)
+    p_guild = _FakeGuild(primary_id, "Primary", roles=[p_gold])
+    set_leagues(primary_id, [("Gold", 500, None, "n", "h", 1001, 1)])
+
+    s_gold_bot = _FakeRole(3001, "Gold", position=2)
+    s_gold_dup = _FakeRole(3002, "Gold", position=3)
+    sec_dup_guild = _FakeGuild(sec_id, "SecDup", roles=[s_gold_bot, s_gold_dup, bot_top])
+    sec_dup_guild.me.top_role = bot_top
+    scdb.upsert_server_league_role(sec_id, "Gold", 3001, created_by_bot=True)
+
+    bot2 = SimpleNamespace(
+        get_guild=lambda gid: {primary_id: p_guild, sec_id: sec_dup_guild}.get(gid)
+    )
+    run(provision_secondary_league_roles(bot2, primary_id, sec_dup_guild, delay=0, backfill=False))
+    rows = scdb.get_server_league_roles(sec_id)
+    assert len(rows) == 1
+    assert rows[0]["role_id"] == 3001
+    assert rows[0]["created_by_bot"] is True
+
+    # 3. Shared _pending_league_task: -lcancel in RolesManageCog cancels -ledit in RolesEditCog
+    shared_bot = SimpleNamespace()
+    edit_cog = RolesEditCog(shared_bot)
+    manage_cog = RolesManageCog(shared_bot)
+    ctx_edit = SimpleNamespace(
+        guild=SimpleNamespace(id=primary_id),
+        channel=SimpleNamespace(id=10),
+        author=SimpleNamespace(id=42),
+        send=AsyncMock(),
+    )
+    ev = edit_cog._try_begin_league_task(ctx_edit)
+    assert ev is not None
+    # Another admin on linked Secondary is blocked from starting a concurrent edit
+    ctx_other = SimpleNamespace(
+        guild=SimpleNamespace(id=sec_id),
+        channel=SimpleNamespace(id=20),
+        author=SimpleNamespace(id=99),
+        send=AsyncMock(),
+    )
+    assert manage_cog._try_begin_league_task(ctx_other) is None
+    # Original author runs -lcancel on RolesManageCog -> sets RolesEditCog's event!
+    run(manage_cog.lcancel.callback(manage_cog, ctx_edit))
+    assert ev.is_set() is True
+    edit_cog._end_league_task(ctx_edit, cancel_event=ev)
+    # Starting a new task and calling _end_league_task again with stale ev must NOT pop new_ev
+    new_ev = manage_cog._try_begin_league_task(ctx_other)
+    assert new_ev is not None
+    edit_cog._end_league_task(ctx_edit, cancel_event=ev)
+    assert edit_cog._pending_league_task.get(primary_id) is new_ev
+    manage_cog._end_league_task(ctx_other, cancel_event=new_ev)
+    assert primary_id not in edit_cog._pending_league_task
+
+    # 4. _format_league_apply_delta uses bold player name when player is absent from Secondary
+    text = edit_cog._format_league_apply_delta(
+        added=[(777, 1001)],
+        removed=[],
+        role_id_to_label={1001: "<@&3001>"},
+        display_guild=sec_dup_guild,
+        player_names={777: "PrimaryOnlyUser"},
+    )
+    assert "<@777>" not in text
+    assert "**PrimaryOnlyUser**" in text
+
+    # 5. reconcile_secondary_on_start keeps _guild_sync_locks held during stale-role stripping
+    import utils.league as _league_mod
+
+    stale_member = _FakeMember(5555, [s_gold_bot])
+    s_gold_bot.members = [stale_member]
+    lock_held_during_strip = []
+    orig_remove = stale_member.remove_roles
+
+    async def _checked_remove(*args, **kwargs):
+        lock_held_during_strip.append(_league_mod._get_guild_sync_lock(sec_id).locked())
+        return await orig_remove(*args, **kwargs)
+
+    stale_member.remove_roles = _checked_remove
+    res_rec = run(reconcile_secondary_on_start(bot2, sec_dup_guild, delay=0, require_active=True))
+    assert res_rec["stripped_stale"] == 1
+    assert lock_held_during_strip == [True]

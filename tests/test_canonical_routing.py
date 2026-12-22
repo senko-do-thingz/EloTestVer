@@ -240,3 +240,181 @@ def test_round8_match_ids_uses_canonical_primary_id_when_nickname_unset(routed_e
     assert len(sent) == 1
     uploaded = sent[0][1]["file"]
     assert uploaded.filename == f"{primary_id}_match_ids.xlsx"
+
+
+
+def test_round9_lb_cache_poisoning_list_paths_c_reg_and_reporting_shutdown(routed_env, monkeypatch):
+    """Round 9 regressions: lb_cache cross-guild poisoning, non-numeric DB subfolder, clear_all_registrations canonical pin, ReportingCog shutdown & cancel."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from cogs.admin_elo.registration import clear_all_registrations
+    from cogs.reporting import ReportingCog
+    from config import YES_EMOJI
+    from utils import lb_cache
+
+    # 1. Non-numeric subfolder under databases/ is ignored by list_all_db_paths()
+    backup_dir = routed_env / "backups"
+    backup_dir.mkdir(exist_ok=True)
+    backup_db = backup_dir / "88888_S1M1.db"
+    backup_db.write_bytes(b"")
+    assert all("backups" not in p for p in elo_db.list_all_db_paths())
+
+    # 2. lb_cache: in-flight rebuild on Standalone S cannot poison Primary P after link + invalidate
+    primary_id, sec_id = 1001, 2002
+    with elo_db.db_connection(sec_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('10', 'SecOnly', 700, 3, 1)"
+        )
+        conn.commit()
+    scdb.create_group(primary_id, "Alpha", 9000)
+
+    lb_cache.invalidate_all()
+    lb_cache.put(primary_id, "elo", 0, b"PRIMARY_PNG")
+
+    async def _test_cache_race():
+        import io
+        import utils.rendering as rendering_mod
+
+        ev_loop = asyncio.get_running_loop()
+        rendered = asyncio.Event()
+
+        def _fake_render(*_args, **_kwargs):
+            # Simulate S getting linked & invalidated mid-render
+            if not scdb.is_linked_secondary(sec_id):
+                scdb.link_guild_to_group(sec_id, primary_id)
+                ev_loop.call_soon_threadsafe(lb_cache.invalidate, sec_id)
+            ev_loop.call_soon_threadsafe(rendered.set)
+            return io.BytesIO(b"STALE_SEC_PNG")
+
+        monkeypatch.setattr(rendering_mod, "render_leaderboard_image", _fake_render)
+        lb_cache.schedule_rebuild(SimpleNamespace(), sec_id)
+        task = lb_cache._rebuild_tasks.get(sec_id)
+        await asyncio.wait_for(rendered.wait(), timeout=2.0)
+        if task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        # Primary's cache must NEVER be overwritten with S's stale standalone PNG
+        assert lb_cache.get(primary_id, "elo", 0) != b"STALE_SEC_PNG"
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(_test_cache_race())
+    finally:
+        loop.close()
+
+    # 3. clear_all_registrations pins canonical_id so mid-cleanup unlink cannot wipe S's standalone DB
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute("INSERT INTO players (id, name, elo) VALUES ('1', 'PriPlayer', 550)")
+        conn.commit()
+    assert scdb.is_linked_secondary(sec_id) is True
+
+    async def _unlink_during_strip(_bot, _gid):
+        from cogs.admin_elo.registration import RoleRemovalSummary
+
+        scdb.unlink_guild_from_group(sec_id)
+        return RoleRemovalSummary(0, 0, 0)
+
+    import cogs.admin_elo.registration as reg_mod
+    monkeypatch.setattr(reg_mod, "_remove_league_roles_in_leaderboard_order", _unlink_during_strip)
+    monkeypatch.setattr(reg_mod, "lb_cache_rebuild", lambda *_a, **_kw: None)
+
+    loop = asyncio.new_event_loop()
+    try:
+        res = loop.run_until_complete(clear_all_registrations(SimpleNamespace(), sec_id))
+    finally:
+        loop.close()
+
+    assert res.players_cleared == 1
+    with elo_db.db_connection(primary_id) as (_conn, cursor):
+        cursor.execute("SELECT COUNT(*) FROM players")
+        assert cursor.fetchone()[0] == 0
+    # S's preserved standalone DB must still have SecOnly intact!
+    with elo_db.db_connection(sec_id) as (_conn, cursor):
+        cursor.execute("SELECT COUNT(*) FROM players")
+        assert cursor.fetchone()[0] == 1
+
+    # 4. ReportingCog: cancel_pending_reports_for_guild releases locks immediately, and shutdown aborts pending report
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(sec_id, True)
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute("INSERT INTO players (id, name, elo) VALUES ('100', 'Alice', 500)")
+        cursor.execute("INSERT INTO players (id, name, elo) VALUES ('200', 'Bob', 500)")
+        conn.commit()
+
+    async def _test_report_cancel_and_shutdown():
+        wait_started = asyncio.Event()
+
+        async def _blocking_wait_for(*_args, **_kwargs):
+            wait_started.set()
+            await asyncio.sleep(30)
+
+        msg = SimpleNamespace(
+            id=8001,
+            add_reaction=AsyncMock(),
+            remove_reaction=AsyncMock(),
+            edit=AsyncMock(),
+        )
+        bot = SimpleNamespace(user=SimpleNamespace(id=1), wait_for=_blocking_wait_for)
+        cog = ReportingCog(bot)
+        ctx = SimpleNamespace(
+            guild=SimpleNamespace(id=sec_id, name="Sec"),
+            author=SimpleNamespace(id=100, mention="<@100>"),
+            send=AsyncMock(return_value=msg),
+        )
+        class _User:
+            def __init__(self, uid: int):
+                self.id = uid
+                self.mention = f"<@{uid}>"
+
+        w = _User(100)
+        l = _User(200)
+
+        t = asyncio.create_task(cog._report_impl(ctx, w, "3", "1", l))
+        await wait_started.wait()
+        assert 100 in cog.pending_report_players.get(primary_id, set())
+
+        cog.cancel_pending_reports_for_guild(sec_id)
+        # Primary immediately acquires a new lock on player 100 BEFORE cancelled task unwinds
+        assert cog._acquire_pending_report_lock(primary_id, {100, 300}, canonical_id=primary_id) is True
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+        # Unwinding cancelled secondary task must NEVER wipe Primary's live lock
+        assert 100 in cog.pending_report_players.get(primary_id, set())
+        assert 300 in cog.pending_report_players.get(primary_id, set())
+        cog._release_pending_report_lock(primary_id, {100, 300}, canonical_id=primary_id)
+        assert primary_id not in cog.pending_report_players
+
+        # Now confirm after /shutdown -> aborted with no Elo changes
+        async def _confirm_after_shutdown(*_args, **_kwargs):
+            scdb.set_server_active(sec_id, False)
+            return (SimpleNamespace(emoji=YES_EMOJI), w)
+
+        reactions_seq = iter([
+            (SimpleNamespace(emoji=YES_EMOJI), w),
+            (SimpleNamespace(emoji=YES_EMOJI), l),
+        ])
+
+        async def _two_reactions(*_args, **_kwargs):
+            res_r = next(reactions_seq)
+            if res_r[1] is l:
+                scdb.set_server_active(sec_id, False)
+            return res_r
+
+        scdb.set_server_active(sec_id, True)
+        bot.wait_for = _two_reactions
+        await cog._report_impl(ctx, w, "3", "1", l)
+        assert msg.edit.await_args.kwargs["embed"].title == "Match Report Aborted"
+        with elo_db.db_connection(primary_id) as (_conn, cursor):
+            cursor.execute("SELECT elo FROM players WHERE id='100'")
+            assert cursor.fetchone()[0] == 500
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(_test_report_cancel_and_shutdown())
+    finally:
+        loop.close()

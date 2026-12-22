@@ -14,9 +14,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import NO_EMOJI, YES_EMOJI
+from config import NO_EMOJI, PRIVATE_GUILD_ID, YES_EMOJI
 from db.elo_db import db_connection
-from utils import is_admin, sync_league_roles, sync_league_roles_for_group
+from db.server_control_db import get_server_state, resolve_canonical_guild_id
+from utils import is_admin, sync_league_roles_for_group
 from utils.guards import parse_user_id
 from utils.lb_cache import (
     invalidate as lb_cache_invalidate,
@@ -89,6 +90,7 @@ class AdminEloSettersCog(AdminEloBaseCog):
             ),
             color=discord.Color.orange(),
         )
+        locked_cid = resolve_canonical_guild_id(ctx.guild.id)
         message = await ctx.send(embed=embed)
         await message.add_reaction(YES_EMOJI)
         await message.add_reaction(NO_EMOJI)
@@ -105,44 +107,69 @@ class AdminEloSettersCog(AdminEloBaseCog):
                 "reaction_add", timeout=300.0, check=check
             )
             if str(reaction.emoji) == YES_EMOJI:
-                with db_connection(ctx.guild.id) as (conn, cursor):
-                    cursor.execute(
-                        "SELECT elo, games_won, games_lost FROM players WHERE id=?",
-                        (str(user_id),),
+                state_now = get_server_state(ctx.guild.id)
+                if ctx.guild.id != PRIVATE_GUILD_ID and state_now is not None and not bool(state_now["is_active"]):
+                    result_embed = discord.Embed(
+                        title="Operation Aborted",
+                        description="EloBot was shut down on this server while waiting for confirmation. No changes were applied.",
+                        color=discord.Color.orange(),
                     )
-                    before = cursor.fetchone() or (500, 0, 0)
-                    old_elo, old_w, old_l = int(before[0]), int(before[1]), int(before[2])
-                    cursor.execute(
-                        f"UPDATE players SET {column}=? WHERE id=?",
-                        (value, str(user_id)),
+                elif resolve_canonical_guild_id(ctx.guild.id) != locked_cid:
+                    result_embed = discord.Embed(
+                        title="Operation Aborted",
+                        description="This server's group membership changed while waiting for confirmation. No changes were applied.",
+                        color=discord.Color.red(),
                     )
-                    cursor.execute(
-                        "SELECT elo, games_won, games_lost FROM players WHERE id=?",
-                        (str(user_id),),
-                    )
-                    after = cursor.fetchone() or (old_elo, old_w, old_l)
-                    new_elo, new_w, new_l = int(after[0]), int(after[1]), int(after[2])
-                    conn.commit()
-                lb_cache_invalidate(ctx.guild.id)
-                lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles_for_group(
-                    self.bot,
-                    ctx.guild,
-                    player_transitions={
-                        int(user_id): (
-                            old_elo,
-                            old_w + old_l,
-                            new_elo,
-                            new_w + new_l,
-                            player_name,
+                else:
+                    missing_player = False
+                    with db_connection(locked_cid) as (conn, cursor):
+                        cursor.execute(
+                            "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                            (str(user_id),),
                         )
-                    },
-                )
-                result_embed = discord.Embed(
-                    title=updated_title,
-                    description=updated_desc,
-                    color=discord.Color.green(),
-                )
+                        before = cursor.fetchone()
+                        if before is None:
+                            missing_player = True
+                        else:
+                            old_elo, old_w, old_l = int(before[0]), int(before[1]), int(before[2])
+                            cursor.execute(
+                                f"UPDATE players SET {column}=? WHERE id=?",
+                                (value, str(user_id)),
+                            )
+                            cursor.execute(
+                                "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                                (str(user_id),),
+                            )
+                            after = cursor.fetchone() or (old_elo, old_w, old_l)
+                            new_elo, new_w, new_l = int(after[0]), int(after[1]), int(after[2])
+                            conn.commit()
+                    if missing_player:
+                        result_embed = discord.Embed(
+                            title="Operation Aborted",
+                            description=f"{player_name} is no longer registered. No changes were applied.",
+                            color=discord.Color.red(),
+                        )
+                    else:
+                        lb_cache_invalidate(locked_cid)
+                        lb_cache_rebuild(self.bot, locked_cid)
+                        await sync_league_roles_for_group(
+                            self.bot,
+                            ctx.guild,
+                            player_transitions={
+                                int(user_id): (
+                                    old_elo,
+                                    old_w + old_l,
+                                    new_elo,
+                                    new_w + new_l,
+                                    player_name,
+                                )
+                            },
+                        )
+                        result_embed = discord.Embed(
+                            title=updated_title,
+                            description=updated_desc,
+                            color=discord.Color.green(),
+                        )
             else:
                 result_embed = discord.Embed(
                     title="Operation Canceled",
@@ -362,6 +389,7 @@ class AdminEloSettersCog(AdminEloBaseCog):
             ),
             color=discord.Color.orange(),
         )
+        locked_cid = resolve_canonical_guild_id(ctx.guild.id)
         message = await ctx.send(embed=embed)
         await message.add_reaction(YES_EMOJI)
         await message.add_reaction(NO_EMOJI)
@@ -378,45 +406,70 @@ class AdminEloSettersCog(AdminEloBaseCog):
                 "reaction_add", timeout=300.0, check=check
             )
             if str(reaction.emoji) == YES_EMOJI:
-                with db_connection(ctx.guild.id) as (conn, cursor):
-                    cursor.execute(
-                        "SELECT elo, games_won, games_lost FROM players WHERE id=?",
-                        (str(user_id),),
+                state_now = get_server_state(ctx.guild.id)
+                if ctx.guild.id != PRIVATE_GUILD_ID and state_now is not None and not bool(state_now["is_active"]):
+                    result_embed = discord.Embed(
+                        title="Operation Aborted",
+                        description="EloBot was shut down on this server while waiting for confirmation. No changes were applied.",
+                        color=discord.Color.orange(),
                     )
-                    before = cursor.fetchone() or (500, 0, 0)
-                    old_elo, old_w, old_l = int(before[0]), int(before[1]), int(before[2])
-                    cursor.execute(
-                        "UPDATE players SET elo=?, games_won=?, games_lost=?, "
-                        "games_played_this_month=? WHERE id=?",
-                        (elo, games_won, games_lost, games_played, str(user_id)),
+                elif resolve_canonical_guild_id(ctx.guild.id) != locked_cid:
+                    result_embed = discord.Embed(
+                        title="Operation Aborted",
+                        description="This server's group membership changed while waiting for confirmation. No changes were applied.",
+                        color=discord.Color.red(),
                     )
-                    conn.commit()
-                lb_cache_invalidate(ctx.guild.id)
-                lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles_for_group(
-                    self.bot,
-                    ctx.guild,
-                    player_transitions={
-                        int(user_id): (
-                            old_elo,
-                            old_w + old_l,
-                            int(elo),
-                            int(games_won) + int(games_lost),
-                            player_name,
+                else:
+                    missing_player = False
+                    with db_connection(locked_cid) as (conn, cursor):
+                        cursor.execute(
+                            "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                            (str(user_id),),
                         )
-                    },
-                )
-                result_embed = discord.Embed(
-                    title="Stats Updated",
-                    description=(
-                        f"{player_name}'s stats have been updated:\n"
-                        f"🔥 **Elo**: {elo}\n"
-                        f"🏆 **Games Won**: {games_won}\n"
-                        f"💀 **Games Lost**: {games_lost}\n"
-                        f"🎮 **Monthly Games Played**: {games_played}"
-                    ),
-                    color=discord.Color.green(),
-                )
+                        before = cursor.fetchone()
+                        if before is None:
+                            missing_player = True
+                        else:
+                            old_elo, old_w, old_l = int(before[0]), int(before[1]), int(before[2])
+                            cursor.execute(
+                                "UPDATE players SET elo=?, games_won=?, games_lost=?, "
+                                "games_played_this_month=? WHERE id=?",
+                                (elo, games_won, games_lost, games_played, str(user_id)),
+                            )
+                            conn.commit()
+                    if missing_player:
+                        result_embed = discord.Embed(
+                            title="Operation Aborted",
+                            description=f"{player_name} is no longer registered. No changes were applied.",
+                            color=discord.Color.red(),
+                        )
+                    else:
+                        lb_cache_invalidate(locked_cid)
+                        lb_cache_rebuild(self.bot, locked_cid)
+                        await sync_league_roles_for_group(
+                            self.bot,
+                            ctx.guild,
+                            player_transitions={
+                                int(user_id): (
+                                    old_elo,
+                                    old_w + old_l,
+                                    int(elo),
+                                    int(games_won) + int(games_lost),
+                                    player_name,
+                                )
+                            },
+                        )
+                        result_embed = discord.Embed(
+                            title="Stats Updated",
+                            description=(
+                                f"{player_name}'s stats have been updated:\n"
+                                f"🔥 **Elo**: {elo}\n"
+                                f"🏆 **Games Won**: {games_won}\n"
+                                f"💀 **Games Lost**: {games_lost}\n"
+                                f"🎮 **Monthly Games Played**: {games_played}"
+                            ),
+                            color=discord.Color.green(),
+                        )
             else:
                 result_embed = discord.Embed(
                     title="Operation Canceled",
