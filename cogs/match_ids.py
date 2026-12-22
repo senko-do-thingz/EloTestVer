@@ -10,7 +10,9 @@ from discord.ext import commands
 
 from db.elo_db import db_connection, get_nickname
 from db.match_history_db import get_all_match_history_rows
+from db.server_control_db import resolve_canonical_guild_id
 from utils import is_admin
+from utils.guards import is_special_check_error
 from utils.logger import bot_log
 from utils.match_export import build_match_listing_workbook, workbook_to_file_bytes
 
@@ -50,9 +52,10 @@ class MatchIdsCog(commands.Cog):
 
         # Same nickname convention as -decay's db_backup_filename(): use the
         # server nickname set via -nickname if one exists, otherwise fall
-        # back to the raw guild id, so archives/exports stay identifiable
+        # back to the canonical guild id, so archives/exports stay identifiable
         # by the same short name across both commands.
-        nickname = get_nickname(guild_id) or str(guild_id)
+        canonical_id = resolve_canonical_guild_id(guild_id)
+        nickname = get_nickname(canonical_id) or str(canonical_id)
 
         workbook = build_match_listing_workbook(
             rows,
@@ -81,6 +84,8 @@ class MatchIdsCog(commands.Cog):
 
     @match_ids.error
     async def match_ids_error(self, ctx: commands.Context, error):
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(
                 embed=discord.Embed(

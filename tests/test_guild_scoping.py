@@ -40,8 +40,7 @@ def _make_ctx(guild_id: int, *, bot=None, is_admin_role: bool = True):
     return ctx, sent
 
 
-def test_can_target_guild_rules(monkeypatch):
-    monkeypatch.setattr(private_guard, "get_dev_mode", lambda _gid: False)
+def test_can_target_guild_rules():
     regular = SimpleNamespace(id=111111111111111111)
     private = SimpleNamespace(id=private_guard.PRIVATE_GUILD_ID)
 
@@ -52,7 +51,6 @@ def test_can_target_guild_rules(monkeypatch):
 
 
 def test_nickname_sets_own_guild_without_server_id(monkeypatch):
-    monkeypatch.setattr(private_guard, "get_dev_mode", lambda _gid: False)
     saved = {}
     monkeypatch.setattr(nickname_mod, "get_nickname", lambda gid: saved.get(gid))
     monkeypatch.setattr(nickname_mod, "set_nickname", lambda gid, name: saved.__setitem__(gid, name))
@@ -71,7 +69,6 @@ def test_nickname_sets_own_guild_without_server_id(monkeypatch):
 
 
 def test_nickname_blocks_other_guild_from_regular_server(monkeypatch):
-    monkeypatch.setattr(private_guard, "get_dev_mode", lambda _gid: False)
     saved = {}
     monkeypatch.setattr(nickname_mod, "set_nickname", lambda gid, name: saved.__setitem__(gid, name))
 
@@ -84,7 +81,6 @@ def test_nickname_blocks_other_guild_from_regular_server(monkeypatch):
 
 
 def test_nickname_allows_other_guild_from_private_guild(monkeypatch):
-    monkeypatch.setattr(private_guard, "get_dev_mode", lambda _gid: False)
     saved = {}
     monkeypatch.setattr(nickname_mod, "get_nickname", lambda gid: saved.get(gid))
     monkeypatch.setattr(nickname_mod, "set_nickname", lambda gid, name: saved.__setitem__(gid, name))
@@ -102,8 +98,7 @@ def test_nickname_allows_other_guild_from_private_guild(monkeypatch):
     assert sent[-1][1]["embed"].title == "Nickname Set"
 
 
-def test_counting_blocks_other_guild_from_regular_server(monkeypatch):
-    monkeypatch.setattr(private_guard, "get_dev_mode", lambda _gid: False)
+def test_counting_blocks_other_guild_from_regular_server():
     cog = counting_mod.Counting(SimpleNamespace(get_guild=lambda _g: None))
     ctx, sent = _make_ctx(111111111111111111, bot=cog.bot)
 
@@ -111,8 +106,7 @@ def test_counting_blocks_other_guild_from_regular_server(monkeypatch):
     assert sent[-1][1]["embed"].title == "Permission Denied"
 
 
-def test_set_id_and_sum_lb_block_other_guild_from_regular_server(monkeypatch):
-    monkeypatch.setattr(private_guard, "get_dev_mode", lambda _gid: False)
+def test_set_id_and_sum_lb_block_other_guild_from_regular_server():
     cog = admin_import_mod.AdminImportCog(SimpleNamespace())
     ctx, sent = _make_ctx(111111111111111111)
 
@@ -123,8 +117,7 @@ def test_set_id_and_sum_lb_block_other_guild_from_regular_server(monkeypatch):
     assert sent[-1][1]["embed"].title == "Permission Denied"
 
 
-def test_leagues_and_ladmin_block_other_guild_from_regular_server(monkeypatch):
-    monkeypatch.setattr(private_guard, "get_dev_mode", lambda _gid: False)
+def test_leagues_and_ladmin_block_other_guild_from_regular_server():
     cog = roles_view_mod.RolesViewCog(SimpleNamespace(get_guild=lambda _g: None))
     ctx, sent = _make_ctx(111111111111111111, bot=cog.bot)
 

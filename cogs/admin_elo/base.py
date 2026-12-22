@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from config import YES_EMOJI, NO_EMOJI
+from utils.guards import is_special_check_error
 
 
 class AdminEloBaseCog(commands.Cog):
@@ -16,14 +17,18 @@ class AdminEloBaseCog(commands.Cog):
         self.bot = bot
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Permission Denied",
-                    description="You do not have permission to use this admin command.",
-                    color=discord.Color.red(),
-                )
+            embed = discord.Embed(
+                title="Permission Denied",
+                description="You do not have permission to use this admin command.",
+                color=discord.Color.red(),
             )
+            if getattr(ctx, "interaction", None) is not None:
+                await ctx.send(embed=embed, ephemeral=True)
+            else:
+                await ctx.send(embed=embed)
             return
         raise error
 
@@ -37,6 +42,8 @@ class AdminEloBaseCog(commands.Cog):
         left unanswered and Discord shows "The application did not respond"
         instead of a proper permission-denied message.
         """
+        if is_special_check_error(error):
+            return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(
                 title="Permission Denied",

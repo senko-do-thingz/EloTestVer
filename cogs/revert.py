@@ -28,9 +28,10 @@ from db.match_history_db import (
     get_match_history_rows_by_match_id,
     get_player_matches_count,
 )
-from utils import is_admin, is_admin_interaction, sync_league_roles
+from db.server_control_db import get_server_state, resolve_canonical_guild_id
+from utils import is_admin, is_admin_interaction, is_special_check_error, sync_league_roles_for_group
 from utils.lb_cache import invalidate as lb_cache_invalidate, schedule_rebuild as lb_cache_rebuild
-from config import YES_EMOJI, NO_EMOJI
+from config import PRIVATE_GUILD_ID, YES_EMOJI, NO_EMOJI
 from utils.slash_ctx import SlashContext
 
 logger = logging.getLogger(__name__)
@@ -178,6 +179,7 @@ class RevertCog(commands.Cog):
             ),
             color=discord.Color.orange(),
         )
+        locked_cid = resolve_canonical_guild_id(ctx.guild.id)
         message = await ctx.send(embed=embed)
         await message.add_reaction(YES_EMOJI)
         await message.add_reaction(NO_EMOJI)
@@ -218,6 +220,25 @@ class RevertCog(commands.Cog):
             ))
             return
 
+        state_now = get_server_state(ctx.guild.id)
+        if ctx.guild.id != PRIVATE_GUILD_ID and state_now is not None and not bool(state_now["is_active"]):
+            await self._remove_bot_reactions(message)
+            await message.edit(embed=discord.Embed(
+                title="Match Revert Aborted",
+                description="EloBot was shut down on this server while waiting for confirmation. No changes were applied.",
+                color=discord.Color.orange(),
+            ))
+            return
+
+        if resolve_canonical_guild_id(ctx.guild.id) != locked_cid:
+            await self._remove_bot_reactions(message)
+            await message.edit(embed=discord.Embed(
+                title="Match Revert Aborted",
+                description="This server's group membership changed while waiting for confirmation. No changes were applied.",
+                color=discord.Color.red(),
+            ))
+            return
+
         # --- Commit revert; close connection before role sync ---
         with db_connection(ctx.guild.id) as (conn, cursor):
             winner_matches = get_player_matches_count(cursor, winner_row.player_id)
@@ -231,6 +252,21 @@ class RevertCog(commands.Cog):
                     color=discord.Color.red(),
                 ))
                 return
+
+            cursor.execute(
+                "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                (winner_row.player_id,),
+            )
+            w_before = cursor.fetchone() or (cur_winner_elo, 0, 0)
+            cursor.execute(
+                "SELECT elo, games_won, games_lost FROM players WHERE id=?",
+                (loser_row.player_id,),
+            )
+            l_before = cursor.fetchone() or (cur_loser_elo, 0, 0)
+            w_old_elo, w_old_games = int(w_before[0]), int(w_before[1]) + int(w_before[2])
+            l_old_elo, l_old_games = int(l_before[0]), int(l_before[1]) + int(l_before[2])
+            w_new_games = max(0, int(w_before[1]) - winner_row.wins) + max(0, int(w_before[2]) - winner_row.losses)
+            l_new_games = max(0, int(l_before[1]) - loser_row.wins) + max(0, int(l_before[2]) - loser_row.losses)
 
             cursor.execute(
                 """
@@ -275,7 +311,26 @@ class RevertCog(commands.Cog):
         lb_cache_invalidate(ctx.guild.id)
         lb_cache_rebuild(self.bot, ctx.guild.id)
 
-        await sync_league_roles(ctx.guild, player_ids=[int(winner_row.player_id), int(loser_row.player_id)])
+        await sync_league_roles_for_group(
+            self.bot,
+            ctx.guild,
+            player_transitions={
+                int(winner_row.player_id): (
+                    w_old_elo,
+                    w_old_games,
+                    target_winner_elo,
+                    w_new_games,
+                    winner_name,
+                ),
+                int(loser_row.player_id): (
+                    l_old_elo,
+                    l_old_games,
+                    target_loser_elo,
+                    l_new_games,
+                    loser_name,
+                ),
+            },
+        )
 
         await self._remove_bot_reactions(message)
         await message.edit(embed=discord.Embed(
@@ -307,6 +362,8 @@ class RevertCog(commands.Cog):
 
     @revert.error
     async def revert_error(self, ctx: commands.Context, error):
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(embed=discord.Embed(
                 title="Permission Denied",
@@ -336,6 +393,8 @@ class RevertCog(commands.Cog):
         unanswered and Discord shows "The application did not respond"
         instead of a proper permission-denied message.
         """
+        if is_special_check_error(error):
+            return
         if isinstance(error, app_commands.CheckFailure):
             embed = discord.Embed(
                 title="Permission Denied",

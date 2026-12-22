@@ -4,11 +4,20 @@ import pkgutil
 import sys
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 import cogs as _cogs_pkg
 import cogs.private as _private_cogs_pkg
 from config import get_discord_token
+from db.elo_db import list_all_guild_ids
+from db.server_control_db import seed_existing_servers_active_once
+from utils.guards import (
+    ServerInactiveAppError,
+    ServerInactiveError,
+    check_guild_active_for_command,
+    send_special_check_error,
+)
 from utils.logger import bot_log
 
 # On Windows, asyncio.run() defaults to ProactorEventLoop, which opens a
@@ -24,10 +33,66 @@ if sys.platform == "win32":
 
 intents = discord.Intents.default()
 intents.message_content = True
+# Server Members Intent (must also be enabled in the Discord Developer Portal)
+# populates guild.members / role.members for fast cross-server league role backfill & cleanup.
+intents.members = True
 
-bot = commands.Bot(command_prefix="-", intents=intents)
+class _EloCommandTree(app_commands.CommandTree):
+    """CommandTree with a global per-server activation gate and error renderer."""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # Autocomplete interactions must NOT raise an AppCommandError that sends
+        # a message response (Discord rejects type-4 message responses on
+        # autocomplete with HTTP 400). Let autocomplete callbacks run so they
+        # return [] cleanly via is_server_active().
+        if interaction.type is discord.InteractionType.autocomplete:
+            return True
+        cmd = interaction.command
+        root_parent = getattr(cmd, "root_parent", None) if cmd is not None else None
+        root_name = root_parent.name if root_parent is not None else (
+            cmd.name if cmd is not None else None
+        )
+        if not check_guild_active_for_command(interaction.guild_id, root_name):
+            raise ServerInactiveAppError(interaction.guild_id)
+        return True
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: app_commands.AppCommandError,
+    ) -> None:
+        if await send_special_check_error(interaction, error):
+            return
+        await super().on_error(interaction, error)
+
+
+bot = commands.Bot(
+    command_prefix="-",
+    intents=intents,
+    tree_cls=_EloCommandTree,
+    case_insensitive=True,
+)
 # Remove the default help command; we provide our own in cogs/help.py
 bot.remove_command("help")
+
+
+@bot.check
+async def _global_server_active_check(ctx: commands.Context) -> bool:
+    """Block prefix commands on shut-down servers except exempt setup/info commands."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    cmd = ctx.command
+    root_parent = getattr(cmd, "root_parent", None) if cmd is not None else None
+    root_name = root_parent.name if root_parent is not None else (
+        cmd.name if cmd is not None else None
+    )
+    if not check_guild_active_for_command(guild_id, root_name):
+        raise ServerInactiveError(guild_id)
+    return True
+
+
+def seed_existing_elo_servers_on_startup() -> int:
+    """One-time migration: mark already-existing Elo DB servers active on startup."""
+    return seed_existing_servers_active_once(list_all_guild_ids())
 
 # ---------------------------------------------------------------------------
 # Commands that get logged when they complete successfully
@@ -51,14 +116,14 @@ _ADMIN_COMMANDS = {
     "devmode",
     "ladmin", "ledit", "ladd", "lapply", "lclear",
     "lannounce", "lrannounce",
+    "group_create", "group_disband", "group_channel",
+    "group_join", "group_approve", "group_deny",
+    "group_block", "group_unblock", "group_leave", "group_kick",
     "log", "support",
 }
-# "decay" and "decay_setup" are intentionally NOT in _ADMIN_COMMANDS: both
-# already call bot_log() explicitly inside cogs/admin_elo/decay.py with more
-# accurate semantics than this generic on_command_completion watcher could
-# provide (e.g. -decay only logs once the reaction confirmation is actually
-# accepted, not merely when the command function returns after a cancel/
-# timeout). Watching them here as well produced duplicate log entries.
+# "decay", "decay_setup", "start", and "shutdown" are intentionally NOT in
+# _ADMIN_COMMANDS: each calls bot_log() explicitly with richer semantics.
+# Watching them here as well would produce duplicate log entries.
 # Always log: viewing another player's stats via ID-based commands
 _STATS_COMMANDS = {"st", "stats_id"}
 _WATCHED_COMMANDS = _USER_COMMANDS | _ADMIN_COMMANDS | _STATS_COMMANDS
@@ -165,6 +230,9 @@ async def on_command_completion(ctx: commands.Context):
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
     """Log unexpected command errors. Expected/user-facing errors are skipped."""
+    if await send_special_check_error(ctx, error):
+        return
+
     _ignored = (
         commands.CommandNotFound,
         commands.CheckFailure,
@@ -277,8 +345,10 @@ async def load_extensions():
 
 
 async def main():
-    await load_extensions()
-    await bot.start(get_discord_token())
+    seed_existing_elo_servers_on_startup()
+    async with bot:
+        await load_extensions()
+        await bot.start(get_discord_token())
 
 
 if __name__ == "__main__":

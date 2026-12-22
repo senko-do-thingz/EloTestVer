@@ -7,9 +7,10 @@ from db import (
     counting_db,
     increment_counting_stat,
     get_counting_leaderboard,
+    is_server_active,
     reset_counting_stats,
 )
-from utils import is_admin
+from utils import is_local_admin
 from utils.private_guard import can_target_guild, send_cross_server_denied
 
 
@@ -104,7 +105,7 @@ class Counting(commands.Cog):
           -counting <channel_name> <enable|disable>
           -counting <server_id> <channel_name> <enable|disable>   (other servers: private guild only)
         """
-        if not is_admin(ctx):
+        if not is_local_admin(ctx):
             embed = discord.Embed(
                 title="Permission Denied",
                 description=(
@@ -283,6 +284,8 @@ class Counting(commands.Cog):
             return
 
         guild_id = message.guild.id
+        if not is_server_active(guild_id):
+            return
         self.ensure_guild_state_loaded(guild_id)
 
         if message.channel.id not in self.counting_channels:

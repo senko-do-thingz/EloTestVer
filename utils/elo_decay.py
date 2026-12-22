@@ -26,6 +26,7 @@ from db.match_history_db import (
     delete_match_history_by_season_month,
     get_match_history_rows_by_season_month_all_players,
 )
+from db.server_control_db import resolve_canonical_guild_id
 from utils.league import get_league_announce_channels
 from utils.logger import PRIVATE_GUILD_ID
 from utils.match_export import build_match_listing_workbook, workbook_to_file_bytes
@@ -158,9 +159,10 @@ async def export_season_overall(guild_id: int, season: int) -> tuple[bool, str]:
 
 def db_backup_filename(guild_id: int, season: int, month: int) -> str:
     """Build the "<nickname>_S<season>M<month>.db" backup file name, e.g.
-    "QS_S6M3.db". Falls back to the raw guild id if no nickname was set
+    "QS_S6M3.db". Falls back to the canonical guild id if no nickname was set
     via -nickname."""
-    nickname = get_nickname(guild_id) or str(guild_id)
+    cid = resolve_canonical_guild_id(guild_id)
+    nickname = get_nickname(cid) or str(cid)
     return f"{nickname}_S{season}M{month}.db"
 
 
@@ -198,25 +200,26 @@ async def send_decay_db_backup(
             )
             return
 
-    db_path = get_db_path(guild_id)
+    cid = resolve_canonical_guild_id(guild_id)
+    db_path = get_db_path(cid)
     if not os.path.isfile(db_path):
         await bot_log(
             bot,
-            guild_id,
+            cid,
             "Decay DB backup skipped: no database file found on disk",
             level="ERROR",
             fields={
                 "Resolved path": db_path,
-                "Expected under": f"databases/{guild_id}/",
+                "Expected under": f"databases/{cid}/",
             },
         )
         return
 
-    filename = db_backup_filename(guild_id, season, month)
+    filename = db_backup_filename(cid, season, month)
     try:
         await channel.send(
             content=(
-                f"Decay backup - Server `{guild_id}` (Season {season}, Month {month})"
+                f"Decay backup - Server `{cid}` (Season {season}, Month {month})"
             ),
             file=discord.File(db_path, filename=filename),
         )
@@ -367,6 +370,59 @@ async def announce_league_changes(
                 await ch.send(chunk)
         except Exception:
             pass
+
+
+async def announce_decay_league_changes_for_group(
+    bot,
+    guild_id: int,
+    league_changes_file: str,
+) -> None:
+    """Read and delete league_changes_file once, then post the consolidated
+    summary to every active server in the group that has local -lannounce
+    channels configured (skipping any server with is_active == 0)."""
+    from db.server_control_db import get_group_guild_ids, is_server_active
+
+    try:
+        with open(league_changes_file, "r", encoding="utf-8") as f:
+            lines = [ln.rstrip("\n") for ln in f if ln.strip()]
+    except FileNotFoundError:
+        return
+    finally:
+        try:
+            os.remove(league_changes_file)
+        except OSError:
+            pass
+
+    if not lines or bot is None:
+        return
+
+    header = "League changes:"
+    chunks: list[str] = []
+    current = header
+    for line in lines:
+        candidate = f"{current}\n{line}"
+        if len(candidate) > 1900:
+            chunks.append(current)
+            current = f"{header} (cont.)\n{line}"
+        else:
+            current = candidate
+    chunks.append(current)
+
+    for gid in get_group_guild_ids(guild_id):
+        if not is_server_active(gid):
+            continue
+        guild = bot.get_guild(gid) if hasattr(bot, "get_guild") else None
+        if guild is None:
+            continue
+        announce_channels = get_league_announce_channels(guild)
+        if not announce_channels:
+            continue
+        for ch in announce_channels:
+            try:
+                for chunk in chunks:
+                    await ch.send(chunk)
+            except Exception:
+                pass
 
 
 

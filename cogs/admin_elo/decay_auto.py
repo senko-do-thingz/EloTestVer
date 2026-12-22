@@ -35,6 +35,7 @@ import os
 import discord
 from discord.ext import commands, tasks
 
+from config import PRIVATE_GUILD_ID
 from db.elo_db import (
     advance_season_month_cursor,
     db_connection,
@@ -42,10 +43,14 @@ from db.elo_db import (
     get_season_month,
     list_all_guild_ids,
 )
-from utils import sync_league_roles
+from db.server_control_db import get_group_guild_ids, get_server_state
+from utils import (
+    sync_league_roles_for_group,
+    write_decay_league_changes_file,
+)
 from utils.elo_decay import (
     DECAY_AUTO_RUN_TIME_UTC,
-    announce_league_changes,
+    announce_decay_league_changes_for_group,
     apply_elo_decay_in_transaction,
     build_decay_summary_lines,
     chunk_decay_summary,
@@ -146,6 +151,11 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
     # 2b. Regular month: apply Elo decay + reset monthly counts, exactly
     # like a manual -decay confirmation would, just without the prompt.
     with db_connection(guild_id) as (conn, cursor):
+        cursor.execute("SELECT id, name, games_won, games_lost FROM players")
+        player_info = {
+            str(pid): (name, int(gw) + int(gl))
+            for pid, name, gw, gl in cursor.fetchall()
+        }
         changes = apply_elo_decay_in_transaction(cursor)
         cursor.execute("UPDATE players SET games_played_this_month=0")
         old_season, old_month, new_season, new_month = advance_season_month_cursor(
@@ -158,16 +168,15 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
     import tempfile as _tempfile
     tmp_fd, league_changes_file = _tempfile.mkstemp(suffix=".txt", prefix="league_changes_")
     os.close(tmp_fd)
+    write_decay_league_changes_file(
+        guild_id, changes, player_info, league_changes_file
+    )
     if guild is not None:
         lb_cache_rebuild(bot, guild_id)
-        await sync_league_roles(guild, silent=True, league_changes_file=league_changes_file)
-        await announce_league_changes(guild, league_changes_file)
-    else:
-        # No guild available - clean up the unused temp file
-        try:
-            os.remove(league_changes_file)
-        except OSError:
-            pass
+        await sync_league_roles_for_group(
+            bot, guild, silent=True, include_inactive_report_guild=True
+        )
+    await announce_decay_league_changes_for_group(bot, guild_id, league_changes_file)
 
     purge_log_line = await purge_old_match_history(bot, guild_id, new_season, new_month)
 
@@ -236,6 +245,17 @@ class AutoDecayCog(commands.Cog):
         guild_ids = list_all_guild_ids()
         processed = 0
         for guild_id in guild_ids:
+            # Skip standalone servers (or entire groups) where every guild is
+            # explicitly shut down via /shutdown; groups with at least one
+            # active member (or unseeded legacy DBs) still run as expected.
+            group_gids = get_group_guild_ids(guild_id)
+            if not any(
+                (gid == PRIVATE_GUILD_ID)
+                or (get_server_state(gid) is None)
+                or bool(get_server_state(gid)["is_active"])
+                for gid in group_gids
+            ):
+                continue
             try:
                 await run_monthly_decay_for_guild(self.bot, guild_id)
                 processed += 1

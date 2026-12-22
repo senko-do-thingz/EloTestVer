@@ -327,6 +327,11 @@ class StatsView(discord.ui.LayoutView):
         self.message = None
         self.refresh_button = StatsRefreshButton(self)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        from utils.guards import check_view_server_active
+
+        return await check_view_server_active(interaction)
+
     async def update_stats(self, interaction_or_ctx):
         with db_connection(self.ctx.guild.id) as (conn, cursor):
             container = await self.cog.build_stats_container(
@@ -400,7 +405,7 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
 
         leagues = get_leagues(ctx.guild.id)
         league_line = format_league_stat_line(
-            leagues, elo, games_won, games_lost, cursor
+            leagues, elo, games_won, games_lost, cursor, guild_id=ctx.guild.id
         )
         if total_games <= 0:
             elo_line = "🔥 Elo: -"

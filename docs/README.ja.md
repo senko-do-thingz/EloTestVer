@@ -19,6 +19,7 @@ EloBotは、プレイヤー登録、試合結果の報告、Elo計算、ラン�
 - シーズン別ランキングと月別アーカイブ
 - 毎月の自動Decay、バックアップ、シーズン更新、シーズン末登録削除
 - Leagueロール管理、カウント機能、サポートメッセージ、管理者機能
+- サーバーごとの起動/停止 (`/start`, `/shutdown`)、設定チェック (`/botstate`)、およびPrimary + Linkedサーバーグループ共有
 
 ## 動作環境
 
@@ -60,7 +61,7 @@ EloBotは、プレイヤー登録、試合結果の報告、Elo計算、ラン�
 
    トークンや`.env`をコミットしないでください。`config.py`が環境変数を読み込みます。`IS_PRODUCTION=true`で本番用reaction設定を選択できます。`YES_EMOJI`と`NO_EMOJI`の環境変数も利用できます。
 
-5. Discord Developer PortalでMessage Content intentを有効にし、メッセージ、embed、reaction、必要な場合はロール管理の権限を付与してください。
+5. Discord Developer PortalでMessage Content intentとServer Members intentの両方を有効にし、メッセージ、embed、reaction、必要な場合はロール管理の権限を付与してください。
 6. ボットを起動します。
 
    ~~~bash
@@ -103,6 +104,11 @@ EloBotは、プレイヤー登録、試合結果の報告、Elo計算、ラン�
 | 現在のシーズンと月 | `/season` |
 | Decayの確認または実行 | `-decay` |
 | Decayログ先の設定 | `-decay_setup` |
+| ボットの起動/停止 | `/start`、`/shutdown` |
+| サーバー設定の確認 | `/botstate`、`-botstate` |
+| サーバーグループ管理 | `-group_create`、`-group_join`、`-group_info`、`-group_leave`、`-group_kick`、`-group_disband` |
+
+プレフィックスコマンドは大文字・小文字を区別しません (例: `-REPORT` や `-rEpOrt` は `-report` として処理されます)。サーバーグループ内の `Elo Bot Manager` 権限は `Mother > Primary > Foreign` の3階層です。Mother サーバー (`PRIVATE_GUILD_ID`) の管理者は全サーバーで完全な権限を持ち、Primary サーバーの管理者はリンク先サーバーで共有 Elo および Primary 専用コマンドを実行できますが、リンク先サーバーのローカル設定 (`/start`, `/shutdown`, `-counting`, `-lannounce`, `-lrannounce`, `-group_leave`) は上書きしません。
 
 その他にもLeague、サポート、モデレーション、管理サーバー専用のコマンドがあります。
 

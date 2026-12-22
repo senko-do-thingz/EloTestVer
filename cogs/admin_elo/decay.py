@@ -14,7 +14,7 @@ import tempfile as _tempfile
 import discord
 from discord.ext import commands
 
-from config import YES_EMOJI, NO_EMOJI
+from config import PRIVATE_GUILD_ID, YES_EMOJI, NO_EMOJI
 from db.elo_db import (
     db_connection,
     advance_season_month_cursor,
@@ -24,9 +24,14 @@ from db.elo_db import (
     get_season_month,
     set_decay_log_channel_id,
 )
-from utils import is_admin, sync_league_roles
+from db.server_control_db import get_server_state, resolve_canonical_guild_id
+from utils import (
+    is_primary_admin,
+    sync_league_roles_for_group,
+    write_decay_league_changes_file,
+)
 from utils.elo_decay import (
-    announce_league_changes,
+    announce_decay_league_changes_for_group,
     apply_elo_decay_in_transaction,
     build_decay_summary_lines,
     chunk_decay_summary,
@@ -69,10 +74,11 @@ class AdminEloDecayCog(AdminEloBaseCog):
         logic exactly so -decay's confirmation prompt can show the admin the
         Season/Month transition before they commit to it. Returns
         (old_season, old_month, new_season, new_month)."""
-        with db_connection(guild_id) as (_conn, cursor):
+        cid = resolve_canonical_guild_id(guild_id)
+        with db_connection(cid) as (_conn, cursor):
             cursor.execute(
                 "SELECT max_month, current_season, current_month FROM settings WHERE guild_id=?",
-                (guild_id,),
+                (cid,),
             )
             row = cursor.fetchone()
 
@@ -105,13 +111,6 @@ class AdminEloDecayCog(AdminEloBaseCog):
     def _chunk_decay_summary(lines: list[str], *, max_len: int = 3800) -> list[str]:
         return chunk_decay_summary(lines, max_len=max_len)
 
-    async def _announce_league_changes(
-        self,
-        guild: discord.Guild,
-        league_changes_file: str,
-    ) -> None:
-        await announce_league_changes(guild, league_changes_file)
-
     # ------------------------------------------------------------------
     # Commands
     # ------------------------------------------------------------------
@@ -122,7 +121,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
             "change log is posted (admin only)."
         )
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def decay_setup(
         self, ctx: commands.Context, *, channel: discord.TextChannel | None = None
     ) -> None:
@@ -157,7 +156,9 @@ class AdminEloDecayCog(AdminEloBaseCog):
         if channel is None:
             current_id = get_decay_log_channel_id(ctx.guild.id)
             if current_id:
-                ch = ctx.guild.get_channel(current_id)
+                ch = ctx.guild.get_channel(current_id) or (
+                    ctx.bot.get_channel(current_id) if ctx.bot else None
+                )
                 desc = f"Current decay log channel: {ch.mention if ch else str(current_id)}"
             else:
                 desc = (
@@ -173,7 +174,22 @@ class AdminEloDecayCog(AdminEloBaseCog):
             )
             return
 
-        set_decay_log_channel_id(ctx.guild.id, channel.id)
+        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
+        if ctx.guild.id != PRIVATE_GUILD_ID and channel.guild.id != canonical_id:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Channel",
+                    description=(
+                        "The decay log channel must belong to the group's primary server. "
+                        "Use `-decay_setup off` to disable it, or run `-decay_setup` with a "
+                        "channel in the primary server."
+                    ),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        set_decay_log_channel_id(canonical_id, channel.id)
         await ctx.send(
             embed=discord.Embed(
                 title="Decay Log Channel Set",
@@ -206,7 +222,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
             "runs automatically (no separate confirmation) instead."
         )
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def decay(self, ctx: commands.Context) -> None:
         """Show time until the next automatic Elo decay, or (with dev mode
         enabled) manually run Elo decay for all players (admin only).
@@ -304,6 +320,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
                 )
             )
 
+        locked_cid = resolve_canonical_guild_id(ctx.guild.id)
         message = await ctx.send(embed=embed)
         await message.add_reaction(YES_EMOJI)
         await message.add_reaction(NO_EMOJI)
@@ -320,28 +337,39 @@ class AdminEloDecayCog(AdminEloBaseCog):
                 "reaction_add", timeout=300.0, check=check
             )
             if str(reaction.emoji) == YES_EMOJI:
-                # Snapshot the database before anything changes, named
-                # <nickname>_S<season>M<month>.db, same as the automatic
-                # monthly task does.
-                await send_decay_db_backup(self.bot, ctx.guild.id, pre_season, pre_month)
-
-                if is_season_end:
-                    await self._run_season_end(
-                        ctx, embed, pre_season, pre_month
-                    )
+                state_now = get_server_state(ctx.guild.id)
+                if ctx.guild.id != PRIVATE_GUILD_ID and state_now is not None and not bool(state_now["is_active"]):
+                    embed.title = "Elo Decay Aborted"
+                    embed.description = "EloBot was shut down on this server while waiting for confirmation. No changes were applied."
+                    embed.color = discord.Color.orange()
+                elif resolve_canonical_guild_id(ctx.guild.id) != locked_cid:
+                    embed.title = "Elo Decay Aborted"
+                    embed.description = "This server's group membership changed while waiting for confirmation. No changes were applied."
+                    embed.color = discord.Color.red()
                 else:
-                    await self._run_regular_decay(ctx, embed, pre_season, pre_month)
+                    # Snapshot the database before anything changes, named
+                    # <nickname>_S<season>M<month>.db, same as the automatic
+                    # monthly task does.
+                    canonical_id = locked_cid
+                    await send_decay_db_backup(self.bot, canonical_id, pre_season, pre_month)
 
-                await bot_log(
-                    ctx.bot,
-                    ctx.guild.id,
-                    "Command used: -decay",
-                    level="WARNING",
-                    fields={
-                        "User": f"{ctx.author.mention} ({ctx.author.id})",
-                        "Input": f"`{ctx.message.content[:200]}`",
-                    },
-                )
+                    if is_season_end:
+                        await self._run_season_end(
+                            ctx, embed, pre_season, pre_month
+                        )
+                    else:
+                        await self._run_regular_decay(ctx, embed, pre_season, pre_month)
+
+                    await bot_log(
+                        ctx.bot,
+                        ctx.guild.id,
+                        "Command used: -decay",
+                        level="WARNING",
+                        fields={
+                            "User": f"{ctx.author.mention} ({ctx.author.id})",
+                            "Input": f"`{ctx.message.content[:200]}`",
+                        },
+                    )
             else:
                 embed.title = "Elo Decay Canceled"
                 embed.description = "Elo decay has been canceled."
@@ -387,8 +415,9 @@ class AdminEloDecayCog(AdminEloBaseCog):
         lb_cache_invalidate(ctx.guild.id)
         lb_cache_rebuild(self.bot, ctx.guild.id)
 
+        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
         purge_log_line = await purge_old_match_history(
-            self.bot, ctx.guild.id, new_season, new_month
+            self.bot, canonical_id, new_season, new_month
         )
 
         # Season end: run -c_reg's exact wipe automatically, no separate
@@ -441,6 +470,11 @@ class AdminEloDecayCog(AdminEloBaseCog):
         # Bug #8 fix: decay + monthly reset in a single transaction so a
         # mid-operation crash cannot leave decay applied without the reset.
         with db_connection(ctx.guild.id) as (conn, cursor):
+            cursor.execute("SELECT id, name, games_won, games_lost FROM players")
+            player_info = {
+                str(pid): (name, int(gw) + int(gl))
+                for pid, name, gw, gl in cursor.fetchall()
+            }
             changes = self._apply_elo_decay_in_transaction(cursor)
             cursor.execute("UPDATE players SET games_played_this_month=0")
             old_season, old_month, new_season, new_month = (
@@ -449,14 +483,30 @@ class AdminEloDecayCog(AdminEloBaseCog):
             conn.commit()
         lb_cache_invalidate(ctx.guild.id)
         lb_cache_rebuild(self.bot, ctx.guild.id)
-        league_changes_file = _tempfile.mktemp(suffix=".txt", prefix="league_changes_")
-        await sync_league_roles(
-            ctx.guild, silent=True, league_changes_file=league_changes_file
-        )
-        await self._announce_league_changes(ctx.guild, league_changes_file)
+        fd, league_changes_file = _tempfile.mkstemp(suffix=".txt", prefix="league_changes_")
+        os.close(fd)
+        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
+        try:
+            write_decay_league_changes_file(
+                canonical_id, changes, player_info, league_changes_file
+            )
+            await sync_league_roles_for_group(
+                self.bot,
+                ctx.guild,
+                silent=True,
+            )
+            await announce_decay_league_changes_for_group(
+                self.bot, canonical_id, league_changes_file
+            )
+        finally:
+            try:
+                if os.path.exists(league_changes_file):
+                    os.remove(league_changes_file)
+            except OSError:
+                pass
 
         purge_log_line = await purge_old_match_history(
-            self.bot, ctx.guild.id, new_season, new_month
+            self.bot, canonical_id, new_season, new_month
         )
 
         summary_lines = self._build_decay_summary_lines(changes)
@@ -491,7 +541,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
             await post_decay_log(self.bot, ctx.guild.id, cont_embed)
 
     @commands.command(help="Reset Elo for all players to 500 (admin only).")
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def reset_e(self, ctx: commands.Context) -> None:
         embed = discord.Embed(
             title="Confirm Elo Reset",
@@ -502,6 +552,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
             ),
             color=discord.Color.orange(),
         )
+        locked_cid = resolve_canonical_guild_id(ctx.guild.id)
         message = await ctx.send(embed=embed)
         await message.add_reaction(YES_EMOJI)
         await message.add_reaction(NO_EMOJI)
@@ -518,17 +569,31 @@ class AdminEloDecayCog(AdminEloBaseCog):
                 "reaction_add", timeout=300.0, check=check
             )
             if str(reaction.emoji) == YES_EMOJI:
-                with db_connection(ctx.guild.id) as (conn, cursor):
-                    cursor.execute("UPDATE players SET elo=500")
-                    conn.commit()
-                lb_cache_invalidate(ctx.guild.id)
-                lb_cache_rebuild(self.bot, ctx.guild.id)
-                await sync_league_roles(ctx.guild, silent=True)
-                embed = discord.Embed(
-                    title="Elo Reset Successful",
-                    description="All players' Elo has been reset to 500.",
-                    color=discord.Color.green(),
-                )
+                state_now = get_server_state(ctx.guild.id)
+                if ctx.guild.id != PRIVATE_GUILD_ID and state_now is not None and not bool(state_now["is_active"]):
+                    embed = discord.Embed(
+                        title="Elo Reset Aborted",
+                        description="EloBot was shut down on this server while waiting for confirmation. No changes were applied.",
+                        color=discord.Color.orange(),
+                    )
+                elif resolve_canonical_guild_id(ctx.guild.id) != locked_cid:
+                    embed = discord.Embed(
+                        title="Elo Reset Aborted",
+                        description="This server's group membership changed while waiting for confirmation. No changes were applied.",
+                        color=discord.Color.red(),
+                    )
+                else:
+                    with db_connection(locked_cid) as (conn, cursor):
+                        cursor.execute("UPDATE players SET elo=500")
+                        conn.commit()
+                    lb_cache_invalidate(locked_cid)
+                    lb_cache_rebuild(self.bot, locked_cid)
+                    await sync_league_roles_for_group(self.bot, ctx.guild, silent=True)
+                    embed = discord.Embed(
+                        title="Elo Reset Successful",
+                        description="All players' Elo has been reset to 500.",
+                        color=discord.Color.green(),
+                    )
             else:
                 embed = discord.Embed(
                     title="Elo Reset Canceled",

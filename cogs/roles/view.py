@@ -6,7 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import get_leagues, is_admin
+from utils import get_leagues_for_guild, is_admin
 from utils.private_guard import can_target_guild, send_cross_server_denied
 
 from .base import RolesBaseCog
@@ -50,7 +50,7 @@ class RolesViewCog(RolesBaseCog):
             target_guild = resolved
             q = tokens[1].strip() if len(tokens) > 1 else ""
 
-        leagues = get_leagues(target_guild.id)
+        leagues = get_leagues_for_guild(target_guild.id)
         if not leagues:
             label = (
                 f" (server `{target_guild.id}`)"
@@ -69,7 +69,7 @@ class RolesViewCog(RolesBaseCog):
             return
 
         if q:
-            await self._leagues_detail_by_name(ctx, leagues, q)
+            await self._leagues_detail_by_name(ctx, target_guild, leagues, q)
             return
 
         viewing_other = target_guild.id != ctx.guild.id
@@ -85,8 +85,8 @@ class RolesViewCog(RolesBaseCog):
             )
 
         role_by_id = {r.id: r for r in target_guild.roles}
-        grouped_by_target = self._get_registered_players_grouped_by_target_league(
-            target_guild, leagues
+        grouped_by_name, _name_by_id = self._get_registered_players_grouped_by_league_name(
+            target_guild.id, leagues
         )
         lines: list[str] = []
         pop_stats: list[tuple[int, str]] = []
@@ -101,8 +101,8 @@ class RolesViewCog(RolesBaseCog):
                 hidden_count += 1
                 continue
 
-            member_ids = grouped_by_target.get(role_id, []) if role_id else []
-            _mentions, member_count = self._format_member_mentions_from_ids(member_ids)
+            member_ids = grouped_by_name.get(name.casefold(), [])
+            member_count = len(member_ids)
             if member_count > 0:
                 pop_stats.append((member_count, role_display))
             lines.append(
@@ -165,7 +165,7 @@ class RolesViewCog(RolesBaseCog):
                 return
             target_guild = resolved
 
-        leagues = get_leagues(target_guild.id)
+        leagues = get_leagues_for_guild(target_guild.id)
         if not leagues:
             await ctx.send(
                 embed=discord.Embed(
@@ -179,15 +179,15 @@ class RolesViewCog(RolesBaseCog):
             return
 
         role_by_id = {r.id: r for r in target_guild.roles}
-        grouped = self._get_registered_players_grouped_by_target_league(
-            target_guild, leagues
+        grouped_by_name, _name_by_id = self._get_registered_players_grouped_by_league_name(
+            target_guild.id, leagues
         )
         lines: list[str] = []
         for name, min_elo, max_elo, min_kind, max_kind, role_id, discovered in reversed(leagues):
             role_display = self._format_league_display(role_by_id, name, role_id)
             range_display = self._format_range(min_elo, max_elo, min_kind, max_kind)
             status = "discovered" if discovered else "undiscovered"
-            member_ids = grouped.get(role_id, []) if role_id else []
+            member_ids = grouped_by_name.get(name.casefold(), [])
             lines.append(
                 f"{role_display}: **{range_display}** - **{len(member_ids)}** player(s) [{status}]"
             )
@@ -284,6 +284,7 @@ class RolesViewCog(RolesBaseCog):
     async def _leagues_detail_by_name(
         self,
         ctx: commands.Context,
+        target_guild: discord.Guild,
         leagues,
         query: str,
     ) -> None:
@@ -335,24 +336,36 @@ class RolesViewCog(RolesBaseCog):
             )
             return
 
-        role_by_id = {r.id: r for r in ctx.guild.roles}
+        role_by_id = {r.id: r for r in target_guild.roles}
         role = role_by_id.get(role_id) if role_id else None
         role_display = role.mention if role else f"`{name}`"
         range_display = self._format_range(min_elo, max_elo, min_kind, max_kind)
 
-        grouped = self._get_registered_players_grouped_by_target_league(ctx.guild, leagues)
-        member_ids = grouped.get(role_id, []) if role_id else []
-        member_block, member_count = self._format_member_mentions_from_ids(
-            member_ids, max_mentions=None, comma_wrap_every=5
+        grouped_by_name, name_by_id = self._get_registered_players_grouped_by_league_name(
+            target_guild.id, leagues
+        )
+        member_ids = grouped_by_name.get(name.casefold(), [])
+        member_block, member_count = self._format_guild_member_entries(
+            target_guild,
+            member_ids,
+            name_by_id,
+            max_mentions=None,
+            comma_wrap_every=5,
         )
 
+        prefix = ""
+        if target_guild.id != ctx.guild.id:
+            prefix = (
+                f"*Viewing from **{discord.utils.escape_markdown(target_guild.name)}**"
+                f" (`{target_guild.id}`)*\n\n"
+            )
         desc = (
-            f"{role_display}\n"
+            f"{prefix}{role_display}\n"
             f"**Elo range:** {range_display}\n"
             f"**Players ({member_count}):**\n{member_block}"
         )
         if len(desc) > 3900:
-            desc = desc[:3900] + "\n\n*(truncated…)*"
+            desc = desc[:3900] + "\n\n*(truncated...)*"
 
         await ctx.send(
             embed=discord.Embed(

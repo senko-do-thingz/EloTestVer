@@ -8,7 +8,7 @@ from discord.ext import commands
 
 from db.elo_db import db_connection
 from utils import is_valid_name, is_admin, update_lb_name, sync_against_names, NAME_RULE_TEXT
-from utils.guards import NAME_MIN_LENGTH, NAME_MAX_LENGTH, parse_user_id
+from utils.guards import NAME_MIN_LENGTH, NAME_MAX_LENGTH, is_special_check_error, parse_user_id
 from utils.lb_cache import invalidate as lb_cache_invalidate, schedule_rebuild as lb_cache_rebuild
 from config import YES_EMOJI, NO_EMOJI
 
@@ -252,6 +252,8 @@ class RegistrationCog(commands.Cog):
 
     @register_o.error
     async def register_o_error(self, ctx: commands.Context, error):
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(embed=discord.Embed(
                 title="Permission Denied",
@@ -426,7 +428,7 @@ class RegistrationCog(commands.Cog):
                 ))
                 return
 
-        is_admin_user = any(r.name == "Elo Bot Manager" for r in getattr(ctx.author, "roles", []))
+        is_admin_user = is_admin(ctx)
         await self._do_rename(
             ctx, user_id, new_name, current_name, "your",
             skip_cooldown=is_admin_user,
@@ -508,6 +510,8 @@ class RegistrationCog(commands.Cog):
 
     @rename_o.error
     async def rename_o_error(self, ctx: commands.Context, error):
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(embed=discord.Embed(
                 title="Permission Denied",

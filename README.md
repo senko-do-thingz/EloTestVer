@@ -19,6 +19,7 @@ The source currently uses English for most bot responses. This documentation is 
 - Season and month configuration with historical leaderboards and archives
 - Automatic monthly Elo decay, backups, season rollover, and end-of-season registration cleanup
 - League roles and administrator tools
+- Per-server activation (`/start`, `/shutdown`), setup readiness checklist (`/botstate`), and Primary + Linked Server Groups
 - Counting, private support messages, and internal management commands
 - Per-guild databases and optional log channels
 
@@ -62,7 +63,7 @@ The source currently uses English for most bot responses. This documentation is 
 
    Never commit the token or the `.env` file. The token is loaded through `config.py`. Set `IS_PRODUCTION=true` only if you want the production reaction configuration. Optional `YES_EMOJI` and `NO_EMOJI` variables can override those reaction identifiers.
 
-5. In the Discord Developer Portal, enable the Message Content intent for prefix commands. Invite the bot with the permissions needed for commands, messages, embeds, reactions, and any league-role management you intend to use.
+5. In the Discord Developer Portal, enable both the Message Content intent and the Server Members intent. Invite the bot with the permissions needed for commands, messages, embeds, reactions, and any league-role management you intend to use.
 
 6. Start the bot:
 
@@ -106,6 +107,11 @@ Administrator commands require the configured `Elo Bot Manager` role unless a sp
 | Configure season position | `/season` | Sets current season and month |
 | Inspect or run decay | `-decay` | Manual mutation requires dev mode and confirmation |
 | Configure decay logs | `-decay_setup` | Choose or clear a channel |
+| Activate / shut down bot | `/start`, `/shutdown` | Per-server activation gate (new servers default to shut down) |
+| Check server readiness | `/botstate` or `-botstate` | Displays setup checklist without creating empty DBs |
+| Manage server groups | `-group_create`, `-group_join`, `-group_info`, `-group_leave`, `-group_kick`, `-group_disband` | Share one Primary Elo DB and sync league roles across linked servers |
+
+Prefix commands are case-insensitive (for example, `-REPORT` and `-rEpOrt` match `-report`). In a Server Group, admin permissions follow a 3-tier hierarchy (`Mother > Primary > Foreign`): Mother server (`PRIVATE_GUILD_ID`) managers have full authority across servers; Primary server managers inherit shared Elo and Primary-only commands on linked servers without overriding a linked server's local controls (`/start`, `/shutdown`, `-counting`, `-lannounce`, `-lrannounce`, `-group_leave`); Foreign-only managers can run local controls and daily shared admin operations on their own server.
 
 Additional commands exist for leagues, support, moderation, and the restricted management guild. Internal/private commands should not be exposed as general-user functionality.
 

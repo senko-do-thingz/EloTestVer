@@ -6,7 +6,29 @@ Internally, implementations live in submodules to match the project diagram.
 """
 
 from .elo import calculate_elo, calculate_elo_detailed, calculate_win_rate  # noqa: F401
-from .guards import NAME_MAX_LENGTH, NAME_MIN_LENGTH, NAME_RULE_TEXT, is_admin, is_admin_interaction, is_valid_name  # noqa: F401
+from .guards import (  # noqa: F401
+    ACTIVE_GATE_EXEMPT_COMMANDS,
+    NAME_MAX_LENGTH,
+    NAME_MIN_LENGTH,
+    NAME_RULE_TEXT,
+    PrimaryServerOnlyAppError,
+    PrimaryServerOnlyError,
+    ServerInactiveAppError,
+    ServerInactiveError,
+    check_guild_active_for_command,
+    check_view_server_active,
+    has_mother_manager_role,
+    has_primary_manager_role,
+    is_admin,
+    is_admin_interaction,
+    is_local_admin,
+    is_local_admin_interaction,
+    is_primary_admin,
+    is_primary_admin_interaction,
+    is_special_check_error,
+    is_valid_name,
+    send_special_check_error,
+)
 from db.h2h_db import (  # noqa: F401
     add_h2h_match,
     get_h2h_stats as get_head_to_head_stats,
@@ -31,14 +53,23 @@ from .lb_export import (  # noqa: F401
 )
 from .league import (  # noqa: F401
     add_league_announce_channel_id,
+    cleanup_secondary_league_roles,
     format_league_stat_line,
     get_league_announce_channel_ids,
     get_league_announce_channels,
     get_leagues,
+    get_leagues_for_guild,
+    pick_league_name_for_elo,
     pick_league_role_id_for_elo,
+    propagate_primary_league_changes,
+    provision_secondary_league_roles,
+    reconcile_primary_on_start,
+    reconcile_secondary_on_start,
     remove_league_announce_channel_id,
     set_leagues,
     sync_league_roles,
+    sync_league_roles_for_group,
+    write_decay_league_changes_file,
 )
 from .rendering import (  # noqa: F401
     render_compare_image,

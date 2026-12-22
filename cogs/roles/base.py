@@ -7,11 +7,21 @@ import asyncio
 import discord
 from discord.ext import commands
 
-from config import YES_EMOJI, NO_EMOJI
+from config import PRIVATE_GUILD_ID, YES_EMOJI, NO_EMOJI
 from db.elo_db import db_connection
+from db.server_control_db import (
+    add_pending_primary_strip_roles,
+    get_server_league_roles,
+    get_server_state,
+    remove_pending_primary_strip_roles,
+    resolve_canonical_guild_id,
+)
 from utils import (
     get_league_announce_channel_ids,
     get_leagues,
+    get_leagues_for_guild,
+    is_special_check_error,
+    pick_league_name_for_elo,
     pick_league_role_id_for_elo,
     sync_league_roles,
 )
@@ -25,13 +35,36 @@ class RolesBaseCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._pending_league_task: dict[tuple[int, int, int], asyncio.Event] = {}
+        self._fallback_pending_league_task: dict[int, asyncio.Event] = {}
+        self._fallback_pending_league_owner: dict[int, int] = {}
+
+    @property
+    def _pending_league_task(self) -> dict[int, asyncio.Event]:
+        if self.bot is not None:
+            store = getattr(self.bot, "_shared_pending_league_tasks", None)
+            if store is None:
+                store = {}
+                setattr(self.bot, "_shared_pending_league_tasks", store)
+            return store
+        return self._fallback_pending_league_task
+
+    @property
+    def _pending_league_owner(self) -> dict[int, int]:
+        if self.bot is not None:
+            store = getattr(self.bot, "_shared_pending_league_owners", None)
+            if store is None:
+                store = {}
+                setattr(self.bot, "_shared_pending_league_owners", store)
+            return store
+        return self._fallback_pending_league_owner
 
     # ------------------------------------------------------------------
     # Error handler
     # ------------------------------------------------------------------
 
     async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
+        if is_special_check_error(error):
+            return
         if isinstance(error, commands.CheckFailure):
             await ctx.send(
                 embed=discord.Embed(
@@ -47,8 +80,62 @@ class RolesBaseCog(commands.Cog):
     # League task helpers
     # ------------------------------------------------------------------
 
-    def _league_task_key(self, ctx: commands.Context) -> tuple[int, int, int]:
-        return (ctx.guild.id, ctx.channel.id, ctx.author.id)
+    def _resolve_primary_guild(self, ctx: commands.Context) -> discord.Guild | None:
+        """Return the group's Primary guild, or None if linked Primary is unreachable."""
+        cid = resolve_canonical_guild_id(ctx.guild.id)
+        if cid == ctx.guild.id:
+            return ctx.guild
+        if self.bot is not None and hasattr(self.bot, "get_guild"):
+            return self.bot.get_guild(cid)
+        return None
+
+    def _is_guild_active_for_role_sync(self, guild_id: int) -> bool:
+        """Return False if guild_id is explicitly shut down in server_state.
+
+        PRIVATE_GUILD_ID is always active. Unseeded guilds (no server_state row)
+        default to True here to keep standalone unit tests backward-compatible.
+        """
+        if int(guild_id) == PRIVATE_GUILD_ID:
+            return True
+        state = get_server_state(guild_id)
+        return True if state is None else bool(state["is_active"])
+
+    def _queue_deferred_primary_role_cleanup(
+        self,
+        primary_guild_id: int,
+        new_leagues: list[LeagueRow],
+    ) -> bool:
+        """Queue removed Primary role IDs for /start cleanup if Primary is shut down.
+
+        Returns True if Primary is shut down (cleanup deferred), False otherwise.
+        """
+        if self._is_guild_active_for_role_sync(primary_guild_id):
+            return False
+        old_role_ids = {
+            row[5] for row in get_leagues(primary_guild_id) if row[5] is not None
+        }
+        new_role_ids = {row[5] for row in new_leagues if row[5] is not None}
+        removed = old_role_ids - new_role_ids
+        if removed:
+            add_pending_primary_strip_roles(primary_guild_id, removed)
+        if new_role_ids:
+            remove_pending_primary_strip_roles(primary_guild_id, new_role_ids)
+        return True
+
+    async def _send_primary_unavailable(self, ctx: commands.Context) -> None:
+        await ctx.send(
+            embed=discord.Embed(
+                title="Primary Server Unavailable",
+                description=(
+                    "Could not resolve the group's primary server right now. "
+                    "Please retry from the primary server."
+                ),
+                color=discord.Color.red(),
+            )
+        )
+
+    def _league_task_key(self, ctx: commands.Context) -> int:
+        return resolve_canonical_guild_id(ctx.guild.id)
 
     def _try_begin_league_task(self, ctx: commands.Context) -> asyncio.Event | None:
         key = self._league_task_key(ctx)
@@ -56,10 +143,22 @@ class RolesBaseCog(commands.Cog):
             return None
         ev = asyncio.Event()
         self._pending_league_task[key] = ev
+        self._pending_league_owner[key] = ctx.author.id
         return ev
 
-    def _end_league_task(self, ctx: commands.Context) -> None:
-        self._pending_league_task.pop(self._league_task_key(ctx), None)
+    def _end_league_task(
+        self, ctx: commands.Context, *, cancel_event: asyncio.Event | None = None
+    ) -> None:
+        if cancel_event is not None:
+            for k, ev in list(self._pending_league_task.items()):
+                if ev is cancel_event:
+                    self._pending_league_task.pop(k, None)
+                    self._pending_league_owner.pop(k, None)
+                    return
+            return
+        key = self._league_task_key(ctx)
+        self._pending_league_task.pop(key, None)
+        self._pending_league_owner.pop(key, None)
 
     # ------------------------------------------------------------------
     # Reaction helper
@@ -166,6 +265,52 @@ class RolesBaseCog(commands.Cog):
         sep = "\n" if one_per_line else " "
         return sep.join(mentions), count
 
+    def _format_guild_member_entries(
+        self,
+        guild: discord.Guild,
+        user_ids: list[int],
+        name_by_id: dict[int, str],
+        *,
+        max_mentions: int | None = 25,
+        comma_wrap_every: int | None = None,
+    ) -> tuple[str, int]:
+        """Format players for a league roster without @unknown-user mentions.
+
+        Members present in *guild* render as mentions; cross-server players who
+        are not in *guild* render as bold escaped display names.
+        """
+        count = len(user_ids)
+        if count == 0:
+            return "*No players in this league.*", 0
+
+        limit = count if max_mentions is None else min(max_mentions, count)
+        slice_ids = user_ids[:limit]
+        extra = count - len(slice_ids)
+
+        def _fmt(uid: int) -> str:
+            member = guild.get_member(uid) if hasattr(guild, "get_member") else None
+            if member is not None:
+                return f"<@{uid}>"
+            pname = name_by_id.get(uid)
+            if pname:
+                return f"**{discord.utils.escape_markdown(pname)}**"
+            return f"**User {uid}**"
+
+        if comma_wrap_every is not None and comma_wrap_every > 0:
+            lines: list[str] = []
+            for i in range(0, len(slice_ids), comma_wrap_every):
+                chunk = slice_ids[i : i + comma_wrap_every]
+                lines.append(", ".join(_fmt(uid) for uid in chunk))
+            text = "\n".join(lines)
+            if extra > 0:
+                text += f"\n*...and {extra} more*"
+            return text, count
+
+        entries = [_fmt(uid) for uid in slice_ids]
+        if extra > 0:
+            entries.append(f"*...and {extra} more*")
+        return " ".join(entries), count
+
     def _population_notes_suffix(self, pop_stats: list[tuple[int, str]]) -> str:
         if not pop_stats:
             return "\n- Most populated: -\n- Least populated: -"
@@ -232,28 +377,58 @@ class RolesBaseCog(commands.Cog):
             )
             return header, footer
 
-        effective = [
-            (n, mi, ma, mik, mak, rid)
-            for (n, mi, ma, mik, mak, rid, _d) in leagues
-            if rid is not None and rid in role_by_id
-        ]
-        rid = pick_league_role_id_for_elo(effective, elo)
-        if rid is None:
+        lname = pick_league_name_for_elo(leagues, elo)
+        if lname is None:
             header = "**Your league:** - *(Elo is outside every configured range)*"
             footer = (
-                "*Your Elo does not fall into any league bracket yet (or leagues have "
-                "no valid roles on this server).*"
+                "*Your Elo does not fall into any league bracket yet.*"
             )
             return header, footer
 
-        lname = next(
-            (n for n, _a, _b, _c, _d, r in effective if r == rid),
-            "?",
+        matched_rid = next(
+            (rid for (n, _mi, _ma, _mik, _mak, rid, _d) in leagues if n.casefold() == lname.casefold()),
+            None,
         )
-        role = role_by_id.get(rid)
-        lab = role.mention if role else f"`{lname}`"
+        role = role_by_id.get(matched_rid) if matched_rid else None
+        lab = role.mention if role else f"**{discord.utils.escape_markdown(lname)}**"
         header = f"**Your league:** {lab}"
         return header, None
+
+    def _get_registered_players_grouped_by_league_name(
+        self,
+        guild_id: int,
+        leagues: list[LeagueRow],
+    ) -> tuple[dict[str, list[int]], dict[int, str]]:
+        """Group active registered players by league name (casefolded) and return name_by_id."""
+        grouped: dict[str, list[int]] = {}
+        name_by_id: dict[int, str] = {}
+        if not leagues:
+            return grouped, name_by_id
+
+        with db_connection(guild_id) as (_conn, cursor):
+            cursor.execute("SELECT id, name, elo, games_won, games_lost FROM players")
+            rows = cursor.fetchall()
+
+        for player_id_raw, pname, elo_raw, gw_raw, gl_raw in rows:
+            try:
+                player_id = int(player_id_raw)
+                elo = int(elo_raw)
+                gw = int(gw_raw)
+                gl = int(gl_raw)
+            except Exception:
+                continue
+            if pname:
+                name_by_id[player_id] = str(pname)
+            if gw + gl <= 0:
+                continue
+            lname = pick_league_name_for_elo(leagues, elo)
+            if lname is None:
+                continue
+            grouped.setdefault(lname.casefold(), []).append(player_id)
+
+        for key in grouped:
+            grouped[key].sort()
+        return grouped, name_by_id
 
     def _get_registered_players_grouped_by_target_league(
         self,
@@ -297,11 +472,28 @@ class RolesBaseCog(commands.Cog):
         self,
         added: list[tuple[int, int]],
         removed: list[tuple[int, int]],
+        *,
+        role_id_to_label: dict[int, str] | None = None,
+        display_guild: discord.Guild | None = None,
+        player_names: dict[int, str] | None = None,
     ) -> str:
+        def _fmt_role(rid: int) -> str:
+            if role_id_to_label is not None and rid in role_id_to_label:
+                return role_id_to_label[rid]
+            return f"<@&{rid}>"
+
+        def _fmt_user(uid: int) -> str:
+            if display_guild is not None:
+                get_member = getattr(display_guild, "get_member", None)
+                if callable(get_member) and get_member(uid) is None:
+                    fallback = (player_names or {}).get(uid) or f"User {uid}"
+                    return f"**{discord.utils.escape_markdown(fallback)}**"
+            return f"<@{uid}>"
+
         lines_added: list[str] = []
         if added:
             for uid, rid in sorted(added, key=lambda x: (x[0], x[1])):
-                lines_added.append(f"<@{uid}> -> <@&{rid}>")
+                lines_added.append(f"{_fmt_user(uid)} -> {_fmt_role(rid)}")
 
         lines_removed: list[str] = []
         if removed:
@@ -310,8 +502,8 @@ class RolesBaseCog(commands.Cog):
                 by_user.setdefault(uid, []).append(rid)
             for uid in sorted(by_user.keys()):
                 rids = sorted(set(by_user[uid]))
-                roles_part = " ".join(f"<@&{r}>" for r in rids)
-                lines_removed.append(f"<@{uid}>: {roles_part}")
+                roles_part = " ".join(_fmt_role(r) for r in rids)
+                lines_removed.append(f"{_fmt_user(uid)}: {roles_part}")
 
         sec1 = "**Players who received a league role:**\n" + (
             "\n".join(lines_added) if lines_added else "*None.*"
@@ -321,7 +513,7 @@ class RolesBaseCog(commands.Cog):
         )
         text = f"{sec1}\n\n{sec2}"
         if len(text) > 3500:
-            text = text[:3500] + "\n*(truncated…)*"
+            text = text[:3500] + "\n*(truncated...)*"
         return text
 
     def _count_registered_players_with_league_roles(
@@ -352,34 +544,88 @@ class RolesBaseCog(commands.Cog):
         guild: discord.Guild,
         *,
         mark_populated_leagues_discovered: bool = False,
+        display_guild: discord.Guild | None = None,
     ) -> tuple[int, int, list[str], str]:
-        updated, missing_from_db, added_log, removed_log = await sync_league_roles(guild)
         leagues = get_leagues(guild.id)
+        if self._is_guild_active_for_role_sync(guild.id):
+            updated, missing_from_db, added_log, removed_log = await sync_league_roles(
+                guild, silent=True
+            )
+        else:
+            updated, missing_from_db, added_log, removed_log = 0, [], [], []
+
         grouped = self._get_registered_players_grouped_by_target_league(guild, leagues)
         assigned_count = sum(len(user_ids) for user_ids in grouped.values())
 
         if mark_populated_leagues_discovered:
-            role_ids_to_discover = sorted(
+            role_ids_to_discover = {
+                rid
+                for rid, user_ids in grouped.items()
+                if rid is not None and len(user_ids) >= 1
+            }
+            names_to_discover = sorted(
                 {
-                    rid
-                    for rid, user_ids in grouped.items()
-                    if rid is not None and len(user_ids) >= 1
+                    row[0]
+                    for row in leagues
+                    if row[5] in role_ids_to_discover
                 }
             )
-            if role_ids_to_discover:
+            if names_to_discover:
                 with db_connection(guild.id) as (conn, cursor):
                     cursor.executemany(
-                        "UPDATE leagues SET discovered=1 WHERE role_id=?",
-                        [(rid,) for rid in role_ids_to_discover],
+                        "UPDATE leagues SET discovered=1 WHERE name=?",
+                        [(lname,) for lname in names_to_discover],
                     )
                     conn.commit()
 
-        details = self._format_league_apply_delta(added_log, removed_log)
+        role_id_to_label: dict[int, str] | None = None
+        if display_guild is not None and display_guild.id != guild.id:
+            sec_roles_by_id = {r.id: r for r in getattr(display_guild, "roles", [])}
+            mapped = {
+                row["league_name"].casefold(): row["role_id"]
+                for row in get_server_league_roles(display_guild.id)
+            }
+            role_id_to_label = {}
+            for row in leagues:
+                lname, primary_rid = row[0], row[5]
+                if primary_rid is None:
+                    continue
+                local_rid = mapped.get(lname.casefold())
+                if local_rid is not None and local_rid in sec_roles_by_id:
+                    role_id_to_label[primary_rid] = f"<@&{local_rid}>"
+                else:
+                    role_id_to_label[primary_rid] = (
+                        f"**{discord.utils.escape_markdown(lname)}**"
+                    )
+
+        player_names: dict[int, str] | None = None
+        if display_guild is not None and display_guild.id != guild.id and (added_log or removed_log):
+            player_names = {}
+            with db_connection(guild.id) as (_conn, cursor):
+                cursor.execute("SELECT id, name FROM players")
+                for pid_raw, pname in cursor.fetchall():
+                    try:
+                        player_names[int(pid_raw)] = str(pname)
+                    except (TypeError, ValueError):
+                        continue
+
+        details = self._format_league_apply_delta(
+            added_log,
+            removed_log,
+            role_id_to_label=role_id_to_label,
+            display_guild=display_guild,
+            player_names=player_names,
+        )
         return updated, assigned_count, missing_from_db, details
 
     def _parse_league_lines(
-        self, ctx: commands.Context, raw_lines: list[str]
+        self,
+        ctx: commands.Context,
+        raw_lines: list[str],
+        *,
+        target_guild: discord.Guild | None = None,
     ) -> tuple[list[LeagueRow], list[str], list[str]]:
+        guild = target_guild or ctx.guild
         bad_lines: list[str] = []
         missing_roles: list[str] = []
         leagues_to_store: list[LeagueRow] = []
@@ -435,7 +681,7 @@ class RolesBaseCog(commands.Cog):
                     bad_lines.append(ln)
                     continue
 
-            role = discord.utils.get(ctx.guild.roles, name=name)
+            role = discord.utils.get(guild.roles, name=name)
             if not role:
                 missing_roles.append(name)
                 continue

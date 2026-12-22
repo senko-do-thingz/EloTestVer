@@ -59,6 +59,11 @@ class NoDataView(discord.ui.View):
         self.lb_view = lb_view
         self.add_item(_BackToLBButton(lb_view))
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        from utils.guards import check_view_server_active
+
+        return await check_view_server_active(interaction)
+
     async def on_timeout(self) -> None:
         for item in self.children:
             item.disabled = True
@@ -192,6 +197,10 @@ class PlayerSearchModal(discord.ui.Modal, title="Search Player Stats"):
         self.view = view
 
     async def on_submit(self, interaction: discord.Interaction):
+        from utils.guards import check_view_server_active
+
+        if not await check_view_server_active(interaction):
+            return
         search_name = self.player_name.value.strip().lower()
         mpath = self.view.mpath
         lb_guild_id = self.view.lb_guild_id
@@ -410,6 +419,11 @@ class LBView(discord.ui.View):
         self.my_rank_button = MyRankBtn(self)
         self.add_item(self.my_rank_button)
         self.add_item(SearchPlayerBtn(self))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        from utils.guards import check_view_server_active
+
+        return await check_view_server_active(interaction)
 
     def set_back_button(self, btn: discord.ui.Button):
         self._back_btn = btn

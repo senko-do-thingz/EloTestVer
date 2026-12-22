@@ -16,7 +16,8 @@ import discord
 from discord.ext import commands
 
 from db.elo_db import get_nickname, set_nickname
-from utils import is_admin
+from db.server_control_db import resolve_canonical_guild_id
+from utils import is_primary_admin, is_special_check_error
 from utils.logger import bot_log
 from utils.private_guard import (
     can_target_guild,
@@ -54,11 +55,25 @@ class AdminEloNicknameCog(commands.Cog, name="AdminEloNickname"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
+    async def cog_command_error(self, ctx: commands.Context, error: Exception) -> None:
+        if is_special_check_error(error):
+            return
+        if isinstance(error, commands.CheckFailure):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Permission Denied",
+                    description="You do not have permission to use this admin command.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
+        raise error
+
     @commands.command(
         name="nickname",
         help="Set this server's nickname, used for -get_lb/-sum_lb/-decay file names (admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_primary_admin)
     async def nickname(
         self, ctx: commands.Context, *, args: str
     ) -> None:
@@ -72,7 +87,8 @@ class AdminEloNicknameCog(commands.Cog, name="AdminEloNickname"):
 
         guild_id, name = _parse_nickname_args(ctx, args)
 
-        if not can_target_guild(ctx.guild, guild_id):
+        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
+        if not can_target_guild(ctx.guild, guild_id) and guild_id != canonical_id:
             await send_cross_server_denied(ctx)
             return
 
@@ -86,14 +102,15 @@ class AdminEloNicknameCog(commands.Cog, name="AdminEloNickname"):
             )
             return
 
-        old_name = get_nickname(guild_id)
-        set_nickname(guild_id, name)
+        target_id = resolve_canonical_guild_id(guild_id)
+        old_name = get_nickname(target_id)
+        set_nickname(target_id, name)
 
         await ctx.send(
             embed=discord.Embed(
                 title="Nickname Set",
                 description=(
-                    f"Server `{guild_id}` nickname: "
+                    f"Server `{target_id}` nickname: "
                     f"{f'`{old_name}` -> ' if old_name else ''}`{name}`"
                 ),
                 color=discord.Color.green(),
