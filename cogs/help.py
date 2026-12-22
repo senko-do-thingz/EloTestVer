@@ -31,14 +31,23 @@ def _is_private_guild(guild_id: int | None) -> bool:
     return guild_id is not None and guild_id == PRIVATE_GUILD_ID
 
 
+def _allow_private(guild_id: int | None, include_private: bool | None = None) -> bool:
+    if not _is_private_guild(guild_id):
+        return False
+    return True if include_private is None else bool(include_private)
+
+
 def _lookup_command_help_scoped(
-    raw: str | None, guild_id: int | None
+    raw: str | None,
+    guild_id: int | None,
+    *,
+    include_private: bool | None = None,
 ) -> CommandHelp | None:
     """Look up command metadata, hiding private-only entries outside PRIVATE_GUILD_ID."""
     entry = lookup_command_help(raw)
     if entry is None:
         return None
-    if entry.private and not _is_private_guild(guild_id):
+    if entry.private and not _allow_private(guild_id, include_private):
         return None
     return entry
 
@@ -128,9 +137,11 @@ def _format_command_line(entry: CommandHelp, *, show_scope: bool = False) -> str
     return f"`{usage}`{slash_note}{alias_note}{scope_tag} - {summary}"
 
 
-def _public_categories_for(guild_id: int | None) -> list[tuple[str, str, str]]:
+def _public_categories_for(
+    guild_id: int | None, *, include_private: bool | None = None
+) -> list[tuple[str, str, str]]:
     cats = list(PUBLIC_CATEGORIES)
-    if _is_private_guild(guild_id):
+    if _allow_private(guild_id, include_private):
         cats.append(PRIVATE_CATEGORY)
     return cats
 
@@ -142,10 +153,15 @@ def _admin_categories_for(guild_id: int | None) -> list[tuple[str, str, str]]:
     return cats
 
 
-def build_overview_embed(guild_id: int | None, *, title_suffix: str = "") -> discord.Embed:
+def build_overview_embed(
+    guild_id: int | None,
+    *,
+    title_suffix: str = "",
+    include_private: bool | None = None,
+) -> discord.Embed:
     """Build the public help overview dashboard embed."""
-    include_private = _is_private_guild(guild_id)
-    categories = _public_categories_for(guild_id)
+    allow_private = _allow_private(guild_id, include_private)
+    categories = _public_categories_for(guild_id, include_private=allow_private)
     title = "EloBot Help - Overview"
     if title_suffix:
         title += title_suffix
@@ -160,7 +176,7 @@ def build_overview_embed(guild_id: int | None, *, title_suffix: str = "") -> dis
     )
     for cat_key, cat_title, _short_label in categories:
         entries = commands_in_category(
-            cat_key, admin=False, include_private=include_private
+            cat_key, admin=False, include_private=allow_private
         )
         preview = ", ".join(f"`{_display_command_name(e)}`" for e in entries[:5])
         if len(entries) > 5:
@@ -182,10 +198,11 @@ def _build_category_embed(
     admin: bool,
     page_num: int,
     total_pages: int,
+    include_private: bool | None = None,
 ) -> discord.Embed:
-    include_private = _is_private_guild(guild_id)
+    allow_private = _allow_private(guild_id, include_private)
     entries = commands_in_category(
-        cat_key, admin=admin, include_private=include_private
+        cat_key, admin=admin, include_private=allow_private
     )
     lines = [_format_command_line(entry, show_scope=admin) for entry in entries]
     header_parts = [_shutdown_banner(guild_id)] if guild_id is not None else []
@@ -387,7 +404,11 @@ class _CommandDetailSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction) -> None:
         view = self.view
         selected = self.values[0]
-        entry = _lookup_command_help_scoped(selected, view.guild_id)
+        entry = _lookup_command_help_scoped(
+            selected,
+            view.guild_id,
+            include_private=getattr(view, "include_private", None),
+        )
         if entry is None:
             await interaction.response.send_message(
                 embed=discord.Embed(
@@ -406,25 +427,36 @@ class _CommandDetailSelect(discord.ui.Select):
 class HelpView(_ScopedHelpView):
     """Design 2 view for -help / /help: Overview + tab buttons + inline detail select."""
 
-    def __init__(self, author_id: int, guild_id: int | None):
+    def __init__(
+        self,
+        author_id: int,
+        guild_id: int | None,
+        *,
+        include_private: bool | None = None,
+    ):
         super().__init__(author_id=author_id, guild_id=guild_id)
-        self.categories = _public_categories_for(guild_id)
+        self.include_private: bool = _allow_private(guild_id, include_private)
+        self.categories = _public_categories_for(
+            guild_id, include_private=self.include_private
+        )
         self.category_map = {key: title for key, title, _short in self.categories}
         self.active_tab: str = "overview"
         self.selected_command: str | None = None
         self.sync_components()
 
     def _current_entries(self) -> list[CommandHelp]:
-        include_private = _is_private_guild(self.guild_id)
         if self.active_tab == "overview":
+            # Keep Overview dropdown focused on public commands so it never
+            # silently truncates past Discord's 25-option select limit on
+            # PRIVATE_GUILD_ID (the Private tab lists all private commands).
             entries: list[CommandHelp] = []
-            for key, _title, _short in self.categories:
+            for key, _title, _short in PUBLIC_CATEGORIES:
                 entries.extend(
-                    commands_in_category(key, admin=False, include_private=include_private)
+                    commands_in_category(key, admin=False, include_private=False)
                 )
             return entries[:_MAX_SELECT_OPTIONS]
         return commands_in_category(
-            self.active_tab, admin=False, include_private=include_private
+            self.active_tab, admin=False, include_private=self.include_private
         )
 
     def sync_components(self) -> None:
@@ -465,16 +497,22 @@ class HelpView(_ScopedHelpView):
 
     def create_embed(self) -> discord.Embed:
         if self.selected_command is not None:
-            entry = _lookup_command_help_scoped(self.selected_command, self.guild_id)
+            entry = _lookup_command_help_scoped(
+                self.selected_command,
+                self.guild_id,
+                include_private=self.include_private,
+            )
             if entry is not None:
                 tab_label = self.category_map.get(self.active_tab, "Overview")
                 return build_command_detail_embed(
                     entry,
-                    guild_id=self.guild_id,
+                    guild_id=self.guild_id if self.include_private else None,
                     footer_text=f"{tab_label} | Click a tab above to return",
                 )
         if self.active_tab == "overview":
-            return build_overview_embed(self.guild_id)
+            return build_overview_embed(
+                self.guild_id, include_private=self.include_private
+            )
         keys = [key for key, _title, _short in self.categories]
         idx = keys.index(self.active_tab) + 1
         return _build_category_embed(
@@ -484,6 +522,7 @@ class HelpView(_ScopedHelpView):
             admin=False,
             page_num=idx,
             total_pages=len(keys),
+            include_private=self.include_private,
         )
 
 
@@ -643,8 +682,11 @@ class HelpCog(commands.Cog):
 
     async def _help_impl(self, ctx: commands.Context, command: str | None = None) -> None:
         guild_id = ctx.guild.id if ctx.guild else None
+        allow_private = _is_private_guild(guild_id) and is_admin(ctx)
         if command:
-            entry = _lookup_command_help_scoped(command, guild_id)
+            entry = _lookup_command_help_scoped(
+                command, guild_id, include_private=allow_private
+            )
             if entry is None:
                 await ctx.send(
                     embed=discord.Embed(
@@ -658,11 +700,17 @@ class HelpCog(commands.Cog):
                 )
                 return
             await ctx.send(
-                embed=build_command_detail_embed(entry, guild_id=guild_id)
+                embed=build_command_detail_embed(
+                    entry, guild_id=guild_id if allow_private else None
+                )
             )
             return
 
-        view = HelpView(author_id=ctx.author.id, guild_id=guild_id)
+        view = HelpView(
+            author_id=ctx.author.id,
+            guild_id=guild_id,
+            include_private=allow_private,
+        )
         msg = await ctx.send(embed=view.create_embed(), view=view)
         if msg is not None:
             view.message = msg

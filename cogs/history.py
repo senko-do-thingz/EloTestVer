@@ -1,9 +1,9 @@
 """Match history viewing, paginated per season/month.
 
-- `-history` (prefix, no arguments): shows the invoking user's own history
-  for this server's current season/month. This is the only prefix form.
-- `/history` (slash): supports viewing another player and filtering by
-  season/month.
+- `-history [player] [season] [month]` (prefix): shows match history,
+  defaulting to the invoking user and this server's current season/month.
+- `/history` (slash): supports viewing another player, filtering by
+  season/month, and prompting for a month when only `season` is provided.
 """
 
 from __future__ import annotations

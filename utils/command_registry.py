@@ -7,6 +7,18 @@ from dataclasses import dataclass
 from utils.guards import NAME_RULE_TEXT
 
 
+def _extract_slash_command_name(slash_syntax: str) -> str | None:
+    """Return the slash invocation name without leading '/' (e.g. 'stats view')."""
+    if not slash_syntax.startswith("/"):
+        return None
+    parts: list[str] = []
+    for token in slash_syntax[1:].split():
+        if token.startswith(("[", "<")) or ":" in token:
+            break
+        parts.append(token)
+    return " ".join(parts).lower() if parts else None
+
+
 @dataclass(frozen=True)
 class CommandHelp:
     name: str
@@ -33,6 +45,12 @@ class CommandHelp:
             keys.add(alias.lower())
             keys.add(f"-{alias.lower()}")
             keys.add(f"/{alias.lower()}")
+        if self.is_slash:
+            slash_cmd = _extract_slash_command_name(self.slash_syntax)
+            if slash_cmd:
+                keys.add(slash_cmd)
+                keys.add(f"-{slash_cmd}")
+                keys.add(f"/{slash_cmd}")
         return keys
 
 
@@ -144,16 +162,17 @@ _register_many(
     _cmd(
         "history",
         description=(
-            "Show your recent match history in a paginated image (10 matches per "
-            "page, all matches kept). The prefix form (`-history`) always shows "
-            "your own history for this server's current season/month. The slash "
-            "form additionally lets you view another player's history and filter "
-            "by season and/or month."
+            "Show recent match history in a paginated image (10 matches per "
+            "page, all matches kept). Defaults to your own history for this "
+            "server's current season and month. Both `-history` and `/history` "
+            "let you view another player's history and filter by season and/or "
+            "month; `/history` also prompts for a month if only a season is given."
         ),
-        syntax="-history",
+        syntax="-history [player] [season] [month]",
         slash_syntax="/history [name:<@user>] [season:<n>] [month:<n>]",
         examples=(
             "-history",
+            "-history @Senko 2 1",
             "/history",
             "/history name:@Senko",
             "/history season:2",
@@ -527,7 +546,7 @@ _register_many(
             "the leaderboard cache afterward."
         ),
         syntax="-set_stats <@player | discord_id> <elo> <wins> <losses> <games_played>",
-        slash_syntax="/set_stats player:<@user|id> elo:<n> wins:<n> losses:<n> games_played:<n>",
+        slash_syntax="/set_stats player:<@user|id> elo:<n> games_won:<n> games_lost:<n> games_played:<n>",
         permission="Elo Bot Manager",
         examples=("-set_stats @Senko 600 10 5 15", "-set_stats 123456789012345678 600 10 5 15"),
         admin=True,

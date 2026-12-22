@@ -312,9 +312,53 @@ def test_help_and_registry_strict_ascii_and_private_secrecy():
         pub_view.active_tab = "stats"
         pub_view.selected_command = None
         pub_view.sync_components()
-        assert "`/stats view`" in _embed_text(pub_view.create_embed())
+        stats_tab_text = _embed_text(pub_view.create_embed())
+        assert "`/stats view`" in stats_tab_text
+        assert "`-stats view`" not in stats_tab_text
+        assert lookup_command_help("stats view") is COMMAND_HELP["stats"]
+        assert lookup_command_help("/stats view") is COMMAND_HELP["stats"]
         stats_detail = build_command_detail_embed(COMMAND_HELP["stats"], guild_id=other_guild_id)
         assert "/stats view" in _embed_text(stats_detail)
+
+        # /set_stats slash parameter names match AdminEloSettersCog.set_stats
+        set_stats_slash = COMMAND_HELP["set_stats"].slash_syntax
+        assert "games_won:" in set_stats_slash and "games_lost:" in set_stats_slash
+
+        # -history prefix syntax documents optional [player] [season] [month]
+        assert "[player]" in COMMAND_HELP["history"].syntax
+        assert "[season]" in COMMAND_HELP["history"].syntax
+        assert "[month]" in COMMAND_HELP["history"].syntax
+
+        # HelpView on PRIVATE_GUILD_ID: Overview dropdown stays within public commands
+        # (no 28->25 silent truncation) and Private tab has all private commands;
+        # non-admin callers (include_private=False) do not see the Private tab.
+        priv_pub_view.active_tab = "overview"
+        priv_pub_view.sync_components()
+        priv_overview_select = [c for c in priv_pub_view.children if hasattr(c, "options")][0]
+        assert len(priv_overview_select.options) == 15
+        priv_pub_view.active_tab = "private"
+        priv_pub_view.sync_components()
+        priv_tab_select = [c for c in priv_pub_view.children if hasattr(c, "options")][0]
+        assert len(priv_tab_select.options) == len(private_command_names())
+
+        non_admin_priv_view = HelpView(
+            author_id=10, guild_id=PRIVATE_GUILD_ID, include_private=False
+        )
+        assert all(k != "private" for k, _t, _s in non_admin_priv_view.categories)
+        _check_no_leak(_embed_text(non_admin_priv_view.create_embed()), "non_admin_priv_overview")
+
+        # Exercise inline detail rendering on both HelpView and AdminHelpView
+        pub_view.selected_command = "stats"
+        assert "/stats view" in _embed_text(pub_view.create_embed())
+        adm_view.selected_command = "set_stats"
+        assert "games_won:" in _embed_text(adm_view.create_embed())
+        priv_adm_view.selected_command = "nickname"
+        assert "/nickname" in _embed_text(priv_adm_view.create_embed())
+
+        # -report passes show_formula_comparison via get_dev_mode (matching -rp and /report)
+        from cogs.reporting import ReportingCog
+        report_src = inspect.getsource(ReportingCog.report.callback)
+        assert "show_formula_comparison=get_dev_mode(" in report_src
 
         devmode_detail = build_command_detail_embed(COMMAND_HELP["devmode"], guild_id=other_guild_id)
         devmode_text = _embed_text(devmode_detail)
