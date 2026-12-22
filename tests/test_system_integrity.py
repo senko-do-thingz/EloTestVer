@@ -302,6 +302,35 @@ def test_help_and_registry_strict_ascii_and_private_secrecy():
         assert await pub_view.interaction_check(fake_inter) is False
         assert replies and replies[0][1].get("ephemeral") is True
 
+        # AdminHelpView select row is 1 on normal servers (5 tabs on row 0) and 2 on private guild
+        normal_selects = [c for c in adm_view.children if hasattr(c, "options")]
+        assert len(normal_selects) == 1 and normal_selects[0].row == 1
+        priv_selects = [c for c in priv_adm_view.children if hasattr(c, "options")]
+        assert len(priv_selects) == 1 and priv_selects[0].row == 2
+
+        # /stats view (GroupCog subcommand) and -devmode (formula breakdown + manual -decay)
+        pub_view.active_tab = "stats"
+        pub_view.selected_command = None
+        pub_view.sync_components()
+        assert "`/stats view`" in _embed_text(pub_view.create_embed())
+        stats_detail = build_command_detail_embed(COMMAND_HELP["stats"], guild_id=other_guild_id)
+        assert "/stats view" in _embed_text(stats_detail)
+
+        devmode_detail = build_command_detail_embed(COMMAND_HELP["devmode"], guild_id=other_guild_id)
+        devmode_text = _embed_text(devmode_detail)
+        assert "formula breakdown" in devmode_text and "-decay" in devmode_text
+
+        # on_timeout disables all interactive components and edits the tracked message
+        edited = []
+
+        async def _edit_msg(**kwargs):
+            edited.append(kwargs)
+
+        pub_view.message = SimpleNamespace(edit=_edit_msg)
+        await pub_view.on_timeout()
+        assert all(getattr(child, "disabled", False) for child in pub_view.children)
+        assert len(edited) == 1 and edited[0].get("view") is pub_view
+
     loop = asyncio.new_event_loop()
     try:
         loop.run_until_complete(_run())

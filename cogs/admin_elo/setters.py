@@ -1,9 +1,7 @@
 """Stat setter commands (Elo, wins, losses, monthly games, full stats) - admin only.
 
 Every setter accepts either a Discord mention (<@user>) or a raw numeric
-Discord user ID, so separate ``*_id`` commands are no longer needed (legacy
-names like ``set_eid``, ``set_wid``, ``set_lid``, ``set_gid`` are preserved as
-prefix aliases for backwards compatibility).
+Discord user ID, so separate ``*_id`` commands are not needed.
 """
 
 from __future__ import annotations

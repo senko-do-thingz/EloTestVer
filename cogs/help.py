@@ -89,6 +89,22 @@ def _inline_command_usage(entry: CommandHelp) -> str:
     return entry.slash_syntax
 
 
+def _slash_command_display(entry: CommandHelp) -> str:
+    """Return the slash command invocation name (e.g. '/stats view', '/ad_rp')."""
+    if entry.slash_syntax.startswith("/"):
+        parts: list[str] = []
+        for token in entry.slash_syntax.split():
+            if token.startswith(("[", "<")) or ":" in token:
+                break
+            parts.append(token)
+        if parts:
+            return " ".join(parts)
+    space_form = entry.name.replace("_", " ")
+    if space_form in entry.aliases:
+        return f"/{space_form}"
+    return f"/{entry.name}"
+
+
 def _format_command_line(entry: CommandHelp, *, show_scope: bool = False) -> str:
     usage = _inline_command_usage(entry)
     slash_note = ""
@@ -97,12 +113,7 @@ def _format_command_line(entry: CommandHelp, *, show_scope: bool = False) -> str
         and not entry.syntax.startswith("Not available as a prefix command.")
         and not usage.startswith("/")
     ):
-        slash_form = (
-            entry.name.replace("_", " ")
-            if entry.name.replace("_", " ") in entry.aliases
-            else entry.name
-        )
-        slash_note = f" / `/{slash_form}`"
+        slash_note = f" / `{_slash_command_display(entry)}`"
     alias_parts = [
         a for a in entry.aliases if a != entry.name.replace("_", " ")
     ]
@@ -536,8 +547,8 @@ class AdminHelpView(_ScopedHelpView):
     def sync_components(self) -> None:
         self.clear_items()
 
-        # Row 0: Overview + first 4 categories (max 5 buttons per row)
-        # Row 1: Remaining categories (Groups, plus Private on PRIVATE_GUILD_ID)
+        # Row 0: Overview + 4 standard categories (5 buttons on normal servers)
+        # Row 1: Private tab on PRIVATE_GUILD_ID (overflow row)
         all_tabs = [("overview", "Overview")] + [
             (key, short_label) for key, _title, short_label in self.categories
         ]
@@ -551,7 +562,8 @@ class AdminHelpView(_ScopedHelpView):
             )
             self.add_item(btn)
 
-        # Row 2: Single command detail dropdown (matches -help UX)
+        # Single command detail dropdown directly below the tab button row(s)
+        select_row = 1 if len(all_tabs) <= 5 else 2
         entries = self._current_entries()
         if entries:
             placeholder = (
@@ -561,7 +573,7 @@ class AdminHelpView(_ScopedHelpView):
             )
             self.add_item(
                 _CommandDetailSelect(
-                    row=2,
+                    row=select_row,
                     placeholder=placeholder[:150],
                     options=_build_command_select_options(
                         entries, selected_name=self.selected_command

@@ -189,13 +189,13 @@ _register_many(
             "to view your own stats."
         ),
         syntax="-stats [@player | name | id]",
-        slash_syntax="/stats [name:<name> | mention:<@user> | discord_id:<id>]",
+        slash_syntax="/stats view [name:<name> | mention:<@user> | discord_id:<id>]",
         examples=(
             "-stats",
             "-stats @Senko",
-            "/stats name:Senko",
-            "/stats mention:@Senko",
-            "/stats discord_id:123456789012345678",
+            "/stats view name:Senko",
+            "/stats view mention:@Senko",
+            "/stats view discord_id:123456789012345678",
         ),
         category="stats",
         summary="View Elo, wins, losses, and league info",
@@ -538,11 +538,13 @@ _register_many(
         "devmode",
         description=(
             "Toggle dev mode for this server (Primary admin only). "
-            "When dev mode is OFF (default), `-decay` only displays the countdown "
-            "to the next automatic monthly Elo decay. When dev mode is ON, `-decay` "
-            "unlocks manual execution (with a preview and confirmation prompt, "
-            "including season-end export and `-c_reg` on the final month of a season). "
-            "Automatic monthly decay always runs regardless of this setting."
+            "When dev mode is ON: (1) `-report` / `-rp` / `/report` displays the "
+            "Elo formula breakdown during confirmation, and (2) `-decay` unlocks "
+            "manual execution (with a preview and confirmation prompt, including "
+            "season-end export and `-c_reg` on the final month of a season). "
+            "When dev mode is OFF (default), `-decay` only shows the countdown to "
+            "the next automatic monthly decay. Automatic monthly decay always runs "
+            "regardless of this setting."
         ),
         syntax="-devmode",
         slash_syntax="Not available as a slash command.",
@@ -552,7 +554,7 @@ _register_many(
         is_slash=False,
         category="players",
         scope="primary",
-        summary="Toggle dev mode (unlocks manual -decay)",
+        summary="Toggle dev mode (formula breakdown & manual -decay)",
     ),
     # ------------------------------------------------------------------
     # Admin commands - Season & Decay
@@ -1119,6 +1121,26 @@ _register_many(
         category="private",
         scope="private",
         summary="View a player's stats in another server",
+    ),
+    _cmd(
+        "his",
+        description=(
+            "View a player's match history in another server, by server ID "
+            "and the player's Discord ID, with optional season and month filters."
+        ),
+        syntax="-his <server_id> <player_id> [season] [month]",
+        slash_syntax="Not available as a slash command.",
+        permission="Elo Bot Manager",
+        examples=(
+            "-his 123456789012345678 987654321098765432",
+            "-his 123456789012345678 987654321098765432 2 1",
+        ),
+        admin=True,
+        private=True,
+        is_slash=False,
+        category="private",
+        scope="private",
+        summary="View a player's match history in another server",
     ),
     _cmd(
         "hpbd",
