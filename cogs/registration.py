@@ -181,7 +181,6 @@ class RegistrationCog(commands.Cog):
 
     @commands.command(
         name="register_o",
-        aliases=["register_oid"],
         help="Register another player by @mention or Discord ID (admin only).",
     )
     @commands.check(is_admin)
@@ -288,7 +287,7 @@ class RegistrationCog(commands.Cog):
     ) -> None:
         """
         Send a confirmation embed, wait for reaction, then perform the rename.
-        Shared by -rename, -rename_o, -rename_oid.
+        Shared by -rename and -rename_o.
         """
         is_admin_user = skip_cooldown
         now = int(time.time())
@@ -437,7 +436,6 @@ class RegistrationCog(commands.Cog):
 
     @commands.command(
         name="rename_o",
-        aliases=["rename_oid"],
         help="Rename another player by @mention or Discord ID (admin only, no cooldown).",
     )
     @commands.check(is_admin)

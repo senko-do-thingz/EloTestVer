@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime, timezone
 
 import discord
@@ -8,8 +10,12 @@ from db.elo_db import db_exists, get_season_month
 from db.server_control_db import is_server_active, resolve_canonical_guild_id
 from utils.autocomplete import command_name_autocomplete
 from utils.command_registry import (
+    ADMIN_CATEGORIES,
+    PRIVATE_CATEGORY,
+    PUBLIC_CATEGORIES,
     CommandHelp,
     admin_command_names,
+    commands_in_category,
     lookup_command_help,
     private_command_names,
     public_command_names,
@@ -17,19 +23,22 @@ from utils.command_registry import (
 from utils.guards import is_admin, is_admin_interaction, is_special_check_error
 from utils.logger import PRIVATE_GUILD_ID
 
+_HELP_VIEW_TIMEOUT = 300.0
+_MAX_SELECT_OPTIONS = 25
+
+
+def _is_private_guild(guild_id: int | None) -> bool:
+    return guild_id is not None and guild_id == PRIVATE_GUILD_ID
+
 
 def _lookup_command_help_scoped(
     raw: str | None, guild_id: int | None
 ) -> CommandHelp | None:
-    """Same as lookup_command_help(), but returns None (i.e. "not found")
-    for private/management-guild-only commands when looked up from any
-    other guild. This keeps -help/-adhelp/-lhelp <command> from leaking
-    the existence or details of private-only commands (-lb_id, -status,
-    -ban_msg, etc.) to other servers."""
+    """Look up command metadata, hiding private-only entries outside PRIVATE_GUILD_ID."""
     entry = lookup_command_help(raw)
     if entry is None:
         return None
-    if entry.private and guild_id != PRIVATE_GUILD_ID:
+    if entry.private and not _is_private_guild(guild_id):
         return None
     return entry
 
@@ -37,10 +46,7 @@ def _lookup_command_help_scoped(
 async def help_command_autocomplete(
     interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
-    # Admin-only commands are intentionally excluded from /help suggestions.
-    # They live under /adhelp instead, so a regular member browsing /help
-    # never sees admin-only command names (revert, set_e, set_stats, etc.)
-    # as autocomplete options.
+    # Exclude admin-only commands from /help suggestions.
     names = public_command_names()
     return await command_name_autocomplete(interaction, current, names=names)
 
@@ -52,86 +58,10 @@ async def adhelp_command_autocomplete(
         return []
     names = admin_command_names()
     guild_id = interaction.guild.id if interaction.guild else None
-    if guild_id != PRIVATE_GUILD_ID:
-        # Strip out private/management-guild-only commands (-lb_id, -gld,
-        # -status, -ban_msg, etc.) so admins on other servers never see
-        # them suggested - they wouldn't be able to view or run them here.
+    if not _is_private_guild(guild_id):
         hidden = set(private_command_names())
         names = [n for n in names if n not in hidden]
     return await command_name_autocomplete(interaction, current, names=names)
-
-
-def _general_commands_list(guild_id: int | None) -> list[tuple[str, str]]:
-    commands_list = [
-        ("-info / /info", "Show information about the bot."),
-        ("-register <name> / /register", "Register with a custom name and initial 500 Elo."),
-        ("-rename <new_name> / /rename", "Change your name (7-day cooldown)."),
-        (
-            "-report / -rp / /report",
-            "Report a match result.",
-        ),
-        (
-            "-history / /history [name] [season] [month]",
-            "Show recent match history as a paginated image (10/page, all matches kept). -history always shows your own current season/month; /history can view another player and filter by season/month.",
-        ),
-    ]
-    commands_list.extend(
-        [
-            (
-                "-leaderboard / lb / /leaderboard",
-                "Show the leaderboard of players based on various stats.",
-            ),
-            ("-lbs / /lbs", "Show the leaderboards for each season."),
-            (
-                "-stats / /stats [player]",
-                "Show your stats / Show another player's stats.",
-            ),
-            (
-                "/stats expanded",
-                "Show your averaged/summed stats across one or more season/month combinations.",
-            ),
-            (
-                "/export history",
-                "Export your full match history to an Excel (.xlsx) file.",
-            ),
-            (
-                "-compare / -cp / /compare",
-                "Compare two players.",
-            ),
-            (
-                "-leagues / /leagues [name]",
-                "Show discovered leagues, Elo ranges, and player counts.",
-            ),
-            (
-                "-help [command] / /help [command]",
-                "Show this list or detailed help for one command.",
-            ),
-            ("-adhelp / /adhelp", "Show the admin help message."),
-            (
-                "/msg <content>",
-                "DM the bot to send a private message to the support team.",
-            ),
-        ]
-    )
-    if guild_id == PRIVATE_GUILD_ID:
-        commands_list.extend(
-            [
-                ("-lb_id <server_id>", "View another server's leaderboard."),
-                ("-lbs_id <server_id>", "View another server's archived seasonal leaderboards."),
-                ("-gld <server_id>", "Export another server's full leaderboard."),
-                ("-st <server_id> <player_id>", "View a player's stats in another server."),
-                ("-log [<channel> | off]", "Set or clear the bot log channel."),
-                ("-hpbd <@user> <server_id>", "Send a birthday message in another server."),
-                ("-status / -servers", "Show internal bot/process status / List all servers the bot is currently in."),
-                (
-                    "-support [<channel> | off]",
-                    "Set or clear the channel /msg relays DM messages into.",
-                ),
-                ("-ban_msg <discord_id> [reason]", "Ban a user from using /msg."),
-                ("-unban_msg <discord_id> [reason]", "Unban a user from using /msg."),
-            ]
-        )
-    return commands_list
 
 
 def _shutdown_banner(guild_id: int | None) -> str:
@@ -143,23 +73,160 @@ def _shutdown_banner(guild_id: int | None) -> str:
     )
 
 
+def _display_command_name(entry: CommandHelp) -> str:
+    space_form = entry.name.replace("_", " ")
+    if space_form in entry.aliases:
+        return f"/{space_form}"
+    if entry.syntax.startswith("Not available as a prefix command.") and entry.is_slash:
+        return f"/{entry.name}"
+    return f"-{entry.name}"
+
+
+def _inline_command_usage(entry: CommandHelp) -> str:
+    """Return the full command usage (including required/optional inputs)."""
+    if not entry.syntax.startswith("Not available as a prefix command."):
+        return " | ".join(part.strip() for part in entry.syntax.split("  |  "))
+    return entry.slash_syntax
+
+
+def _format_command_line(entry: CommandHelp, *, show_scope: bool = False) -> str:
+    usage = _inline_command_usage(entry)
+    slash_note = ""
+    if (
+        entry.is_slash
+        and not entry.syntax.startswith("Not available as a prefix command.")
+        and not usage.startswith("/")
+    ):
+        slash_form = (
+            entry.name.replace("_", " ")
+            if entry.name.replace("_", " ") in entry.aliases
+            else entry.name
+        )
+        slash_note = f" / `/{slash_form}`"
+    alias_parts = [
+        a for a in entry.aliases if a != entry.name.replace("_", " ")
+    ]
+    alias_note = f" ({', '.join(f'`-{a}`' for a in alias_parts[:2])})" if alias_parts else ""
+    scope_tag = ""
+    if show_scope:
+        if entry.scope == "primary":
+            scope_tag = " `[P]`"
+        elif entry.scope == "local":
+            scope_tag = " `[L]`"
+    summary = entry.summary or entry.description.splitlines()[0]
+    return f"`{usage}`{slash_note}{alias_note}{scope_tag} - {summary}"
+
+
+def _public_categories_for(guild_id: int | None) -> list[tuple[str, str, str]]:
+    cats = list(PUBLIC_CATEGORIES)
+    if _is_private_guild(guild_id):
+        cats.append(PRIVATE_CATEGORY)
+    return cats
+
+
+def _admin_categories_for(guild_id: int | None) -> list[tuple[str, str, str]]:
+    cats = list(ADMIN_CATEGORIES)
+    if _is_private_guild(guild_id):
+        cats.append(PRIVATE_CATEGORY)
+    return cats
+
+
 def build_overview_embed(guild_id: int | None, *, title_suffix: str = "") -> discord.Embed:
-    title = "📜 Help - General Commands"
-    if guild_id == PRIVATE_GUILD_ID:
-        title += " (+ Private Commands)"
+    """Build the public help overview dashboard embed."""
+    include_private = _is_private_guild(guild_id)
+    categories = _public_categories_for(guild_id)
+    title = "EloBot Help - Overview"
     if title_suffix:
         title += title_suffix
     embed = discord.Embed(
         title=title,
         description=(
             f"{_shutdown_banner(guild_id)}"
-            "Available commands (prefix `-` or slash `/`):\n"
-            "Use `-help <command>` or `/help command:<name>` for details."
+            "Pick a tab below to browse commands, or select a command from "
+            "the dropdown to inspect its syntax and examples."
         ),
         color=discord.Color.blue(),
     )
-    for name, desc in _general_commands_list(guild_id):
-        embed.add_field(name=name, value=desc, inline=False)
+    for cat_key, cat_title, _short_label in categories:
+        entries = commands_in_category(
+            cat_key, admin=False, include_private=include_private
+        )
+        preview = ", ".join(f"`{_display_command_name(e)}`" for e in entries[:5])
+        if len(entries) > 5:
+            preview += f", +{len(entries) - 5} more"
+        embed.add_field(
+            name=f"{cat_title} ({len(entries)})",
+            value=preview or "-",
+            inline=False,
+        )
+    embed.set_footer(text="Tip: Use -help <command> or /help command:<name> for quick lookup")
+    return embed
+
+
+def _build_category_embed(
+    guild_id: int | None,
+    cat_key: str,
+    cat_title: str,
+    *,
+    admin: bool,
+    page_num: int,
+    total_pages: int,
+) -> discord.Embed:
+    include_private = _is_private_guild(guild_id)
+    entries = commands_in_category(
+        cat_key, admin=admin, include_private=include_private
+    )
+    lines = [_format_command_line(entry, show_scope=admin) for entry in entries]
+    header_parts = [_shutdown_banner(guild_id)] if guild_id is not None else []
+    if admin and cat_key != "private":
+        header_parts.append(
+            "Tags: `[P]` Primary server only | `[L]` Local (this server only)\n"
+        )
+    body = "\n".join(lines) if lines else "No commands available in this category."
+    if admin and cat_key == "leagues":
+        body += "\n\nTip: Use `-lhelp` for the full league command guide."
+    description = "".join(header_parts) + body
+    if len(description) > 4000:
+        description = description[:3997].rstrip() + "..."
+    title_prefix = "Admin Help" if admin else "EloBot Help"
+    embed = discord.Embed(
+        title=f"{title_prefix} - {cat_title}",
+        description=description,
+        color=discord.Color.dark_red() if admin else discord.Color.blue(),
+    )
+    embed.set_footer(
+        text=f"Page {page_num}/{total_pages} | Select a command below for syntax and examples"
+    )
+    return embed
+
+
+def build_admin_overview_embed(guild_id: int | None) -> discord.Embed:
+    """Build the admin help overview dashboard embed."""
+    include_private = _is_private_guild(guild_id)
+    categories = _admin_categories_for(guild_id)
+    embed = discord.Embed(
+        title="Admin Help - Overview",
+        description=(
+            f"{_shutdown_banner(guild_id)}"
+            "Choose a category below to browse admin commands, or select a "
+            "command to view its syntax, permission scope, and examples.\n"
+            "Tags: `[P]` Primary server only | `[L]` Local (this server only)"
+        ),
+        color=discord.Color.dark_red(),
+    )
+    for cat_key, cat_title, _short_label in categories:
+        entries = commands_in_category(
+            cat_key, admin=True, include_private=include_private
+        )
+        preview = ", ".join(f"`{_display_command_name(e)}`" for e in entries[:4])
+        if len(entries) > 4:
+            preview += f", +{len(entries) - 4} more"
+        embed.add_field(
+            name=f"{cat_title} ({len(entries)})",
+            value=preview or "-",
+            inline=False,
+        )
+    embed.set_footer(text="Tip: Use -adhelp <command> or /adhelp command:<name> for quick lookup")
     return embed
 
 
@@ -176,26 +243,352 @@ _LEAGUE_RELATED_COMMANDS = (
 )
 
 
-def build_command_detail_embed(entry: CommandHelp) -> discord.Embed:
+def build_command_detail_embed(
+    entry: CommandHelp,
+    *,
+    guild_id: int | None = None,
+    footer_text: str | None = None,
+) -> discord.Embed:
+    """Build the inline or standalone detail card for a single command."""
+    include_private = _is_private_guild(guild_id)
     alias_text = ", ".join(f"`{a}`" for a in entry.aliases) if entry.aliases else "None"
-    examples = "\n".join(f"- `{ex}`" for ex in entry.examples)
+
+    description = entry.description
+    if include_private and entry.private_note:
+        description = f"{description}\n\n{entry.private_note}"
+
+    examples_list = list(entry.examples)
+    if include_private and entry.private_examples:
+        examples_list.extend(entry.private_examples)
+    examples = "\n".join(f"- `{ex}`" for ex in examples_list)
+
     embed = discord.Embed(
-        title=f"Help - {entry.name}",
-        description=entry.description,
+        title=f"Command Detail - {entry.name}",
+        description=description,
         color=discord.Color.green(),
     )
     embed.add_field(name="Prefix syntax", value=f"`{entry.syntax}`", inline=False)
     if entry.is_slash:
         embed.add_field(name="Slash syntax", value=f"`{entry.slash_syntax}`", inline=False)
+    elif include_private and entry.private_slash_syntax:
+        embed.add_field(
+            name="Slash syntax", value=f"`{entry.private_slash_syntax}`", inline=False
+        )
     embed.add_field(name="Permission", value=entry.permission, inline=True)
     embed.add_field(name="Aliases", value=alias_text, inline=True)
     embed.add_field(name="Examples", value=examples or "-", inline=False)
 
     if entry.name == "leagues":
-        related = "\n".join(f"- `{cmd}` - {desc}" for cmd, desc in _LEAGUE_RELATED_COMMANDS)
+        related = "\n".join(
+            f"- `{cmd}` - {desc}" for cmd, desc in _LEAGUE_RELATED_COMMANDS
+        )
         embed.add_field(name="Related league commands", value=related, inline=False)
 
+    if footer_text:
+        embed.set_footer(text=footer_text)
     return embed
+
+
+def _build_command_select_options(
+    entries: list[CommandHelp],
+    *,
+    selected_name: str | None = None,
+) -> list[discord.SelectOption]:
+    options: list[discord.SelectOption] = []
+    for entry in entries[:_MAX_SELECT_OPTIONS]:
+        label = _display_command_name(entry)[:100]
+        desc = (entry.summary or entry.description.splitlines()[0])[:100]
+        options.append(
+            discord.SelectOption(
+                label=label,
+                value=entry.name,
+                description=desc,
+                default=(entry.name == selected_name),
+            )
+        )
+    return options
+
+
+async def _reject_wrong_user(interaction: discord.Interaction) -> None:
+    await interaction.response.send_message(
+        embed=discord.Embed(
+            title="Not Your Menu",
+            description="Run the help command yourself to use an interactive menu.",
+            color=discord.Color.red(),
+        ),
+        ephemeral=True,
+    )
+
+
+class _ScopedHelpView(discord.ui.View):
+    """Base interactive view locked to its author with clean timeout handling."""
+
+    def __init__(self, author_id: int, guild_id: int | None):
+        super().__init__(timeout=_HELP_VIEW_TIMEOUT)
+        self.author_id = author_id
+        self.guild_id = guild_id
+        self.message: discord.Message | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await _reject_wrong_user(interaction)
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+
+class _PublicTabButton(discord.ui.Button):
+    def __init__(self, tab_key: str, label: str):
+        super().__init__(
+            style=discord.ButtonStyle.secondary,
+            label=label,
+            row=0,
+        )
+        self.tab_key = tab_key
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: HelpView = self.view  # type: ignore[assignment]
+        view.active_tab = self.tab_key
+        view.selected_command = None
+        view.sync_components()
+        await interaction.response.edit_message(embed=view.create_embed(), view=view)
+
+
+class _CommandDetailSelect(discord.ui.Select):
+    def __init__(self, *, row: int, placeholder: str, options: list[discord.SelectOption]):
+        super().__init__(
+            placeholder=placeholder,
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=row,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view = self.view
+        selected = self.values[0]
+        entry = _lookup_command_help_scoped(selected, view.guild_id)
+        if entry is None:
+            await interaction.response.send_message(
+                embed=discord.Embed(
+                    title="Command Not Found",
+                    description="That command is not available here.",
+                    color=discord.Color.red(),
+                ),
+                ephemeral=True,
+            )
+            return
+        view.selected_command = entry.name
+        view.sync_components()
+        await interaction.response.edit_message(embed=view.create_embed(), view=view)
+
+
+class HelpView(_ScopedHelpView):
+    """Design 2 view for -help / /help: Overview + tab buttons + inline detail select."""
+
+    def __init__(self, author_id: int, guild_id: int | None):
+        super().__init__(author_id=author_id, guild_id=guild_id)
+        self.categories = _public_categories_for(guild_id)
+        self.category_map = {key: title for key, title, _short in self.categories}
+        self.active_tab: str = "overview"
+        self.selected_command: str | None = None
+        self.sync_components()
+
+    def _current_entries(self) -> list[CommandHelp]:
+        include_private = _is_private_guild(self.guild_id)
+        if self.active_tab == "overview":
+            entries: list[CommandHelp] = []
+            for key, _title, _short in self.categories:
+                entries.extend(
+                    commands_in_category(key, admin=False, include_private=include_private)
+                )
+            return entries[:_MAX_SELECT_OPTIONS]
+        return commands_in_category(
+            self.active_tab, admin=False, include_private=include_private
+        )
+
+    def sync_components(self) -> None:
+        self.clear_items()
+        overview_btn = _PublicTabButton("overview", "Overview")
+        overview_btn.style = (
+            discord.ButtonStyle.primary
+            if self.active_tab == "overview"
+            else discord.ButtonStyle.secondary
+        )
+        self.add_item(overview_btn)
+
+        for key, _title, short_label in self.categories:
+            btn = _PublicTabButton(key, short_label)
+            btn.style = (
+                discord.ButtonStyle.primary
+                if self.active_tab == key
+                else discord.ButtonStyle.secondary
+            )
+            self.add_item(btn)
+
+        entries = self._current_entries()
+        if entries:
+            placeholder = (
+                "Inspect a command's syntax and examples..."
+                if self.selected_command is None
+                else f"Selected: {self.selected_command} (pick another command)"
+            )
+            self.add_item(
+                _CommandDetailSelect(
+                    row=1,
+                    placeholder=placeholder[:150],
+                    options=_build_command_select_options(
+                        entries, selected_name=self.selected_command
+                    ),
+                )
+            )
+
+    def create_embed(self) -> discord.Embed:
+        if self.selected_command is not None:
+            entry = _lookup_command_help_scoped(self.selected_command, self.guild_id)
+            if entry is not None:
+                tab_label = self.category_map.get(self.active_tab, "Overview")
+                return build_command_detail_embed(
+                    entry,
+                    guild_id=self.guild_id,
+                    footer_text=f"{tab_label} | Click a tab above to return",
+                )
+        if self.active_tab == "overview":
+            return build_overview_embed(self.guild_id)
+        keys = [key for key, _title, _short in self.categories]
+        idx = keys.index(self.active_tab) + 1
+        return _build_category_embed(
+            self.guild_id,
+            self.active_tab,
+            self.category_map[self.active_tab],
+            admin=False,
+            page_num=idx,
+            total_pages=len(keys),
+        )
+
+
+class _AdminTabButton(discord.ui.Button):
+    def __init__(self, tab_key: str, label: str, *, row: int):
+        super().__init__(
+            style=discord.ButtonStyle.secondary,
+            label=label,
+            row=row,
+        )
+        self.tab_key = tab_key
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: AdminHelpView = self.view  # type: ignore[assignment]
+        view.set_page_by_key(self.tab_key)
+        view.selected_command = None
+        view.sync_components()
+        await interaction.response.edit_message(embed=view.create_embed(), view=view)
+
+
+class AdminHelpView(_ScopedHelpView):
+    """Design 2 view for -adhelp / /adhelp: Overview + tab buttons + inline detail select."""
+
+    def __init__(self, author_id: int, guild_id: int | None):
+        super().__init__(author_id=author_id, guild_id=guild_id)
+        self.categories = _admin_categories_for(guild_id)
+        self.category_map = {key: title for key, title, _short in self.categories}
+        self.page_order: list[str] = ["overview"] + [key for key, _t, _s in self.categories]
+        self.page = 0
+        self.total_pages = len(self.page_order)
+        self.selected_command: str | None = None
+        self.sync_components()
+
+    @property
+    def active_key(self) -> str:
+        return self.page_order[self.page]
+
+    def set_page_by_key(self, key: str) -> None:
+        if key in self.page_order:
+            self.page = self.page_order.index(key)
+
+    def _current_entries(self) -> list[CommandHelp]:
+        include_private = _is_private_guild(self.guild_id)
+        if self.active_key == "overview":
+            # Offer quick access to common admin commands from Overview
+            quick_keys = (
+                "ad_rp", "revert", "set_e", "set_stats", "season", "decay",
+                "ladd", "start", "shutdown", "botstate", "group_create",
+                "group_join", "group_info",
+            )
+            entries: list[CommandHelp] = []
+            for name in quick_keys:
+                entry = lookup_command_help(name)
+                if entry is not None and (not entry.private or include_private):
+                    entries.append(entry)
+            return entries[:_MAX_SELECT_OPTIONS]
+        return commands_in_category(
+            self.active_key, admin=True, include_private=include_private
+        )
+
+    def sync_components(self) -> None:
+        self.clear_items()
+
+        # Row 0: Overview + first 4 categories (max 5 buttons per row)
+        # Row 1: Remaining categories (Groups, plus Private on PRIVATE_GUILD_ID)
+        all_tabs = [("overview", "Overview")] + [
+            (key, short_label) for key, _title, short_label in self.categories
+        ]
+        for idx, (tab_key, label) in enumerate(all_tabs):
+            row = 0 if idx < 5 else 1
+            btn = _AdminTabButton(tab_key, label, row=row)
+            btn.style = (
+                discord.ButtonStyle.primary
+                if self.active_key == tab_key
+                else discord.ButtonStyle.secondary
+            )
+            self.add_item(btn)
+
+        # Row 2: Single command detail dropdown (matches -help UX)
+        entries = self._current_entries()
+        if entries:
+            placeholder = (
+                "Inspect a command's syntax and examples..."
+                if self.selected_command is None
+                else f"Selected: {self.selected_command} (pick another command)"
+            )
+            self.add_item(
+                _CommandDetailSelect(
+                    row=2,
+                    placeholder=placeholder[:150],
+                    options=_build_command_select_options(
+                        entries, selected_name=self.selected_command
+                    ),
+                )
+            )
+
+    def create_embed(self) -> discord.Embed:
+        if self.selected_command is not None:
+            entry = _lookup_command_help_scoped(self.selected_command, self.guild_id)
+            if entry is not None:
+                tab_label = self.category_map.get(self.active_key, "Overview")
+                return build_command_detail_embed(
+                    entry,
+                    guild_id=self.guild_id,
+                    footer_text=f"{tab_label} | Click a tab above to return",
+                )
+        if self.active_key == "overview":
+            return build_admin_overview_embed(self.guild_id)
+        return _build_category_embed(
+            self.guild_id,
+            self.active_key,
+            self.category_map[self.active_key],
+            admin=True,
+            page_num=self.page,
+            total_pages=len(self.categories),
+        )
 
 
 class HelpCog(commands.Cog):
@@ -221,12 +614,6 @@ class HelpCog(commands.Cog):
     async def cog_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
-        """Slash-command counterpart of cog_command_error.
-
-        Without this, an app_commands.CheckFailure (e.g. is_admin rejecting
-        a non-admin user on /adhelp) is never caught, so the interaction is
-        left unanswered instead of showing a proper permission-denied message.
-        """
         if is_special_check_error(error):
             return
         if isinstance(error, app_commands.CheckFailure):
@@ -243,8 +630,8 @@ class HelpCog(commands.Cog):
         raise error
 
     async def _help_impl(self, ctx: commands.Context, command: str | None = None) -> None:
+        guild_id = ctx.guild.id if ctx.guild else None
         if command:
-            guild_id = ctx.guild.id if ctx.guild else None
             entry = _lookup_command_help_scoped(command, guild_id)
             if entry is None:
                 await ctx.send(
@@ -258,10 +645,15 @@ class HelpCog(commands.Cog):
                     )
                 )
                 return
-            await ctx.send(embed=build_command_detail_embed(entry))
+            await ctx.send(
+                embed=build_command_detail_embed(entry, guild_id=guild_id)
+            )
             return
 
-        await ctx.send(embed=build_overview_embed(ctx.guild.id if ctx.guild else None))
+        view = HelpView(author_id=ctx.author.id, guild_id=guild_id)
+        msg = await ctx.send(embed=view.create_embed(), view=view)
+        if msg is not None:
+            view.message = msg
 
     @commands.hybrid_command(
         name="help",
@@ -318,8 +710,8 @@ class HelpCog(commands.Cog):
         embed.add_field(
             name="\u200b",
             value=(
-                "Thank you for using EloBot! ❤️\n"
-                "If you encounter any issues or have suggestions, dm me and use "
+                "Thank you for using EloBot!\n"
+                "If you encounter any issues or have suggestions, use "
                 "/msg to contact <@674610469977194521>."
             ),
             inline=False,
@@ -338,8 +730,8 @@ class HelpCog(commands.Cog):
     @app_commands.guild_only()
     @commands.check(is_admin)
     async def adhelp(self, ctx: commands.Context, command: str | None = None):
+        guild_id = ctx.guild.id if ctx.guild else None
         if command:
-            guild_id = ctx.guild.id if ctx.guild else None
             entry = _lookup_command_help_scoped(command, guild_id)
             if entry is None:
                 await ctx.send(
@@ -353,218 +745,15 @@ class HelpCog(commands.Cog):
                     )
                 )
                 return
-            await ctx.send(embed=build_command_detail_embed(entry))
+            await ctx.send(
+                embed=build_command_detail_embed(entry, guild_id=guild_id)
+            )
             return
 
-        stats_commands = [
-            (
-                "-decay",
-                "Dev mode off: shows time remaining until the next automatic Elo "
-                "decay. Dev mode on: manually run Elo decay for all players "
-                "(also runs automatically every calendar month - see "
-                "-decay_setup and -devmode).",
-            ),
-            (
-                "-decay_setup <channel>",
-                "Set or clear the channel the automatic monthly -decay change log is posted to.",
-            ),
-            (
-                "-nickname <name>",
-                "Assign this server's nickname, used for -get_lb/-sum_lb/-decay file names.",
-            ),
-            ("-reset_e", "Set **Elo** for all players to 500."),
-            ("-set_e <@player | id> <elo> / /set_e", "Set **Elo** for a specific player."),
-            (
-                "-set_w <@player | id> <wins> / /set_w",
-                "Set the **win count** of a specific player.",
-            ),
-            (
-                "-set_l <@player | id> <losses> / /set_l",
-                "Set the **loss count** of a specific player.",
-            ),
-            (
-                "-set_g <@player | id> <games_played> / /set_g",
-                "Set the **monthly games played** for a player.",
-            ),
-            (
-                "-set_stats <@player | id> <elo> <wins> <losses> <games_played> / /set_stats",
-                "Set all **stats** for a player.",
-            ),
-            (
-                "-ad_rp / /ad_rp",
-                "Report a game result between two players using their Discord IDs.",
-            ),
-            (
-                "-revert / /revert",
-                "Undo a previously recorded match by its Match ID. Look up the "
-                "ID with `-match_ids`, then run `-revert <match_id>`. Use "
-                "`-help revert` for details.",
-            ),
-            (
-                "/months",
-                "Set the total number of months a season can have on this server.",
-            ),
-            (
-                "/season",
-                "Update the current season and month for this server. Requires "
-                "/months to be set first.",
-            ),
-        ]
-        misc_commands = [
-            ("-devmode", "Toggle dev mode (adds a formula comparison to -report/-rp)."),
-            (
-                "-counting <channel_name> <enable|disable>",
-                "Enable or disable the counting game in a channel.",
-            ),
-            ("-match_ids", "Export every recorded match's ID to an Excel file."),
-            ("-ladd <number>", "Create league ranges and sync roles."),
-            ("-ledit", "Edit league boundaries."),
-            ("-lapply", "Re-apply league roles for all registered players."),
-            ("-lclear", "Remove all league roles and clear all leagues."),
-            ("-lcancel", "Cancel any running league task in this channel."),
-            ("-lannounce <channel>", "Add a channel for league promotion/demotion announcements."),
-            ("-lrannounce <channel>", "Remove a channel from league announcements."),
-            ("-ladmin [server_id]", "Admin view: show all leagues (discovered and undiscovered)."),
-            ("-lhelp", "Show detailed help for all league-related commands."),
-        ]
-        groups_commands = [
-            ("-start / /start", "Activate EloBot on this server."),
-            ("-shutdown / /shutdown", "Shut down EloBot on this server."),
-            ("-botstate / /botstate", "Show the setup readiness checklist for this server."),
-            ("-group_create <name> <#channel>", "Create a server group with this server as Primary."),
-            ("-group_disband", "Disband this Primary server's group."),
-            ("-group_channel <#channel>", "Update the join-request channel for your group."),
-            ("-group_join <group_name>", "Request to link this server to an existing group."),
-            ("-group_approve <request_id>", "Approve a pending join request by ID."),
-            ("-group_deny <request_id>", "Deny a pending join request by ID."),
-            ("-group_block <server_id>", "Block a server ID from requesting to join."),
-            ("-group_unblock <server_id>", "Unblock a previously blocked server ID."),
-            ("-group_blocks", "List all servers blocked from your group."),
-            ("-group_leave", "Leave the server group this server is linked to."),
-            ("-group_kick <server_id>", "Remove a linked server from your group."),
-            ("-group_info", "Show current server group membership and status."),
-        ]
-        private_commands = [
-            ("-lb_id <server_id>", "View another server's leaderboard."),
-            ("-lbs_id <server_id>", "View another server's archived seasonal leaderboards."),
-            ("-gld <server_id>", "Export another server's full leaderboard."),
-            ("-st <server_id> <player_id>", "View a player's stats in another server."),
-            ("-log [<channel> | off]", "Set or clear the bot log channel."),
-            ("-hpbd <@user> <server_id>", "Send a birthday message in another server."),
-            ("-status", "Show internal bot/process status."),
-            (
-                "-support [<channel> | off]",
-                "Set or clear the channel /msg relays DM messages into.",
-            ),
-            ("-ban_msg <discord_id> [reason]", "Ban a user from using /msg."),
-            ("-unban_msg <discord_id> [reason]", "Unban a user from using /msg."),
-            (
-                "-say <server_id> <channel_name> <message>",
-                "Send a message to a channel in another server.",
-            ),
-        ]
-        admin_commands = {
-            "register": [
-                (
-                    "-register_o <@player | id> <name>",
-                    "Register another player by mention or Discord ID.",
-                ),
-                (
-                    "-rename_o <@player | id> <new_name>",
-                    "Rename another player by mention or Discord ID (no cooldown).",
-                ),
-                ("-c_reg", "Clear all registered player data."),
-                ("-get_lb", "Get the leaderboard from the Database."),
-                (
-                    "-set_id",
-                    "Sync all registered players' Discord IDs into archived lb/ files.",
-                ),
-                (
-                    "-sum_lb <season>",
-                    "Calculate total leaderboard for a specific season (e.g., S2, Season 2).",
-                ),
-            ],
-            "stats": stats_commands,
-            "misc": misc_commands,
-            "groups": groups_commands,
-        }
-        page_order = ["register", "stats", "misc", "groups"]
-        page_titles = {
-            "register": "📜 Admin Help - Registration Commands",
-            "stats": "📜 Admin Help - Stats Commands",
-            "misc": "📜 Admin Help - League & Misc Commands",
-            "groups": "Admin Help - Server Control & Groups",
-        }
-        # The private/management-guild-only commands (lb_id, gld, st, hpbd,
-        # log, support, status, ban_msg, unban_msg, lbs_id) only get their
-        # own page when -adhelp is run from that guild - so admins on every
-        # other server see the exact same 4 pages, with no trace that these
-        # commands exist at all.
-        if ctx.guild is not None and ctx.guild.id == PRIVATE_GUILD_ID:
-            admin_commands["private"] = private_commands
-            page_order.append("private")
-            page_titles["private"] = "📜 Admin Help - Private Server Commands"
-
-        class AdminHelpView(discord.ui.View):
-            def __init__(self):
-                super().__init__()
-                self.page = 0
-                self.total_pages = len(page_order)
-                self.update_buttons()
-
-            def update_buttons(self):
-                for child in self.children:
-                    if isinstance(child, PreviousPageButton):
-                        child.disabled = self.page == 0
-                    elif isinstance(child, NextPageButton):
-                        child.disabled = self.page >= self.total_pages - 1
-
-            async def update_help(self, interaction):
-                embed = self.create_embed()
-                self.update_buttons()
-                await interaction.response.edit_message(embed=embed, view=self)
-
-            def create_embed(self):
-                page_type = page_order[self.page]
-                title = page_titles[page_type]
-                guild_id = ctx.guild.id if ctx.guild else None
-                embed = discord.Embed(
-                    title=title,
-                    description=(
-                        f"{_shutdown_banner(guild_id)}"
-                        "Available commands (prefix `-` or slash `/`):\n"
-                        "Use `-adhelp <command>` or `/adhelp command:<name>` for details."
-                    ),
-                    color=discord.Color.dark_red(),
-                )
-                for name, desc in admin_commands[page_type]:
-                    embed.add_field(name=name, value=desc, inline=False)
-                return embed
-
-        class PreviousPageButton(discord.ui.Button):
-            def __init__(self, view: AdminHelpView):
-                super().__init__(
-                    style=discord.ButtonStyle.secondary, label="Prev", disabled=True
-                )
-                self.custom_view = view
-
-            async def callback(self, interaction: discord.Interaction):
-                self.view.page -= 1
-                await self.view.update_help(interaction)
-
-        class NextPageButton(discord.ui.Button):
-            def __init__(self, view: AdminHelpView):
-                super().__init__(style=discord.ButtonStyle.secondary, label="Next")
-                self.custom_view = view
-
-            async def callback(self, interaction: discord.Interaction):
-                self.view.page += 1
-                await self.view.update_help(interaction)
-
-        view = AdminHelpView()
-        view.add_item(PreviousPageButton(view))
-        view.add_item(NextPageButton(view))
-        await ctx.send(embed=view.create_embed(), view=view)
+        view = AdminHelpView(author_id=ctx.author.id, guild_id=guild_id)
+        msg = await ctx.send(embed=view.create_embed(), view=view)
+        if msg is not None:
+            view.message = msg
 
 
 async def setup(bot: commands.Bot):

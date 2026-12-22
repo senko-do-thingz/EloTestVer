@@ -26,7 +26,7 @@ class UtilsCog(commands.Cog, name="Utils"):
 
     @commands.command(
         name="devmode",
-        help="Toggle dev mode for report formula comparison in -rp (admin only).",
+        help="Toggle dev mode to unlock manual -decay on this server (admin only).",
     )
     @commands.check(is_primary_admin)
     async def devmode(self, ctx: commands.Context):

@@ -177,3 +177,133 @@ def test_pr6_new_python_files_strict_ascii_style():
             if ch not in ("\n", "\r", "\t") and not (0x20 <= ord(ch) <= 0x7E)
         ]
         assert not bad, f"Non-ASCII characters found in {path.relative_to(ROOT)}: {bad[:5]}"
+
+
+def test_help_and_registry_strict_ascii_and_private_secrecy():
+    """Redesigned help UI & registry must be pure ASCII and never mention the private/Mother server elsewhere."""
+    import asyncio
+    from types import SimpleNamespace
+    from cogs.help import (
+        AdminHelpView,
+        HelpView,
+        build_admin_overview_embed,
+        build_command_detail_embed,
+        build_overview_embed,
+    )
+    from utils.command_registry import (
+        ADMIN_CATEGORIES,
+        PUBLIC_CATEGORIES,
+        private_command_names,
+    )
+    from utils.logger import PRIVATE_GUILD_ID
+
+    for path in (ROOT / "utils" / "command_registry.py", ROOT / "cogs" / "help.py"):
+        text = path.read_text(encoding="utf-8")
+        bad = [
+            (idx + 1, ch)
+            for idx, ch in enumerate(text)
+            if ch not in ("\n", "\r", "\t") and not (0x20 <= ord(ch) <= 0x7E)
+        ]
+        assert not bad, f"Non-ASCII characters found in {path.relative_to(ROOT)}: {bad[:5]}"
+
+    pub_cat_keys = {k for k, _t, _s in PUBLIC_CATEGORIES}
+    adm_cat_keys = {k for k, _t, _s in ADMIN_CATEGORIES}
+    for entry in COMMAND_HELP.values():
+        if entry.private:
+            assert entry.category == "private"
+        elif entry.admin:
+            assert entry.category in adm_cat_keys, f"{entry.name} has invalid admin category {entry.category!r}"
+        else:
+            assert entry.category in pub_cat_keys, f"{entry.name} has invalid public category {entry.category!r}"
+
+    def _embed_text(embed):
+        parts = [embed.title or "", embed.description or "", embed.footer.text or ""]
+        for f in embed.fields:
+            parts.append(f.name or "")
+            parts.append(f.value or "")
+        return "\n".join(parts).lower()
+
+    other_guild_id = 987654321
+    forbidden_phrases = (
+        "mother server",
+        "private server",
+        "private guild",
+        "management guild",
+        "private command",
+        "private commands",
+    )
+    priv_names = {n.lower() for n in private_command_names()}
+
+    def _check_no_leak(text: str, label: str):
+        for phrase in forbidden_phrases:
+            assert phrase not in text, f"Leak of {phrase!r} in {label}"
+        for pname in priv_names:
+            assert f"`-{pname}`" not in text and f"`{pname}`" not in text, (
+                f"Private command {pname!r} leaked in {label}"
+            )
+
+    async def _run():
+        # Non-private guild: HelpView & AdminHelpView must have zero private category or wording
+        pub_view = HelpView(author_id=10, guild_id=other_guild_id)
+        assert all(k != "private" for k, _t, _s in pub_view.categories)
+        for tab in ["overview"] + [k for k, _t, _s in pub_view.categories]:
+            pub_view.active_tab = tab
+            pub_view.selected_command = None
+            pub_view.sync_components()
+            embed = pub_view.create_embed()
+            assert len(embed.fields) <= 25
+            _check_no_leak(_embed_text(embed), f"HelpView[{tab}]")
+
+        adm_view = AdminHelpView(author_id=10, guild_id=other_guild_id)
+        assert all(k != "private" for k, _t, _s in adm_view.categories)
+        for idx in range(adm_view.total_pages):
+            adm_view.page = idx
+            adm_view.selected_command = None
+            adm_view.sync_components()
+            embed = adm_view.create_embed()
+            assert len(embed.fields) <= 25
+            _check_no_leak(_embed_text(embed), f"AdminHelpView[{idx}]")
+
+        for entry in COMMAND_HELP.values():
+            if entry.private:
+                continue
+            detail = build_command_detail_embed(entry, guild_id=other_guild_id)
+            _check_no_leak(_embed_text(detail), f"detail[{entry.name}]")
+            assert len(detail.fields) <= 25
+
+        _check_no_leak(_embed_text(build_overview_embed(other_guild_id)), "overview")
+        _check_no_leak(_embed_text(build_admin_overview_embed(other_guild_id)), "admin_overview")
+
+        # Private guild: DOES show Private Commands category and private notes
+        priv_pub_view = HelpView(author_id=10, guild_id=PRIVATE_GUILD_ID)
+        assert any(k == "private" for k, _t, _s in priv_pub_view.categories)
+        priv_adm_view = AdminHelpView(author_id=10, guild_id=PRIVATE_GUILD_ID)
+        assert any(k == "private" for k, _t, _s in priv_adm_view.categories)
+
+        nick_detail = build_command_detail_embed(
+            COMMAND_HELP["nickname"], guild_id=PRIVATE_GUILD_ID
+        )
+        assert "/nickname" in _embed_text(nick_detail)
+        nick_public = build_command_detail_embed(
+            COMMAND_HELP["nickname"], guild_id=other_guild_id
+        )
+        assert "/nickname" not in _embed_text(nick_public)
+
+        # Wrong user is rejected on interaction_check
+        replies = []
+
+        async def _send_msg(*args, **kwargs):
+            replies.append((args, kwargs))
+
+        fake_inter = SimpleNamespace(
+            user=SimpleNamespace(id=999),
+            response=SimpleNamespace(send_message=_send_msg),
+        )
+        assert await pub_view.interaction_check(fake_inter) is False
+        assert replies and replies[0][1].get("ephemeral") is True
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(_run())
+    finally:
+        loop.close()

@@ -46,20 +46,11 @@ def test_parse_user_id(raw, expected):
 
 
 @pytest.mark.parametrize(
-    "alias, canonical",
-    [
-        ("set_eid", "set_e"),
-        ("set_wid", "set_w"),
-        ("set_lid", "set_l"),
-        ("set_gid", "set_g"),
-        ("register_oid", "register_o"),
-        ("rename_oid", "rename_o"),
-    ],
+    "removed_alias",
+    ["set_eid", "set_wid", "set_lid", "set_gid", "register_oid", "rename_oid"],
 )
-def test_legacy_id_aliases_resolve_in_command_registry(alias, canonical):
-    entry = lookup_command_help(alias)
-    assert entry is not None
-    assert entry.name == canonical
+def test_removed_id_aliases_are_not_in_command_registry(removed_alias):
+    assert lookup_command_help(removed_alias) is None
 
 
 @pytest.fixture
