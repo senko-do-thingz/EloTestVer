@@ -505,3 +505,70 @@ def test_primary_only_error_produces_single_friendly_embed_on_prefix_and_slash(g
     run(SeasonCog(SimpleNamespace()).cog_app_command_error(stub, app_err))
     assert len(inter.sent) == 1
     assert inter.sent[0][1]["embed"].title == "Primary Server Only"
+
+
+def test_round6_polish_ledit_secondary_mentions_and_private_guild_role_sync(
+    group_perm_env, monkeypatch
+):
+    """Mode 1 prompts use Secondary local role mentions and PRIVATE_GUILD_ID stays active."""
+    primary_id, linked_id, _ = group_perm_env
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(linked_id, True)
+    scdb.upsert_server_league_role(linked_id, "Bronze", 6001, created_by_bot=True)
+    scdb.upsert_server_league_role(linked_id, "Silver", 6002, created_by_bot=True)
+    scdb.upsert_server_league_role(linked_id, "Gold", 6003, created_by_bot=True)
+
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.executemany(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("Bronze", None, 499, "l", "n", 5001, 1),
+                ("Silver", 500, 699, "n", "n", 5002, 1),
+                ("Gold", 700, None, "n", "h", 5003, 1),
+            ],
+        )
+        conn.commit()
+
+    primary_guild = SimpleNamespace(id=primary_id, name="Primary HQ", roles=[])
+    sec_roles = [
+        SimpleNamespace(id=6001, name="Bronze", mention="<@&6001>"),
+        SimpleNamespace(id=6002, name="Silver", mention="<@&6002>"),
+        SimpleNamespace(id=6003, name="Gold", mention="<@&6003>"),
+    ]
+    ctx = _ctx(linked_id, is_manager=False, primary_manager=True)
+    ctx.channel = SimpleNamespace(id=500)
+    ctx.guild.roles = sec_roles
+    bot = SimpleNamespace(
+        get_guild=lambda gid: {primary_id: primary_guild, linked_id: ctx.guild}.get(gid)
+    )
+    ctx.bot = bot
+
+    cog = RolesEditCog(bot)
+    # PRIVATE_GUILD_ID is always active even if a server_state row says 0
+    scdb.set_server_active(PRIVATE_GUILD_ID, False)
+    assert cog._is_guild_active_for_role_sync(PRIVATE_GUILD_ID) is True
+
+    # Pick Silver (2) then cancel at edit_mode prompt (None) -> verify Selected League uses <@&6002>
+    answers = iter([2, None])
+
+    async def _fake_ask(*_a, **_kw):
+        return next(answers)
+
+    monkeypatch.setattr(cog, "_ask_reply_number", _fake_ask)
+    cancel_ev = cog._try_begin_league_task(ctx)
+    leagues = [
+        ("Bronze", None, 499, "l", "n", 5001, 1),
+        ("Silver", 500, 699, "n", "n", 5002, 1),
+        ("Gold", 700, None, "n", "h", 5003, 1),
+    ]
+    run(cog._ledit_one(ctx, leagues, cancel_ev))
+
+    selected_embeds = [
+        kwargs["embed"]
+        for _args, kwargs in ctx.sent
+        if "embed" in kwargs and kwargs["embed"].title == "Selected League"
+    ]
+    assert len(selected_embeds) == 1
+    assert "<@&6002>" in selected_embeds[0].description
+    assert "<@&5002>" not in selected_embeds[0].description

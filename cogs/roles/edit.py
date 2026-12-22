@@ -365,7 +365,9 @@ class RolesEditCog(RolesBaseCog):
             sel_role_id,
             sel_disc,
         ) = sel
-        sel_display = self._format_league_display(role_by_id, sel_name, sel_role_id)
+        sel_display = self._format_league_display(
+            role_by_id, sel_name, display_role_ids.get(sel_name.casefold(), sel_role_id)
+        )
         sel_range = self._format_range(sel_min, sel_max, sel_min_kind, sel_max_kind)
         await ctx.send(
             embed=discord.Embed(
@@ -394,7 +396,9 @@ class RolesEditCog(RolesBaseCog):
         if sel_i == 0:
             next_row = leagues_sorted[1]
             n_name, n_min, n_max, n_min_kind, n_max_kind, n_role_id, n_disc = next_row
-            n_display = self._format_league_display(role_by_id, n_name, n_role_id)
+            n_display = self._format_league_display(
+                role_by_id, n_name, display_role_ids.get(n_name.casefold(), n_role_id)
+            )
 
             new_max = await self._ask_reply_number(
                 ctx,
@@ -451,7 +455,9 @@ class RolesEditCog(RolesBaseCog):
         elif sel_i == len(leagues_sorted) - 1:
             prev_row = leagues_sorted[-2]
             p_name, p_min, p_max, p_min_kind, p_max_kind, p_role_id, p_disc = prev_row
-            p_display = self._format_league_display(role_by_id, p_name, p_role_id)
+            p_display = self._format_league_display(
+                role_by_id, p_name, display_role_ids.get(p_name.casefold(), p_role_id)
+            )
 
             new_min = await self._ask_reply_number(
                 ctx,
@@ -507,7 +513,13 @@ class RolesEditCog(RolesBaseCog):
         # Case 3: middle league - ask what to edit
         else:
             updated_ok = await self._ledit_middle(
-                ctx, leagues_sorted, sel_i, role_by_id, cancel_event, _update_pair
+                ctx,
+                leagues_sorted,
+                sel_i,
+                role_by_id,
+                cancel_event,
+                _update_pair,
+                display_role_ids=display_role_ids,
             )
             if not updated_ok:
                 self._end_league_task(ctx)
@@ -552,18 +564,33 @@ class RolesEditCog(RolesBaseCog):
         self._end_league_task(ctx)
 
     async def _ledit_middle(
-        self, ctx, leagues_sorted, sel_i, role_by_id, cancel_event, _update_pair
+        self,
+        ctx,
+        leagues_sorted,
+        sel_i,
+        role_by_id,
+        cancel_event,
+        _update_pair,
+        *,
+        display_role_ids: dict[str, int | None] | None = None,
     ) -> bool:
+        dmap = display_role_ids or {}
         sel = leagues_sorted[sel_i]
         sel_name, sel_min, sel_max, sel_min_kind, sel_max_kind, sel_role_id, _ = sel
-        sel_display = self._format_league_display(role_by_id, sel_name, sel_role_id)
+        sel_display = self._format_league_display(
+            role_by_id, sel_name, dmap.get(sel_name.casefold(), sel_role_id)
+        )
 
         prev_row = leagues_sorted[sel_i - 1]
         next_row = leagues_sorted[sel_i + 1]
         p_name, p_min, p_max, p_min_kind, p_max_kind, p_role_id, _ = prev_row
         n_name, n_min, n_max, n_min_kind, n_max_kind, n_role_id, _ = next_row
-        p_display = self._format_league_display(role_by_id, p_name, p_role_id)
-        n_display = self._format_league_display(role_by_id, n_name, n_role_id)
+        p_display = self._format_league_display(
+            role_by_id, p_name, dmap.get(p_name.casefold(), p_role_id)
+        )
+        n_display = self._format_league_display(
+            role_by_id, n_name, dmap.get(n_name.casefold(), n_role_id)
+        )
 
         edit_mode = await self._ask_reply_number(
             ctx,

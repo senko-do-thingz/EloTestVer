@@ -226,7 +226,7 @@ def get_server_state(guild_id: int) -> dict | None:
     return {
         "guild_id": int(row[0]),
         "is_active": bool(row[1]),
-        "updated_at": int(row[2]),
+        "updated_at": int(row[2]) if row[2] is not None else None,
         "updated_by": int(row[3]) if row[3] is not None else None,
     }
 

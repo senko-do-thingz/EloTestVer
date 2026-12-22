@@ -148,7 +148,10 @@ class ServerControlCog(commands.Cog):
 
         extra = ""
         if reconcile_scheduled:
-            extra = "\nReconciling linked group league roles in the background."
+            if is_linked_secondary(guild.id):
+                extra = "\nReconciling linked group league roles in the background."
+            else:
+                extra = "\nReconciling league roles in the background."
         elif was_active:
             extra = "\n*(The bot was already active on this server.)*"
 

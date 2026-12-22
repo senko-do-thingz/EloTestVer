@@ -227,3 +227,19 @@ def test_immediate_connection_rolls_back_uncommitted_writes_on_early_exit(isolat
 
     _write_without_commit()
     assert scdb.get_meta("uncommitted_key") is None
+
+
+def test_get_server_state_handles_null_updated_at(isolated_control_db):
+    with scdb.server_control_connection() as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO server_state (guild_id, is_active, updated_at, updated_by) "
+            "VALUES (777, 1, NULL, NULL)"
+        )
+        conn.commit()
+    state = scdb.get_server_state(777)
+    assert state == {
+        "guild_id": 777,
+        "is_active": True,
+        "updated_at": None,
+        "updated_by": None,
+    }

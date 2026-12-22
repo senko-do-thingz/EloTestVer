@@ -7,7 +7,7 @@ import asyncio
 import discord
 from discord.ext import commands
 
-from config import YES_EMOJI, NO_EMOJI
+from config import PRIVATE_GUILD_ID, YES_EMOJI, NO_EMOJI
 from db.elo_db import db_connection
 from db.server_control_db import (
     get_server_league_roles,
@@ -67,7 +67,13 @@ class RolesBaseCog(commands.Cog):
         return None
 
     def _is_guild_active_for_role_sync(self, guild_id: int) -> bool:
-        """Return False if guild_id is explicitly shut down in server_state."""
+        """Return False if guild_id is explicitly shut down in server_state.
+
+        PRIVATE_GUILD_ID is always active. Unseeded guilds (no server_state row)
+        default to True here to keep standalone unit tests backward-compatible.
+        """
+        if int(guild_id) == PRIVATE_GUILD_ID:
+            return True
         state = get_server_state(guild_id)
         return True if state is None else bool(state["is_active"])
 
