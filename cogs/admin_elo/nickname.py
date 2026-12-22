@@ -16,6 +16,7 @@ import discord
 from discord.ext import commands
 
 from db.elo_db import get_nickname, set_nickname
+from db.server_control_db import resolve_canonical_guild_id
 from utils import is_primary_admin, is_special_check_error
 from utils.logger import bot_log
 from utils.private_guard import (
@@ -86,7 +87,8 @@ class AdminEloNicknameCog(commands.Cog, name="AdminEloNickname"):
 
         guild_id, name = _parse_nickname_args(ctx, args)
 
-        if not can_target_guild(ctx.guild, guild_id):
+        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
+        if not can_target_guild(ctx.guild, guild_id) and guild_id != canonical_id:
             await send_cross_server_denied(ctx)
             return
 
@@ -100,14 +102,15 @@ class AdminEloNicknameCog(commands.Cog, name="AdminEloNickname"):
             )
             return
 
-        old_name = get_nickname(guild_id)
-        set_nickname(guild_id, name)
+        target_id = resolve_canonical_guild_id(guild_id)
+        old_name = get_nickname(target_id)
+        set_nickname(target_id, name)
 
         await ctx.send(
             embed=discord.Embed(
                 title="Nickname Set",
                 description=(
-                    f"Server `{guild_id}` nickname: "
+                    f"Server `{target_id}` nickname: "
                     f"{f'`{old_name}` -> ' if old_name else ''}`{name}`"
                 ),
                 color=discord.Color.green(),

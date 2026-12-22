@@ -368,3 +368,149 @@ def test_round2_shutdown_blocks_join_target_and_approval_buttons_and_confirm_rec
     run(cog.group_join.callback(cog, ctx_sec, group_name="Alpha"))
     assert len(req_ch.sent) == 0
     assert "Blocked" in ctx_sec.sent[-1].kwargs["embed"].title
+
+
+def test_round6_leave_and_kick_unlink_before_cleanup(group_env, monkeypatch):
+    """High #5 regression: unlink_guild_from_group must run BEFORE _run_cleanup_secondary."""
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, True)
+
+    bot = SimpleNamespace(get_guild=lambda _gid: None, user=None)
+    cog = ServerGroupsCog(bot)
+
+    observed_linked_during_cleanup: list[bool] = []
+
+    async def _fake_cleanup(target_gid: int, *, db_guild_id: int | None = None):
+        observed_linked_during_cleanup.append(scdb.is_linked_secondary(target_gid))
+
+    monkeypatch.setattr(cog, "_run_cleanup_secondary", _fake_cleanup)
+
+    # 1. Test -group_leave
+    ctx_sec = _make_ctx(_make_guild(sec_id, "Sec"), bot, user_id=1)
+    run(cog.group_leave.callback(cog, ctx_sec))
+    assert observed_linked_during_cleanup == [False]
+    assert scdb.is_linked_secondary(sec_id) is False
+
+    # 2. Re-link and test -group_kick
+    scdb.link_guild_to_group(sec_id, primary_id)
+    ctx_prim = _make_ctx(_make_guild(primary_id, "Primary"), bot, user_id=1)
+    run(cog.group_kick.callback(cog, ctx_prim, server_id=sec_id))
+    assert observed_linked_during_cleanup == [False, False]
+    assert scdb.is_linked_secondary(sec_id) is False
+
+
+def test_round6_expired_button_acknowledges_before_edit_and_button_logs(group_env, monkeypatch):
+    """Medium #6 & #8 regression: expired button replies before msg.edit; valid button writes bot_log."""
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.set_server_active(primary_id, True)
+    req = scdb.create_group_request(sec_id, primary_id, 55, now=1000)
+
+    order: list[str] = []
+    cog = ServerGroupsCog(SimpleNamespace(get_guild=lambda _gid: None, get_channel=lambda _cid: None))
+
+    async def _fake_disable(*_a, **_kw):
+        order.append("disable_msg")
+
+    async def _fake_send_msg(*_a, **_kw):
+        order.append("ack_interaction")
+
+    monkeypatch.setattr(cog, "_disable_request_message", _fake_disable)
+    inter = SimpleNamespace(
+        response=SimpleNamespace(send_message=_fake_send_msg),
+    )
+
+    ok, _msg = run(
+        cog.process_request_decision(
+            "approve",
+            req["id"],
+            actor_guild_id=primary_id,
+            actor_user_id=99,
+            interaction=inter,
+            now=1000 + 86401,
+        )
+    )
+    assert ok is False
+    assert order == ["ack_interaction", "disable_msg"]
+
+    # Medium #8: valid button decision triggers bot_log
+    req2 = scdb.create_group_request(sec_id, primary_id, 55)
+    logged: list[tuple] = []
+
+    async def _fake_bot_log(*args, **kwargs):
+        logged.append((args, kwargs))
+
+    monkeypatch.setattr("cogs.server_groups.bot_log", _fake_bot_log)
+
+    class _MgrStub(discord.Member):
+        def __init__(self):
+            self._r = [SimpleNamespace(name="Elo Bot Manager")]
+
+        @property
+        def id(self):
+            return 99
+
+        @property
+        def mention(self):
+            return "<@99>"
+
+        @property
+        def roles(self):
+            return self._r
+
+    class _BtnInterStub(discord.Interaction):
+        def __init__(self):
+            self._u = _MgrStub()
+            self._g = SimpleNamespace(id=primary_id)
+            self._r = SimpleNamespace(is_done=lambda: False, send_message=_fake_send_msg)
+            self._f = SimpleNamespace(send=_fake_send_msg)
+            self._c = SimpleNamespace(get_guild=lambda _gid: None)
+
+        @property
+        def user(self):
+            return self._u
+
+        @property
+        def guild(self):
+            return self._g
+
+        @property
+        def guild_id(self):
+            return primary_id
+
+        @property
+        def client(self):
+            return self._c
+
+        @property
+        def response(self):
+            return self._r
+
+        @property
+        def followup(self):
+            return self._f
+
+    run(cog.handle_approval_button(_BtnInterStub(), "deny", req2["id"]))
+    assert len(logged) == 1
+    assert "deny" in logged[0][0][2]
+
+
+def test_round6_group_disband_revalidates_after_confirmation(group_env):
+    """Medium #7 regression: concurrent -group_disband aborts cleanly if already disbanded mid-wait."""
+    primary_id = 100
+    scdb.create_group(primary_id, "Alpha", 9000)
+
+    async def _wait_and_disband(*_a, **_kw):
+        scdb.disband_group(primary_id)
+        return (SimpleNamespace(emoji=YES_EMOJI), SimpleNamespace(id=1))
+
+    bot = SimpleNamespace(get_guild=lambda _gid: None, user=None, wait_for=_wait_and_disband)
+    cog = ServerGroupsCog(bot)
+    ctx = _make_ctx(_make_guild(primary_id, "Primary"), bot, user_id=1)
+
+    run(cog.group_disband.callback(cog, ctx))
+    last_edit = ctx.sent[-1].edit.await_args.kwargs["embed"]
+    assert last_edit.title == "Group Already Disbanded"

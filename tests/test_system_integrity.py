@@ -154,3 +154,26 @@ def test_help_embeds_stay_within_discord_25_field_limit():
         view.page = idx
         embed = view.create_embed()
         assert len(embed.fields) <= 25, f"AdminHelp page {idx} exceeded 25 fields"
+
+
+def test_pr6_new_python_files_strict_ascii_style():
+    """All new PR #6 Python modules must contain only printable 7-bit ASCII (no emojis or en/em dashes)."""
+    pr6_new_files = [
+        ROOT / "db" / "server_control_db.py",
+        ROOT / "cogs" / "server_control.py",
+        ROOT / "cogs" / "server_groups.py",
+        ROOT / "tests" / "test_server_control_db.py",
+        ROOT / "tests" / "test_server_activation_and_botstate.py",
+        ROOT / "tests" / "test_canonical_routing.py",
+        ROOT / "tests" / "test_group_permissions.py",
+        ROOT / "tests" / "test_server_group_workflow.py",
+        ROOT / "tests" / "test_group_league_sync.py",
+    ]
+    for path in pr6_new_files:
+        text = path.read_text(encoding="utf-8")
+        bad = [
+            (idx + 1, ch)
+            for idx, ch in enumerate(text)
+            if ch not in ("\n", "\r", "\t") and not (0x20 <= ord(ch) <= 0x7E)
+        ]
+        assert not bad, f"Non-ASCII characters found in {path.relative_to(ROOT)}: {bad[:5]}"

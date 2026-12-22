@@ -108,6 +108,8 @@ EloBotは、プレイヤー登録、試合結果の報告、Elo計算、ラン�
 | サーバー設定の確認 | `/botstate`、`-botstate` |
 | サーバーグループ管理 | `-group_create`、`-group_join`、`-group_info`、`-group_leave`、`-group_kick`、`-group_disband` |
 
+プレフィックスコマンドは大文字・小文字を区別しません (例: `-REPORT` や `-rEpOrt` は `-report` として処理されます)。サーバーグループ内の `Elo Bot Manager` 権限は `Mother > Primary > Foreign` の3階層です。Mother サーバー (`PRIVATE_GUILD_ID`) の管理者は全サーバーで完全な権限を持ち、Primary サーバーの管理者はリンク先サーバーで共有 Elo および Primary 専用コマンドを実行できますが、リンク先サーバーのローカル設定 (`/start`, `/shutdown`, `-counting`, `-lannounce`, `-lrannounce`, `-group_leave`) は上書きしません。
+
 その他にもLeague、サポート、モデレーション、管理サーバー専用のコマンドがあります。
 
 ## 名前の制限

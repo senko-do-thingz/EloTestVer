@@ -715,6 +715,10 @@ async def provision_secondary_league_roles(
     primary_roles = (
         {r.id: r for r in primary_guild.roles} if primary_guild is not None else {}
     )
+    existing_db = {
+        r["league_name"].casefold(): r
+        for r in get_server_league_roles(secondary_guild.id)
+    }
     sec_roles_by_lower = {r.name.casefold(): r for r in secondary_guild.roles}
     me = getattr(secondary_guild, "me", None)
     bot_top_role = getattr(me, "top_role", None) if me is not None else None
@@ -741,8 +745,14 @@ async def provision_secondary_league_roles(
         if existing is not None:
             if resolve_canonical_guild_id(secondary_guild.id) != int(primary_guild_id):
                 return {"created": created, "reused": reused, "failed": failed, "backfilled": 0}
+            prev = existing_db.get(name.casefold())
+            keep_created_flag = bool(
+                prev is not None
+                and prev["role_id"] == existing.id
+                and prev["created_by_bot"]
+            )
             upsert_server_league_role(
-                secondary_guild.id, name, existing.id, created_by_bot=False
+                secondary_guild.id, name, existing.id, created_by_bot=keep_created_flag
             )
             reused += 1
             if bot_top_role is not None and existing >= bot_top_role:
@@ -961,6 +971,73 @@ async def reconcile_secondary_on_start(
 
     stats["stripped_stale"] = stripped_stale
     return stats
+
+
+async def reconcile_primary_on_start(
+    bot,
+    guild: discord.Guild,
+    *,
+    delay: float = 0.25,
+) -> dict[str, int]:
+    """Silently reconcile league roles when a Primary/standalone server re-activates via /start."""
+    if is_linked_secondary(guild.id) or not db_exists(guild.id):
+        return {"synced": 0, "stripped_stale": 0}
+
+    leagues = get_leagues(guild.id)
+    if not leagues:
+        return {"synced": 0, "stripped_stale": 0}
+
+    synced = 0
+    try:
+        synced, _missing, _adds, _rems = await sync_league_roles(guild, silent=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Silent role sync failed on /start for guild %s", guild.id)
+
+    active_player_ids: set[int] = set()
+    with db_connection(guild.id) as (_conn, cursor):
+        cursor.execute("SELECT id, games_won, games_lost FROM players")
+        for pid_raw, gw, gl in cursor.fetchall():
+            try:
+                if int(gw) + int(gl) > 0:
+                    active_player_ids.add(int(pid_raw))
+            except (TypeError, ValueError):
+                continue
+
+    me = getattr(guild, "me", None)
+    can_manage = me is not None and getattr(me.guild_permissions, "manage_roles", False)
+    bot_top_role = getattr(me, "top_role", None) if me is not None else None
+    stripped_stale = 0
+
+    if can_manage:
+        role_by_id = {r.id: r for r in guild.roles}
+        league_role_ids = {row[5] for row in leagues if row[5] is not None}
+        for rid in league_role_ids:
+            role = role_by_id.get(rid)
+            if role is None:
+                continue
+            if bot_top_role is not None and role >= bot_top_role:
+                continue
+            for member in list(getattr(role, "members", []) or []):
+                if member.id in active_player_ids:
+                    continue
+                try:
+                    await member.remove_roles(
+                        role, reason="EloBot league reconcile on /start"
+                    )
+                    stripped_stale += 1
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Failed to strip stale league role %s from member %s in guild %s",
+                        role.id, member.id, guild.id,
+                    )
+
+    return {"synced": synced, "stripped_stale": stripped_stale}
 
 
 async def propagate_primary_league_changes(

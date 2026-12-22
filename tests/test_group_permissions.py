@@ -21,12 +21,17 @@ from cogs.roles.edit import RolesEditCog
 from cogs.roles.manage import RolesManageCog
 from cogs.roles.view import RolesViewCog
 from cogs.season import SeasonCog
+from cogs.server_control import ServerControlCog
+from cogs.server_groups import ServerGroupsCog
 from utils.guards import (
     PrimaryServerOnlyAppError,
     PrimaryServerOnlyError,
+    has_mother_manager_role,
     has_primary_manager_role,
     is_admin,
     is_admin_interaction,
+    is_local_admin,
+    is_local_admin_interaction,
     is_primary_admin,
     is_primary_admin_interaction,
 )
@@ -56,20 +61,27 @@ def _ctx(
     *,
     is_manager: bool = True,
     primary_manager: bool = False,
+    mother_manager: bool = False,
     user_id: int = 1,
     primary_name: str = "Primary HQ",
 ):
     roles = [SimpleNamespace(name="Elo Bot Manager")] if is_manager else []
     primary_roles = [SimpleNamespace(name="Elo Bot Manager")] if primary_manager else []
+    mother_roles = [SimpleNamespace(name="Elo Bot Manager")] if mother_manager else []
     primary_members = {user_id: SimpleNamespace(id=user_id, roles=primary_roles)}
+    mother_members = {user_id: SimpleNamespace(id=user_id, roles=mother_roles)}
     primary_guild = SimpleNamespace(
         id=100,
         name=primary_name,
         get_member=lambda uid: primary_members.get(uid),
     )
-    bot = SimpleNamespace(
-        get_guild=lambda gid: primary_guild if gid == 100 else None
+    mother_guild = SimpleNamespace(
+        id=PRIVATE_GUILD_ID,
+        name="Mother Server",
+        get_member=lambda uid: mother_members.get(uid),
     )
+    guilds = {100: primary_guild, PRIVATE_GUILD_ID: mother_guild}
+    bot = SimpleNamespace(get_guild=lambda gid: guilds.get(gid))
     sent = []
 
     async def _send(*args, **kwargs):
@@ -89,17 +101,26 @@ def _interaction(
     *,
     is_manager: bool = True,
     primary_manager: bool = False,
+    mother_manager: bool = False,
     user_id: int = 1,
     primary_name: str = "Primary HQ",
 ):
     roles = [SimpleNamespace(name="Elo Bot Manager")] if is_manager else []
     primary_roles = [SimpleNamespace(name="Elo Bot Manager")] if primary_manager else []
+    mother_roles = [SimpleNamespace(name="Elo Bot Manager")] if mother_manager else []
     primary_members = {user_id: SimpleNamespace(id=user_id, roles=primary_roles)}
+    mother_members = {user_id: SimpleNamespace(id=user_id, roles=mother_roles)}
     primary_guild = SimpleNamespace(
         id=100,
         name=primary_name,
         get_member=lambda uid: primary_members.get(uid),
     )
+    mother_guild = SimpleNamespace(
+        id=PRIVATE_GUILD_ID,
+        name="Mother Server",
+        get_member=lambda uid: mother_members.get(uid),
+    )
+    guilds = {100: primary_guild, PRIVATE_GUILD_ID: mother_guild}
 
     class _MemberStub(discord.Member):
         def __init__(self, uid, r):
@@ -121,9 +142,7 @@ def _interaction(
         sent.append((args, kwargs))
 
     resp = SimpleNamespace(is_done=lambda: False, send_message=_send_msg)
-    client = SimpleNamespace(
-        get_guild=lambda gid: primary_guild if gid == 100 else None
-    )
+    client = SimpleNamespace(get_guild=lambda gid: guilds.get(gid))
     return SimpleNamespace(
         guild=SimpleNamespace(id=guild_id),
         guild_id=guild_id,
@@ -259,6 +278,159 @@ def test_primary_manager_roles_cog_resolves_primary_guild_on_secondary(group_per
     assert not missing
     assert len(parsed) == 1
     assert parsed[0][5] == primary_role.id  # Stored Primary's role_id, NOT Secondary's!
+
+    # If Primary guild is unreachable from bot cache, _resolve_primary_guild MUST return None
+    bot_missing = SimpleNamespace(get_guild=lambda _gid: None)
+    cog_missing = RolesManageCog(bot_missing)
+    assert cog_missing._resolve_primary_guild(SimpleNamespace(guild=secondary_guild, bot=bot_missing)) is None
+
+
+def test_round6_mother_primary_foreign_three_tier_hierarchy(group_perm_env):
+    """Verify strict 3-tier hierarchy: Mother > Primary > Foreign."""
+    primary_id, linked_id, standalone_id = group_perm_env
+
+    # 1. Primary manager on Foreign server: ALLOWED on shared/Primary commands, DENIED on local controls
+    prim_on_sec = _ctx(linked_id, is_manager=False, primary_manager=True, mother_manager=False)
+    assert is_admin(prim_on_sec) is True
+    assert is_primary_admin(prim_on_sec) is True
+    assert is_local_admin(prim_on_sec) is False
+
+    prim_on_sec_inter = _interaction(linked_id, is_manager=False, primary_manager=True, mother_manager=False)
+    assert is_admin_interaction(prim_on_sec_inter) is True
+    assert is_primary_admin_interaction(prim_on_sec_inter) is True
+    assert is_local_admin_interaction(prim_on_sec_inter) is False
+
+    # 2. Mother manager (PRIVATE_GUILD_ID): ALLOWED everywhere (local + shared + Primary-only)
+    for target_gid in (primary_id, linked_id, standalone_id):
+        mother_ctx = _ctx(target_gid, is_manager=False, primary_manager=False, mother_manager=True)
+        assert has_mother_manager_role(mother_ctx.bot, 1) is True
+        assert is_local_admin(mother_ctx) is True
+        assert is_admin(mother_ctx) is True
+        assert is_primary_admin(mother_ctx) is True
+
+        mother_inter = _interaction(target_gid, is_manager=False, primary_manager=False, mother_manager=True)
+        assert is_local_admin_interaction(mother_inter) is True
+        assert is_admin_interaction(mother_inter) is True
+        assert is_primary_admin_interaction(mother_inter) is True
+
+    # 3. Primary manager is DENIED on Mother server (never inherits upward)
+    prim_on_mother = _ctx(PRIVATE_GUILD_ID, is_manager=False, primary_manager=True, mother_manager=False)
+    assert is_local_admin(prim_on_mother) is False
+    assert is_admin(prim_on_mother) is False
+    assert is_primary_admin(prim_on_mother) is False
+
+    # 4. Verify local server-configuration commands require is_local_admin
+    bot = SimpleNamespace()
+    sc_cog = ServerControlCog(bot)
+    assert is_local_admin in sc_cog.start.checks
+    assert is_local_admin in sc_cog.shutdown.checks
+    assert is_admin in sc_cog.botstate.checks
+
+    roles_cog = RolesManageCog(bot)
+    assert is_local_admin in roles_cog.lannounce.checks
+    assert is_local_admin in roles_cog.lrannounce.checks
+
+    grp_cog = ServerGroupsCog(bot)
+    for cmd in (
+        grp_cog.group_create,
+        grp_cog.group_channel,
+        grp_cog.group_disband,
+        grp_cog.group_join,
+        grp_cog.group_approve,
+        grp_cog.group_deny,
+        grp_cog.group_block,
+        grp_cog.group_unblock,
+        grp_cog.group_blocks,
+        grp_cog.group_leave,
+        grp_cog.group_kick,
+    ):
+        assert is_local_admin in cmd.checks, f"{cmd.name} must require is_local_admin"
+    assert is_admin in grp_cog.group_info.checks
+
+
+def test_round6_decay_setup_rejects_secondary_channel(group_perm_env):
+    """High #2.2 regression: -decay_setup on linked secondary rejects a Secondary-owned channel."""
+    primary_id, linked_id, _ = group_perm_env
+    cog = AdminEloDecayCog(SimpleNamespace())
+    ctx = _ctx(linked_id, is_manager=False, primary_manager=True)
+    ctx.message = SimpleNamespace(content="-decay_setup #sec-decay")
+    sec_channel = SimpleNamespace(id=9999, guild=SimpleNamespace(id=linked_id), mention="<#9999>")
+
+    run(cog.decay_setup.callback(cog, ctx, channel=sec_channel))
+    assert len(ctx.sent) == 1
+    assert ctx.sent[0][1]["embed"].title == "Invalid Channel"
+    assert elo_db.get_decay_log_channel_id(primary_id) is None
+
+
+def test_round6_apply_leagues_skips_shutdown_primary_and_avoids_deleted_role(group_perm_env):
+    """High #2.3 regression: _apply_leagues skips shut-down Primary and maps labels for Secondary display."""
+    primary_id, linked_id, _ = group_perm_env
+    scdb.set_server_active(primary_id, False)
+    scdb.set_server_active(linked_id, True)
+    scdb.upsert_server_league_role(linked_id, "Gold", 6001, created_by_bot=True)
+
+    p_gold = SimpleNamespace(id=5001, name="Gold")
+    s_gold = SimpleNamespace(id=6001, name="Gold")
+    primary_guild = SimpleNamespace(id=primary_id, roles=[p_gold], members=[], me=None)
+    sec_guild = SimpleNamespace(id=linked_id, roles=[s_gold])
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) "
+            "VALUES ('Gold', 500, NULL, 'l', 'h', 5001, 1)"
+        )
+        conn.commit()
+
+    cog = RolesManageCog(SimpleNamespace())
+    # Primary is shut down -> sync_league_roles must not run (updated == 0)
+    updated, _assigned, _missing, _details = run(
+        cog._apply_leagues(primary_guild, display_guild=sec_guild)
+    )
+    assert updated == 0
+
+    # Formatting delta with mapped labels must render Secondary role mention, not Primary role ID
+    delta = cog._format_league_apply_delta(
+        [(10, 5001)], [], role_id_to_label={5001: "<@&6001>"}
+    )
+    assert "<@&6001>" in delta
+    assert "<@&5001>" not in delta
+
+
+def test_round6_ledit_middle_invalid_boundary_aborts_without_propagate(group_perm_env, monkeypatch):
+    """Medium #9 regression: invalid boundary in _ledit_middle must abort _ledit_one cleanly."""
+    primary_id, _, _ = group_perm_env
+    cog = RolesEditCog(SimpleNamespace())
+    ctx = _ctx(primary_id)
+    ctx.channel = SimpleNamespace(id=500)
+    ctx.guild.roles = [
+        SimpleNamespace(id=1, name="Bronze", mention="<@&1>"),
+        SimpleNamespace(id=2, name="Silver", mention="<@&2>"),
+        SimpleNamespace(id=3, name="Gold", mention="<@&3>"),
+    ]
+    leagues = [
+        ("Bronze", None, 499, "l", "n", 1, 1),
+        ("Silver", 500, 699, "n", "n", 2, 1),
+        ("Gold", 700, None, "n", "h", 3, 1),
+    ]
+    # Prompt answers: choose league #2 (Silver), edit_mode=1 (min_elo), invalid min_elo=800 (> max 699)
+    answers = iter([2, 1, 800])
+
+    async def _fake_ask(*_a, **_kw):
+        return next(answers)
+
+    monkeypatch.setattr(cog, "_ask_reply_number", _fake_ask)
+    apply_mock = AsyncMock()
+    prop_mock = AsyncMock()
+    monkeypatch.setattr(cog, "_apply_leagues", apply_mock)
+    monkeypatch.setattr("cogs.roles.edit.propagate_primary_league_changes", prop_mock)
+
+    cancel_ev = cog._try_begin_league_task(ctx)
+    run(cog._ledit_one(ctx, leagues, cancel_ev))
+
+    apply_mock.assert_not_awaited()
+    prop_mock.assert_not_awaited()
+    titles = [kwargs["embed"].title for _args, kwargs in ctx.sent if "embed" in kwargs]
+    assert "Invalid Boundary" in titles
+    assert "League Updated" not in titles
 
 
 def test_primary_only_and_allowed_command_decorations(group_perm_env):

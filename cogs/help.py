@@ -59,7 +59,7 @@ async def adhelp_command_autocomplete(
     return await command_name_autocomplete(interaction, current, names=names)
 
 
-def _general_commands_list(guild_id: int) -> list[tuple[str, str]]:
+def _general_commands_list(guild_id: int | None) -> list[tuple[str, str]]:
     commands_list = [
         ("-info / /info", "Show information about the bot."),
         ("-register <name> / /register", "Register with a custom name and initial 500 Elo."),
@@ -141,7 +141,7 @@ def _shutdown_banner(guild_id: int | None) -> str:
     )
 
 
-def build_overview_embed(guild_id: int, *, title_suffix: str = "") -> discord.Embed:
+def build_overview_embed(guild_id: int | None, *, title_suffix: str = "") -> discord.Embed:
     title = "📜 Help - General Commands"
     if guild_id == PRIVATE_GUILD_ID:
         title += " (+ Private Commands)"
@@ -257,7 +257,7 @@ class HelpCog(commands.Cog):
             await ctx.send(embed=build_command_detail_embed(entry))
             return
 
-        await ctx.send(embed=build_overview_embed(ctx.guild.id))
+        await ctx.send(embed=build_overview_embed(ctx.guild.id if ctx.guild else None))
 
     @commands.hybrid_command(
         name="help",
@@ -494,7 +494,7 @@ class HelpCog(commands.Cog):
         # The private/management-guild-only commands (lb_id, gld, st, hpbd,
         # log, support, status, ban_msg, unban_msg, lbs_id) only get their
         # own page when -adhelp is run from that guild - so admins on every
-        # other server see the exact same 3 pages, with no trace that these
+        # other server see the exact same 4 pages, with no trace that these
         # commands exist at all.
         if ctx.guild is not None and ctx.guild.id == PRIVATE_GUILD_ID:
             admin_commands["private"] = private_commands

@@ -4,6 +4,7 @@ import discord
 from discord.ext import commands
 
 from db.elo_db import db_connection, get_nickname
+from db.server_control_db import resolve_canonical_guild_id
 from utils import (
     is_admin,
     is_primary_admin,
@@ -72,24 +73,26 @@ class AdminImportCog(commands.Cog):
                 )
                 return
 
-        if not can_target_guild(ctx.guild, guild_id):
+        canonical_ctx_id = resolve_canonical_guild_id(ctx.guild.id) if ctx.guild else None
+        if not can_target_guild(ctx.guild, guild_id) and guild_id != canonical_ctx_id:
             await send_cross_server_denied(ctx)
             return
 
-        lb_root = get_lb_root(guild_id)
+        target_id = resolve_canonical_guild_id(guild_id)
+        lb_root = get_lb_root(target_id)
         if not os.path.isdir(lb_root):
             await ctx.send(
                 embed=discord.Embed(
                     title="Error",
                     description=(
-                        f"Leaderboard directory does not exist: `lb/{guild_id}/`"
+                        f"Leaderboard directory does not exist: `lb/{target_id}/`"
                     ),
                     color=discord.Color.red(),
                 )
             )
             return
 
-        with db_connection(guild_id) as (conn, cursor):
+        with db_connection(target_id) as (conn, cursor):
             cursor.execute("SELECT id, name FROM players")
             rows = cursor.fetchall()
 
@@ -156,7 +159,8 @@ class AdminImportCog(commands.Cog):
                 return
             season = arg2
 
-        if not can_target_guild(ctx.guild, server_id):
+        canonical_ctx_id = resolve_canonical_guild_id(ctx.guild.id) if ctx.guild else None
+        if not can_target_guild(ctx.guild, server_id) and server_id != canonical_ctx_id:
             await send_cross_server_denied(ctx)
             return
         season_match = re.search(r"\d+", season)
@@ -172,14 +176,15 @@ class AdminImportCog(commands.Cog):
             )
             return
         season_num = int(season_match.group())
-        base = get_lb_root(server_id)
+        target_id = resolve_canonical_guild_id(server_id)
+        base = get_lb_root(target_id)
         if not os.path.isdir(base):
             await ctx.send(
                 embed=discord.Embed(
                     title="Error",
                     description=(
-                        f"No leaderboard archive found for server **{server_id}** "
-                        f"(`lb/{server_id}/`)."
+                        f"No leaderboard archive found for server **{target_id}** "
+                        f"(`lb/{target_id}/`)."
                     ),
                     color=discord.Color.red(),
                 )
@@ -198,7 +203,7 @@ class AdminImportCog(commands.Cog):
             await ctx.send(
                 embed=discord.Embed(
                     title="Season Not Found",
-                    description=f"Season {season_num} does not exist in server **{server_id}**.",
+                    description=f"Season {season_num} does not exist in server **{target_id}**.",
                     color=discord.Color.red(),
                 )
             )
@@ -232,8 +237,8 @@ class AdminImportCog(commands.Cog):
             return
 
         buf = build_zip_bytes(categories)
-        nickname = get_nickname(server_id)
-        zip_name = f"sum_lb_{season_name.replace(' ', '_')}_{nickname or server_id}.zip"
+        nickname = get_nickname(target_id)
+        zip_name = f"sum_lb_{season_name.replace(' ', '_')}_{nickname or target_id}.zip"
         await ctx.send(file=discord.File(buf, filename=zip_name))
 
 

@@ -43,10 +43,12 @@ from db.server_control_db import (
 from utils.guards import (
     check_view_server_active,
     is_admin,
-    is_admin_interaction,
+    is_local_admin,
+    is_local_admin_interaction,
     is_special_check_error,
 )
 from utils.lb_cache import invalidate as lb_cache_invalidate
+from utils.logger import bot_log
 
 logger = logging.getLogger(__name__)
 
@@ -315,6 +317,9 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 now=ts,
                 handled_by=None,
             )
+            msg = f"Join request `#{request_id}` has expired."
+            if interaction is not None:
+                await interaction.response.send_message(msg, ephemeral=True)
             if expired:
                 await self._disable_request_message(
                     expired,
@@ -325,9 +330,6 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     ),
                     color=discord.Color.light_grey(),
                 )
-            msg = f"Join request `#{request_id}` has expired."
-            if interaction is not None:
-                await interaction.response.send_message(msg, ephemeral=True)
             return False, msg
 
         if req["status"] != "pending":
@@ -488,19 +490,31 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     ) -> None:
         if not await check_view_server_active(interaction):
             return
-        if not is_admin_interaction(interaction) or interaction.guild is None:
+        if not is_local_admin_interaction(interaction) or interaction.guild is None:
             await interaction.response.send_message(
                 "You need the `Elo Bot Manager` role on this server to handle join requests.",
                 ephemeral=True,
             )
             return
-        await self.process_request_decision(
+        ok, _msg = await self.process_request_decision(
             action,
             request_id,
             actor_guild_id=interaction.guild.id,
             actor_user_id=interaction.user.id,
             interaction=interaction,
         )
+        if ok:
+            await bot_log(
+                self.bot,
+                interaction.guild.id,
+                f"Group join request button: {action}",
+                level="WARNING",
+                fields={
+                    "User": f"{interaction.user.mention} ({interaction.user.id})",
+                    "Request ID": str(request_id),
+                    "Action": action,
+                },
+            )
 
     # ------------------------------------------------------------------
     # Background hourly expiry sweeper
@@ -575,7 +589,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_create",
         help="Create a server group with this server as Primary. Usage: -group_create <group_name> <#request_channel>",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_create(
         self,
         ctx: commands.Context,
@@ -645,7 +659,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_channel",
         help="Update the join-request channel for your server group (Primary admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_channel(
         self, ctx: commands.Context, request_channel: discord.TextChannel
     ) -> None:
@@ -698,7 +712,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_disband",
         help="Disband this server's group and unlink all secondary servers (Primary admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_disband(self, ctx: commands.Context) -> None:
         if ctx.guild is None:
             return
@@ -761,6 +775,16 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             )
             return
 
+        if get_group_by_primary(ctx.guild.id) is None:
+            await message.edit(
+                embed=discord.Embed(
+                    title="Group Already Disbanded",
+                    description="This server group was already disbanded while waiting for confirmation.",
+                    color=discord.Color.orange(),
+                )
+            )
+            return
+
         unlinked_ids, canceled_reqs = disband_group(
             ctx.guild.id, handled_by=ctx.author.id
         )
@@ -795,7 +819,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_join",
         help="Request to link this server to a group. Usage: -group_join <group_name>",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_join(self, ctx: commands.Context, *, group_name: str) -> None:
         if ctx.guild is None:
             return
@@ -1118,7 +1142,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_approve",
         help="Approve a pending server group join request by Request ID (Primary admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_approve(self, ctx: commands.Context, request_id: int) -> None:
         if ctx.guild is None:
             return
@@ -1149,7 +1173,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_deny",
         help="Deny a pending server group join request by Request ID (Primary admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_deny(self, ctx: commands.Context, request_id: int) -> None:
         if ctx.guild is None:
             return
@@ -1184,7 +1208,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_block",
         help="Block a server ID from requesting to join your group (Primary admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_block(self, ctx: commands.Context, server_id: int) -> None:
         if ctx.guild is None:
             return
@@ -1238,7 +1262,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_unblock",
         help="Unblock a previously blocked server ID (Primary admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_unblock(self, ctx: commands.Context, server_id: int) -> None:
         if ctx.guild is None:
             return
@@ -1273,7 +1297,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_blocks",
         help="List all servers blocked from joining your group (Primary admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_blocks(self, ctx: commands.Context) -> None:
         if ctx.guild is None:
             return
@@ -1310,7 +1334,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_leave",
         help="Leave the server group this server is currently linked to (admin only).",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_leave(self, ctx: commands.Context) -> None:
         if ctx.guild is None:
             return
@@ -1327,11 +1351,11 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         grp = get_group_for_guild(ctx.guild.id)
         gname = grp["group_name"] if grp else "Unknown Group"
         primary_id = grp["primary_guild_id"] if grp else None
-        await self._run_cleanup_secondary(ctx.guild.id, db_guild_id=primary_id)
         unlink_guild_from_group(ctx.guild.id)
         lb_cache_invalidate(ctx.guild.id)
         if primary_id is not None:
             lb_cache_invalidate(primary_id)
+        await self._run_cleanup_secondary(ctx.guild.id, db_guild_id=primary_id)
 
         await ctx.send(
             embed=discord.Embed(
@@ -1348,7 +1372,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         name="group_kick",
         help="Remove a linked server from your group (Primary admin only). Usage: -group_kick <server_id>",
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def group_kick(self, ctx: commands.Context, server_id: int) -> None:
         if ctx.guild is None:
             return
@@ -1373,10 +1397,10 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             )
             return
 
-        await self._run_cleanup_secondary(server_id, db_guild_id=ctx.guild.id)
         unlink_guild_from_group(server_id)
         lb_cache_invalidate(server_id)
         lb_cache_invalidate(ctx.guild.id)
+        await self._run_cleanup_secondary(server_id, db_guild_id=ctx.guild.id)
 
         await ctx.send(
             embed=discord.Embed(

@@ -6,7 +6,13 @@ import discord
 from discord.ext import commands
 
 from db.elo_db import db_connection
-from utils import get_leagues, is_primary_admin, propagate_primary_league_changes, set_leagues
+from utils import (
+    get_leagues,
+    get_leagues_for_guild,
+    is_primary_admin,
+    propagate_primary_league_changes,
+    set_leagues,
+)
 
 from .base import RolesBaseCog
 
@@ -94,12 +100,19 @@ class RolesEditCog(RolesBaseCog):
             ),
         )
         primary_guild = self._resolve_primary_guild(ctx)
+        if primary_guild is None:
+            self._end_league_task(ctx)
+            await self._send_primary_unavailable(ctx)
+            return
+        display_leagues = get_leagues_for_guild(ctx.guild.id)
+        display_role_ids = {row[0].casefold(): row[5] for row in display_leagues}
         role_by_id = {r.id: r for r in ctx.guild.roles}
         current_lines: list[str] = []
         for i, (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) in enumerate(
             leagues_sorted, start=1
         ):
-            role_display = self._format_league_display(role_by_id, name, role_id)
+            local_rid = display_role_ids.get(name.casefold(), role_id)
+            role_display = self._format_league_display(role_by_id, name, local_rid)
             rng = self._format_range(min_elo, max_elo, min_kind, max_kind)
             status = "discovered" if discovered else "undiscovered"
             current_lines.append(f"**{i}.** {role_display} - **{rng}** ({status})")
@@ -273,7 +286,7 @@ class RolesEditCog(RolesBaseCog):
 
         set_leagues(primary_guild.id, leagues_to_store)
         _u, _assigned_count, missing_from_db, apply_details = await self._apply_leagues(
-            primary_guild
+            primary_guild, display_guild=ctx.guild
         )
         await propagate_primary_league_changes(self.bot, primary_guild)
 
@@ -306,12 +319,19 @@ class RolesEditCog(RolesBaseCog):
             ),
         )
         primary_guild = self._resolve_primary_guild(ctx)
+        if primary_guild is None:
+            self._end_league_task(ctx)
+            await self._send_primary_unavailable(ctx)
+            return
+        display_leagues = get_leagues_for_guild(ctx.guild.id)
+        display_role_ids = {row[0].casefold(): row[5] for row in display_leagues}
         role_by_id = {r.id: r for r in ctx.guild.roles}
         lines: list[str] = []
         for i, (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) in enumerate(
             leagues_sorted, start=1
         ):
-            role_display = self._format_league_display(role_by_id, name, role_id)
+            local_rid = display_role_ids.get(name.casefold(), role_id)
+            role_display = self._format_league_display(role_by_id, name, local_rid)
             rng = self._format_range(min_elo, max_elo, min_kind, max_kind)
             status = "discovered" if discovered else "undiscovered"
             lines.append(f"**{i}.** {role_display} - **{rng}** ({status})")
@@ -486,9 +506,12 @@ class RolesEditCog(RolesBaseCog):
 
         # Case 3: middle league - ask what to edit
         else:
-            await self._ledit_middle(
+            updated_ok = await self._ledit_middle(
                 ctx, leagues_sorted, sel_i, role_by_id, cancel_event, _update_pair
             )
+            if not updated_ok:
+                self._end_league_task(ctx)
+                return
 
         # Final safety overlap check
         updated_leagues = get_leagues(ctx.guild.id)
@@ -517,7 +540,7 @@ class RolesEditCog(RolesBaseCog):
                 return
             prev_high = high
 
-        await self._apply_leagues(primary_guild)
+        await self._apply_leagues(primary_guild, display_guild=ctx.guild)
         await propagate_primary_league_changes(self.bot, primary_guild)
         await ctx.send(
             embed=discord.Embed(
@@ -530,7 +553,7 @@ class RolesEditCog(RolesBaseCog):
 
     async def _ledit_middle(
         self, ctx, leagues_sorted, sel_i, role_by_id, cancel_event, _update_pair
-    ) -> None:
+    ) -> bool:
         sel = leagues_sorted[sel_i]
         sel_name, sel_min, sel_max, sel_min_kind, sel_max_kind, sel_role_id, _ = sel
         sel_display = self._format_league_display(role_by_id, sel_name, sel_role_id)
@@ -552,7 +575,7 @@ class RolesEditCog(RolesBaseCog):
                     "- Reply `1` to edit **minimum_elo**\n"
                     "- Reply `2` to edit **maximum_elo**\n"
                     "- Reply `3` to edit **both**\n\n"
-                    "The bot will automatically adjust the adjacent league(s) by ±1 to keep leagues separate."
+                    "The bot will automatically adjust the adjacent league(s) by +/-1 to keep leagues separate."
                 ),
                 color=discord.Color.orange(),
             ),
@@ -561,8 +584,7 @@ class RolesEditCog(RolesBaseCog):
             cancel_event=cancel_event,
         )
         if edit_mode is None:
-            self._end_league_task(ctx)
-            return
+            return False
 
         if edit_mode == 1:
             new_min = await self._ask_reply_number(
@@ -580,8 +602,7 @@ class RolesEditCog(RolesBaseCog):
                 cancel_event=cancel_event,
             )
             if new_min is None:
-                self._end_league_task(ctx)
-                return
+                return False
 
             sel_new_min = int(new_min)
             p_new_max = sel_new_min - 1
@@ -594,7 +615,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                return
+                return False
             if p_max_kind == "h":
                 p_max_kind = "n"
             if p_min_kind != "l" and (p_min is None or int(p_min) > p_new_max):
@@ -605,7 +626,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                return
+                return False
 
             _update_pair(
                 p_name, p_min, p_new_max, p_min_kind, "n",
@@ -621,6 +642,7 @@ class RolesEditCog(RolesBaseCog):
                     color=discord.Color.blurple(),
                 )
             )
+            return True
 
         elif edit_mode == 2:
             new_max = await self._ask_reply_number(
@@ -638,8 +660,7 @@ class RolesEditCog(RolesBaseCog):
                 cancel_event=cancel_event,
             )
             if new_max is None:
-                self._end_league_task(ctx)
-                return
+                return False
 
             sel_new_max = int(new_max)
             n_new_min = sel_new_max + 1
@@ -654,7 +675,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                return
+                return False
             if n_min_kind == "l":
                 n_min_kind = "n"
             if n_max_kind != "h" and (n_max is None or n_new_min > int(n_max)):
@@ -665,7 +686,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                return
+                return False
 
             _update_pair(
                 sel_name, sel_min, sel_new_max, "n", "n",
@@ -681,6 +702,7 @@ class RolesEditCog(RolesBaseCog):
                     color=discord.Color.blurple(),
                 )
             )
+            return True
 
         else:  # edit_mode == 3: both
             new_min = await self._ask_reply_number(
@@ -695,8 +717,7 @@ class RolesEditCog(RolesBaseCog):
                 cancel_event=cancel_event,
             )
             if new_min is None:
-                self._end_league_task(ctx)
-                return
+                return False
 
             new_max = await self._ask_reply_number(
                 ctx,
@@ -710,8 +731,7 @@ class RolesEditCog(RolesBaseCog):
                 cancel_event=cancel_event,
             )
             if new_max is None:
-                self._end_league_task(ctx)
-                return
+                return False
 
             sel_new_min = int(new_min)
             sel_new_max = int(new_max)
@@ -723,7 +743,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                return
+                return False
 
             p_new_max = sel_new_min - 1
             n_new_min = sel_new_max + 1
@@ -738,7 +758,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                return
+                return False
             if n_min_kind == "l":
                 n_min_kind = "n"
             if n_max_kind != "h" and (n_max is None or n_new_min > int(n_max)):
@@ -749,7 +769,7 @@ class RolesEditCog(RolesBaseCog):
                         color=discord.Color.red(),
                     )
                 )
-                return
+                return False
 
             _update_pair(
                 p_name, p_min, p_new_max, p_min_kind, "n",
@@ -770,6 +790,7 @@ class RolesEditCog(RolesBaseCog):
                     color=discord.Color.blurple(),
                 )
             )
+            return True
 
 
 async def setup(bot: commands.Bot) -> None:

@@ -14,7 +14,7 @@ import tempfile as _tempfile
 import discord
 from discord.ext import commands
 
-from config import YES_EMOJI, NO_EMOJI
+from config import PRIVATE_GUILD_ID, YES_EMOJI, NO_EMOJI
 from db.elo_db import (
     db_connection,
     advance_season_month_cursor,
@@ -32,6 +32,7 @@ from utils import (
     write_decay_league_changes_file,
 )
 from utils.elo_decay import (
+    announce_decay_league_changes_for_group,
     announce_league_changes,
     apply_elo_decay_in_transaction,
     build_decay_summary_lines,
@@ -182,7 +183,22 @@ class AdminEloDecayCog(AdminEloBaseCog):
             )
             return
 
-        set_decay_log_channel_id(ctx.guild.id, channel.id)
+        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
+        if ctx.guild.id != PRIVATE_GUILD_ID and channel.guild.id != canonical_id:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Channel",
+                    description=(
+                        "The decay log channel must belong to the group's primary server. "
+                        "Use `-decay_setup off` to disable it, or run `-decay_setup` with a "
+                        "channel in the primary server."
+                    ),
+                    color=discord.Color.red(),
+                )
+            )
+            return
+
+        set_decay_log_channel_id(canonical_id, channel.id)
         await ctx.send(
             embed=discord.Embed(
                 title="Decay Log Channel Set",
@@ -332,7 +348,8 @@ class AdminEloDecayCog(AdminEloBaseCog):
                 # Snapshot the database before anything changes, named
                 # <nickname>_S<season>M<month>.db, same as the automatic
                 # monthly task does.
-                await send_decay_db_backup(self.bot, ctx.guild.id, pre_season, pre_month)
+                canonical_id = resolve_canonical_guild_id(ctx.guild.id)
+                await send_decay_db_backup(self.bot, canonical_id, pre_season, pre_month)
 
                 if is_season_end:
                     await self._run_season_end(
@@ -396,8 +413,9 @@ class AdminEloDecayCog(AdminEloBaseCog):
         lb_cache_invalidate(ctx.guild.id)
         lb_cache_rebuild(self.bot, ctx.guild.id)
 
+        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
         purge_log_line = await purge_old_match_history(
-            self.bot, ctx.guild.id, new_season, new_month
+            self.bot, canonical_id, new_season, new_month
         )
 
         # Season end: run -c_reg's exact wipe automatically, no separate
@@ -467,24 +485,18 @@ class AdminEloDecayCog(AdminEloBaseCog):
         write_decay_league_changes_file(
             ctx.guild.id, changes, player_info, league_changes_file
         )
+        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
         await sync_league_roles_for_group(
             self.bot,
             ctx.guild,
             silent=True,
         )
-        announce_guild = ctx.guild
-        from utils.league import get_league_announce_channels
-
-        if not get_league_announce_channels(announce_guild) and self.bot is not None:
-            cid = resolve_canonical_guild_id(ctx.guild.id)
-            if cid != ctx.guild.id:
-                pg = self.bot.get_guild(cid)
-                if pg is not None:
-                    announce_guild = pg
-        await self._announce_league_changes(announce_guild, league_changes_file)
+        await announce_decay_league_changes_for_group(
+            self.bot, canonical_id, league_changes_file
+        )
 
         purge_log_line = await purge_old_match_history(
-            self.bot, ctx.guild.id, new_season, new_month
+            self.bot, canonical_id, new_season, new_month
         )
 
         summary_lines = self._build_decay_summary_lines(changes)

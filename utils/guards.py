@@ -124,6 +124,22 @@ def _has_local_manager_role(member: object) -> bool:
     return get(roles, name="Elo Bot Manager") is not None
 
 
+def has_mother_manager_role(bot, user_id: int | None) -> bool:
+    """Return True if *user_id* holds 'Elo Bot Manager' in the Mother server (PRIVATE_GUILD_ID)."""
+    if bot is None or user_id is None:
+        return False
+    mother_guild = bot.get_guild(PRIVATE_GUILD_ID) if hasattr(bot, "get_guild") else None
+    if mother_guild is None:
+        return False
+    get_member = getattr(mother_guild, "get_member", None)
+    if not callable(get_member):
+        return False
+    mother_member = get_member(int(user_id))
+    if mother_member is None:
+        return False
+    return _has_local_manager_role(mother_member)
+
+
 def has_primary_manager_role(
     bot,
     guild_id: int | None,
@@ -152,11 +168,38 @@ def has_primary_manager_role(
     return _has_local_manager_role(primary_member)
 
 
-def is_admin(ctx) -> bool:
-    """Check if the user has 'Elo Bot Manager' locally, or on the group's Primary server."""
+def is_local_admin(ctx) -> bool:
+    """Check if the user has 'Elo Bot Manager' locally, or on the Mother server (PRIVATE_GUILD_ID).
+
+    Used for local physical-server controls (/start, /shutdown, -counting,
+    -lannounce, -lrannounce, and group lifecycle commands) so a Primary server
+    manager cannot mutate a linked Foreign server's local settings.
+    """
     author = getattr(ctx, "author", None)
     if _has_local_manager_role(author):
         return True
+    user_id = getattr(author, "id", None)
+    return has_mother_manager_role(getattr(ctx, "bot", None), user_id)
+
+
+def is_local_admin_interaction(interaction: discord.Interaction) -> bool:
+    """App-command/component variant of ``is_local_admin``."""
+    user = interaction.user
+    if not isinstance(user, discord.Member):
+        return False
+    if _has_local_manager_role(user):
+        return True
+    return has_mother_manager_role(
+        getattr(interaction, "client", None),
+        getattr(user, "id", None),
+    )
+
+
+def is_admin(ctx) -> bool:
+    """Check if the user has 'Elo Bot Manager' locally, on Mother server, or on the group's Primary server."""
+    if is_local_admin(ctx):
+        return True
+    author = getattr(ctx, "author", None)
     guild = getattr(ctx, "guild", None)
     guild_id = getattr(guild, "id", None) if guild is not None else None
     user_id = getattr(author, "id", None)
@@ -165,11 +208,11 @@ def is_admin(ctx) -> bool:
 
 def is_admin_interaction(interaction: discord.Interaction) -> bool:
     """App-command variant of ``is_admin``."""
+    if is_local_admin_interaction(interaction):
+        return True
     user = interaction.user
     if not isinstance(user, discord.Member):
         return False
-    if _has_local_manager_role(user):
-        return True
     guild = getattr(interaction, "guild", None)
     guild_id = guild.id if guild is not None else getattr(interaction, "guild_id", None)
     return has_primary_manager_role(
@@ -227,7 +270,7 @@ class PrimaryServerOnlyError(commands.CheckFailure):
             str(primary_guild_id) if primary_guild_id is not None else "Primary Server"
         )
         super().__init__(
-            f"This command can only be used in the group's primary server ({self.primary_name})."
+            f"This command requires the Elo Bot Manager role on the group's primary server ({self.primary_name})."
         )
 
 
@@ -244,7 +287,7 @@ class PrimaryServerOnlyAppError(app_commands.CheckFailure):
             str(primary_guild_id) if primary_guild_id is not None else "Primary Server"
         )
         super().__init__(
-            f"This command can only be used in the group's primary server ({self.primary_name})."
+            f"This command requires the Elo Bot Manager role on the group's primary server ({self.primary_name})."
         )
 
 
@@ -353,24 +396,25 @@ def _resolve_primary_display_name(bot, primary_guild_id: int) -> str:
 
 
 def is_primary_admin(ctx) -> bool:
-    """Prefix check: requires Elo Bot Manager; on a linked secondary, only Primary managers pass."""
+    """Prefix check: enforces Mother > Primary > Foreign for Primary-only commands."""
     if not is_admin(ctx):
         return False
     guild = getattr(ctx, "guild", None)
     if guild is None or guild.id == PRIVATE_GUILD_ID:
         return True
     if is_linked_secondary(guild.id):
+        bot = getattr(ctx, "bot", None)
         user_id = getattr(getattr(ctx, "author", None), "id", None)
-        if has_primary_manager_role(getattr(ctx, "bot", None), guild.id, user_id):
+        if has_mother_manager_role(bot, user_id) or has_primary_manager_role(bot, guild.id, user_id):
             return True
         primary_id = resolve_canonical_guild_id(guild.id)
-        primary_name = _resolve_primary_display_name(getattr(ctx, "bot", None), primary_id)
+        primary_name = _resolve_primary_display_name(bot, primary_id)
         raise PrimaryServerOnlyError(primary_id, primary_name)
     return True
 
 
 def is_primary_admin_interaction(interaction: discord.Interaction) -> bool:
-    """Slash check: requires Elo Bot Manager; on a linked secondary, only Primary managers pass."""
+    """Slash check: enforces Mother > Primary > Foreign for Primary-only commands."""
     if not is_admin_interaction(interaction):
         return False
     guild = getattr(interaction, "guild", None)
@@ -378,13 +422,12 @@ def is_primary_admin_interaction(interaction: discord.Interaction) -> bool:
     if guild_id is None or guild_id == PRIVATE_GUILD_ID:
         return True
     if is_linked_secondary(guild_id):
+        client = getattr(interaction, "client", None)
         user_id = getattr(getattr(interaction, "user", None), "id", None)
-        if has_primary_manager_role(getattr(interaction, "client", None), guild_id, user_id):
+        if has_mother_manager_role(client, user_id) or has_primary_manager_role(client, guild_id, user_id):
             return True
         primary_id = resolve_canonical_guild_id(guild_id)
-        primary_name = _resolve_primary_display_name(
-            getattr(interaction, "client", None), primary_id
-        )
+        primary_name = _resolve_primary_display_name(client, primary_id)
         raise PrimaryServerOnlyAppError(primary_id, primary_name)
     return True
 

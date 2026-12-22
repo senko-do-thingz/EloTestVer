@@ -111,6 +111,8 @@ Các lệnh quản trị thường yêu cầu role `Elo Bot Manager`, trừ khi 
 | Kiểm tra trạng thái cấu hình | `/botstate` hoặc `-botstate` | Danh sách kiểm tra sẵn sàng cho admin |
 | Quản lý nhóm server | `-group_create`, `-group_join`, `-group_info`, `-group_leave`, `-group_kick`, `-group_disband` | Dùng chung database Elo của server Primary và đồng bộ League role |
 
+Mọi lệnh prefix đều không phân biệt chữ hoa/thường (ví dụ `-REPORT` hoặc `-rEpOrt` đều khớp `-report`). Trong nhóm server, quyền `Elo Bot Manager` tuân theo phân cấp 3 tầng (`Mother > Primary > Foreign`): quản trị viên server mẹ (`PRIVATE_GUILD_ID`) có toàn quyền trên mọi server; quản trị viên server Primary kế thừa các lệnh Elo chung và lệnh Primary-only trên server phụ nhưng không can thiệp cấu hình cục bộ của server phụ (`/start`, `/shutdown`, `-counting`, `-lannounce`, `-lrannounce`, `-group_leave`); quản trị viên chỉ có role ở server phụ dùng được lệnh cục bộ và tác vụ quản trị Elo hàng ngày tại server của mình.
+
 Ngoài ra còn có các lệnh về quản lý League, support, moderation và các lệnh riêng của server quản trị. Những lệnh nội bộ không dành cho người dùng thông thường.
 
 ## Quy tắc đặt tên

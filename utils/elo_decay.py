@@ -369,6 +369,59 @@ async def announce_league_changes(
             pass
 
 
+async def announce_decay_league_changes_for_group(
+    bot,
+    guild_id: int,
+    league_changes_file: str,
+) -> None:
+    """Read and delete league_changes_file once, then post the consolidated
+    summary to every active server in the group that has local -lannounce
+    channels configured (skipping any server with is_active == 0)."""
+    from db.server_control_db import get_group_guild_ids, is_server_active
+
+    try:
+        with open(league_changes_file, "r", encoding="utf-8") as f:
+            lines = [ln.rstrip("\n") for ln in f if ln.strip()]
+    except FileNotFoundError:
+        return
+    finally:
+        try:
+            os.remove(league_changes_file)
+        except OSError:
+            pass
+
+    if not lines or bot is None:
+        return
+
+    header = "League changes:"
+    chunks: list[str] = []
+    current = header
+    for line in lines:
+        candidate = f"{current}\n{line}"
+        if len(candidate) > 1900:
+            chunks.append(current)
+            current = f"{header} (cont.)\n{line}"
+        else:
+            current = candidate
+    chunks.append(current)
+
+    for gid in get_group_guild_ids(guild_id):
+        if not is_server_active(gid):
+            continue
+        guild = bot.get_guild(gid) if hasattr(bot, "get_guild") else None
+        if guild is None:
+            continue
+        announce_channels = get_league_announce_channels(guild)
+        if not announce_channels:
+            continue
+        for ch in announce_channels:
+            try:
+                for chunk in chunks:
+                    await ch.send(chunk)
+            except Exception:
+                pass
+
+
 
 # ---------------------------------------------------------------------------
 # Match history purge - 2 months behind the new current month

@@ -49,6 +49,7 @@ from utils import (
 )
 from utils.elo_decay import (
     DECAY_AUTO_RUN_TIME_UTC,
+    announce_decay_league_changes_for_group,
     announce_league_changes,
     apply_elo_decay_in_transaction,
     build_decay_summary_lines,
@@ -167,21 +168,15 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
     import tempfile as _tempfile
     tmp_fd, league_changes_file = _tempfile.mkstemp(suffix=".txt", prefix="league_changes_")
     os.close(tmp_fd)
+    write_decay_league_changes_file(
+        guild_id, changes, player_info, league_changes_file
+    )
     if guild is not None:
         lb_cache_rebuild(bot, guild_id)
-        write_decay_league_changes_file(
-            guild_id, changes, player_info, league_changes_file
-        )
         await sync_league_roles_for_group(
             bot, guild, silent=True, include_inactive_report_guild=True
         )
-        await announce_league_changes(guild, league_changes_file)
-    else:
-        # No guild available - clean up the unused temp file
-        try:
-            os.remove(league_changes_file)
-        except OSError:
-            pass
+    await announce_decay_league_changes_for_group(bot, guild_id, league_changes_file)
 
     purge_log_line = await purge_old_match_history(bot, guild_id, new_season, new_month)
 

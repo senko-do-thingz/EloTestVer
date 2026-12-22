@@ -111,6 +111,8 @@ Administrator commands require the configured `Elo Bot Manager` role unless a sp
 | Check server readiness | `/botstate` or `-botstate` | Displays setup checklist without creating empty DBs |
 | Manage server groups | `-group_create`, `-group_join`, `-group_info`, `-group_leave`, `-group_kick`, `-group_disband` | Share one Primary Elo DB and sync league roles across linked servers |
 
+Prefix commands are case-insensitive (for example, `-REPORT` and `-rEpOrt` match `-report`). In a Server Group, admin permissions follow a 3-tier hierarchy (`Mother > Primary > Foreign`): Mother server (`PRIVATE_GUILD_ID`) managers have full authority across servers; Primary server managers inherit shared Elo and Primary-only commands on linked servers without overriding a linked server's local controls (`/start`, `/shutdown`, `-counting`, `-lannounce`, `-lrannounce`, `-group_leave`); Foreign-only managers can run local controls and daily shared admin operations on their own server.
+
 Additional commands exist for leagues, support, moderation, and the restricted management guild. Internal/private commands should not be exposed as general-user functionality.
 
 ## Player naming rules

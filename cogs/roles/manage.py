@@ -13,7 +13,7 @@ from utils import (
     add_league_announce_channel_id,
     get_league_announce_channel_ids,
     get_leagues,
-    is_admin,
+    is_local_admin,
     is_primary_admin,
     propagate_primary_league_changes,
     remove_league_announce_channel_id,
@@ -137,6 +137,9 @@ class RolesManageCog(RolesBaseCog):
             return
 
         primary_guild = self._resolve_primary_guild(ctx)
+        if primary_guild is None:
+            await self._send_primary_unavailable(ctx)
+            return
         leagues_to_store, bad_lines, missing_roles = self._parse_league_lines(
             ctx, raw_lines, target_guild=primary_guild
         )
@@ -227,7 +230,7 @@ class RolesManageCog(RolesBaseCog):
 
         set_leagues(primary_guild.id, leagues_to_store)
         _u, assigned_count, missing_from_db, apply_details = await self._apply_leagues(
-            primary_guild
+            primary_guild, display_guild=ctx.guild
         )
         await propagate_primary_league_changes(self.bot, primary_guild)
         active_league_role_ids = {
@@ -271,8 +274,13 @@ class RolesManageCog(RolesBaseCog):
             return
 
         primary_guild = self._resolve_primary_guild(ctx)
+        if primary_guild is None:
+            await self._send_primary_unavailable(ctx)
+            return
         _u, _assigned_count, missing_roles, apply_details = await self._apply_leagues(
-            primary_guild, mark_populated_leagues_discovered=True
+            primary_guild,
+            mark_populated_leagues_discovered=True,
+            display_guild=ctx.guild,
         )
         await propagate_primary_league_changes(self.bot, primary_guild)
         desc = apply_details
@@ -401,6 +409,10 @@ class RolesManageCog(RolesBaseCog):
         )
 
         primary_guild = self._resolve_primary_guild(ctx)
+        if primary_guild is None:
+            self._end_league_task(ctx)
+            await self._send_primary_unavailable(ctx)
+            return
         role_ids: list[int] = sorted(
             {rid for (_n, _mi, _ma, _mik, _mak, rid, _d) in leagues if rid}
         )
@@ -441,9 +453,10 @@ class RolesManageCog(RolesBaseCog):
                     return 0
 
         try:
-            tasks = [_clear_one(row[0]) for row in player_rows]
-            results = await asyncio.gather(*tasks, return_exceptions=False)
-            removed_from_players = int(sum(results))
+            if self._is_guild_active_for_role_sync(primary_guild.id):
+                tasks = [_clear_one(row[0]) for row in player_rows]
+                results = await asyncio.gather(*tasks, return_exceptions=False)
+                removed_from_players = int(sum(results))
         finally:
             self._end_league_task(ctx)
 
@@ -479,7 +492,7 @@ class RolesManageCog(RolesBaseCog):
             "Usage: -lannounce <channel> - numeric ID, #channel-picker, mention, or name."
         ),
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def lannounce(self, ctx: commands.Context, *, channel: discord.TextChannel) -> None:
         prior = get_league_announce_channel_ids(ctx.guild.id)
         if channel.id in prior:
@@ -517,7 +530,7 @@ class RolesManageCog(RolesBaseCog):
             "Usage: same channel formats as `-lannounce`."
         ),
     )
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def lrannounce(self, ctx: commands.Context, *, channel: discord.TextChannel) -> None:
         removed = remove_league_announce_channel_id(ctx.guild.id, channel.id)
         if not removed:

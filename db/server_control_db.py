@@ -212,6 +212,25 @@ def set_meta(key: str, value: str) -> None:
 # Activation state helpers (/start, /shutdown)
 # ---------------------------------------------------------------------------
 
+def get_server_state(guild_id: int) -> dict | None:
+    """Return the server_state row for guild_id as a dict, or None if no row exists."""
+    gid = int(guild_id)
+    with server_control_connection() as (_conn, cursor):
+        cursor.execute(
+            "SELECT guild_id, is_active, updated_at, updated_by FROM server_state WHERE guild_id=?",
+            (gid,),
+        )
+        row = cursor.fetchone()
+    if row is None:
+        return None
+    return {
+        "guild_id": int(row[0]),
+        "is_active": bool(row[1]),
+        "updated_at": int(row[2]),
+        "updated_by": int(row[3]) if row[3] is not None else None,
+    }
+
+
 def is_server_active(guild_id: int) -> bool:
     """Return True if guild_id is active; PRIVATE_GUILD_ID is always active."""
     gid = int(guild_id)

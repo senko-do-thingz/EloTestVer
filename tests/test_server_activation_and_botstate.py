@@ -349,3 +349,43 @@ def test_round3_leaderboard_view_init_and_seasonal_views_modal_shutdown_gate(iso
         assert all(s["embed"].title == "Bot Is Shut Down" for s in sent)
 
     run(_check_views())
+
+
+def test_round6_prefix_help_in_dm_and_botstate_edge_cases(isolated_env):
+    """Low #10 & #11 regressions: -help works in DM; -botstate handles uncached me and inactive Primary fallback."""
+    help_cog = HelpCog(bot=SimpleNamespace())
+    sent_dm = []
+
+    async def _dm_send(*args, **kwargs):
+        sent_dm.append(kwargs)
+
+    dm_ctx = SimpleNamespace(guild=None, author=SimpleNamespace(id=1), send=_dm_send)
+    run(help_cog._help_impl(dm_ctx))
+    assert len(sent_dm) == 1
+    assert "Help" in sent_dm[0]["embed"].title
+
+    # -botstate when guild.me is None reports Unknown (not "All required permissions granted")
+    scdb.create_group(100, "Alpha", 9000)
+    scdb.link_guild_to_group(200, 100)
+    scdb.set_server_active(100, False)  # Primary is shut down!
+    scdb.set_server_active(200, True)
+    scdb.add_local_announce_channel_id(100, 7777)
+
+    sec_guild = SimpleNamespace(
+        id=200,
+        name="Linked",
+        roles=[],
+        me=None,
+        get_channel=lambda _cid: None,
+    )
+    prim_guild = SimpleNamespace(
+        id=100,
+        name="Primary",
+        roles=[],
+        get_channel=lambda _cid: None,
+    )
+    bot = SimpleNamespace(get_guild=lambda gid: {100: prim_guild, 200: sec_guild}.get(gid))
+    embed = ServerControlCog(bot).build_botstate_embed(sec_guild)
+    fields = {f.name: f.value for f in embed.fields}
+    assert "Unknown" in fields["Bot Permissions"]
+    assert "falls back to Primary" not in fields["League Announce Channel(s)"]

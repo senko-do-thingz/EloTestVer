@@ -580,3 +580,148 @@ def test_round4_startup_context_manager_initializes_bot_ready_for_background_loo
             await test_bot.remove_cog(cog.qualified_name)
 
     run(_smoke())
+
+
+def test_round6_reconcile_preserves_created_by_bot_flag_and_cleanup_deletes_role(sync_env):
+    """Critical #1 regression: reconcile must NEVER overwrite created_by_bot=1 -> 0."""
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, True)
+
+    p_gold = _FakeRole(1001, "Gold")
+    p_plat = _FakeRole(1002, "Platinum")
+    sec_existing_gold = _FakeRole(2001, "Gold")
+    sec_member = _FakeMember(10, "Alice", roles=[])
+
+    primary_guild = _FakeGuild(primary_id, "Primary", roles=[p_gold, p_plat])
+    sec_guild = _FakeGuild(
+        sec_id, "Secondary", roles=[sec_existing_gold], members=[sec_member]
+    )
+    set_leagues(
+        primary_id,
+        [
+            ("Gold", None, 599, "l", "n", 1001, 1),
+            ("Platinum", 600, None, "n", "h", 1002, 1),
+        ],
+    )
+    bot = SimpleNamespace(
+        get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid)
+    )
+
+    # Initial provisioning: Gold reused (created_by_bot=False), Platinum created (created_by_bot=True)
+    run(provision_secondary_league_roles(bot, primary_id, sec_guild, delay=0))
+    rows_before = {r["league_name"]: r for r in scdb.get_server_league_roles(sec_id)}
+    assert rows_before["Gold"]["created_by_bot"] is False
+    assert rows_before["Platinum"]["created_by_bot"] is True
+    created_plat_role = next(r for r in sec_guild.roles if r.name == "Platinum")
+
+    # Running reconcile_secondary_on_start (or -lapply / /start) MUST preserve created_by_bot=True
+    run(reconcile_secondary_on_start(bot, sec_guild, delay=0))
+    rows_after = {r["league_name"]: r for r in scdb.get_server_league_roles(sec_id)}
+    assert rows_after["Gold"]["created_by_bot"] is False
+    assert rows_after["Platinum"]["created_by_bot"] is True
+    assert rows_after["Platinum"]["role_id"] == created_plat_role.id
+
+    # Cleanup MUST delete bot-created Platinum role and NEVER delete pre-existing Gold role
+    run(cleanup_secondary_league_roles(bot, sec_guild, delay=0))
+    assert created_plat_role.deleted is True
+    assert sec_existing_gold.deleted is False
+
+
+def test_round6_group_monthly_decay_announcements_respect_active_state(sync_env, tmp_path):
+    """High #3 regression: monthly decay posts to every active server's local -lannounce and skips shut-down servers."""
+    from utils.elo_decay import announce_decay_league_changes_for_group
+
+    primary_id, sec_active_id, sec_off_id = 100, 200, 300
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_active_id, primary_id)
+    scdb.link_guild_to_group(sec_off_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_active_id, True)
+    scdb.set_server_active(sec_off_id, False)
+
+    ch_p = _FakeAnnounceChannel(7001)
+    ch_s_on = _FakeAnnounceChannel(7002)
+    ch_s_off = _FakeAnnounceChannel(7003)
+    scdb.add_local_announce_channel_id(primary_id, 7001)
+    scdb.add_local_announce_channel_id(sec_active_id, 7002)
+    scdb.add_local_announce_channel_id(sec_off_id, 7003)
+
+    g_p = _FakeGuild(primary_id, "Primary", channels=[ch_p])
+    g_s_on = _FakeGuild(sec_active_id, "SecActive", channels=[ch_s_on])
+    g_s_off = _FakeGuild(sec_off_id, "SecOff", channels=[ch_s_off])
+    bot = SimpleNamespace(
+        get_guild=lambda gid: {
+            primary_id: g_p,
+            sec_active_id: g_s_on,
+            sec_off_id: g_s_off,
+        }.get(gid)
+    )
+
+    f1 = tmp_path / "decay1.txt"
+    f1.write_text("**Alice**: Gold -> Silver\n", encoding="utf-8")
+    run(announce_decay_league_changes_for_group(bot, primary_id, str(f1)))
+    assert len(ch_p.sent) == 1 and "Alice" in ch_p.sent[0]
+    assert len(ch_s_on.sent) == 1 and "Alice" in ch_s_on.sent[0]
+    assert len(ch_s_off.sent) == 0
+    assert not f1.exists()
+
+    # Now shut down Primary: shut-down Primary is skipped while active Secondary still receives summary
+    scdb.set_server_active(primary_id, False)
+    f2 = tmp_path / "decay2.txt"
+    f2.write_text("**Bob**: Platinum -> Gold\n", encoding="utf-8")
+    run(announce_decay_league_changes_for_group(bot, primary_id, str(f2)))
+    assert len(ch_p.sent) == 1  # No new message on shut-down Primary
+    assert len(ch_s_on.sent) == 2 and "Bob" in ch_s_on.sent[1]
+    assert len(ch_s_off.sent) == 0
+
+
+def test_round6_primary_reconciles_roles_on_start_after_shutdown(sync_env):
+    """High #4 regression: Primary /start reconciles league roles and strips stale roles after -c_reg."""
+    from cogs.server_control import ServerControlCog
+    from utils.league import reconcile_primary_on_start
+
+    primary_id = 100
+    scdb.set_server_active(primary_id, False)
+
+    r_silver = _FakeRole(1001, "Silver")
+    r_gold = _FakeRole(1002, "Gold")
+    alice = _FakeMember(10, "Alice", roles=[r_silver])
+    ghost = _FakeMember(20, "Ghost", roles=[r_gold])
+    r_silver.members = [alice]
+    r_gold.members = [ghost]
+
+    primary_guild = _FakeGuild(
+        primary_id, "Primary", roles=[r_silver, r_gold], members=[alice, ghost]
+    )
+    set_leagues(
+        primary_id,
+        [
+            ("Silver", None, 599, "l", "n", 1001, 1),
+            ("Gold", 600, None, "n", "h", 1002, 1),
+        ],
+    )
+    # Alice is now Gold (700 Elo); Ghost was cleared from players table (e.g. -c_reg)
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost) VALUES ('10', 'Alice', 700, 3, 0)"
+        )
+        conn.commit()
+
+    bot = SimpleNamespace(get_guild=lambda gid: primary_guild if gid == primary_id else None)
+    stats = run(reconcile_primary_on_start(bot, primary_guild, delay=0))
+    assert r_gold in alice.roles and r_silver not in alice.roles
+    assert r_gold not in ghost.roles
+    assert stats["stripped_stale"] == 1
+
+    # Also verify ServerControlCog._maybe_schedule_start_reconcile schedules for Primary
+    async def _check_schedule():
+        sc_cog = ServerControlCog(bot)
+        scheduled = await sc_cog._maybe_schedule_start_reconcile(primary_guild)
+        assert scheduled is True
+        from utils.league import cancel_secondary_sync_task
+        await cancel_secondary_sync_task(primary_id)
+
+    run(_check_schedule())

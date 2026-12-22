@@ -112,13 +112,22 @@ def list_all_db_paths() -> list[str]:
 
     paths: list[str] = []
     seen_abs: set[str] = set()
+    seen_canonical_ids: set[int] = set()
     if not os.path.isdir(DB_FOLDER):
         return paths
 
     def _maybe_add(candidate: str) -> None:
         gid = _extract_guild_id_from_db_path(candidate)
-        if gid is not None and is_linked_secondary(gid):
-            return
+        if gid is not None:
+            if is_linked_secondary(gid):
+                return
+            cid = _canonical_guild_id(gid)
+            if cid in seen_canonical_ids:
+                return
+            seen_canonical_ids.add(cid)
+            preferred = get_db_path(cid)
+            if os.path.isfile(preferred):
+                candidate = preferred
         abs_p = os.path.abspath(candidate)
         if abs_p not in seen_abs:
             seen_abs.add(abs_p)

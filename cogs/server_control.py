@@ -27,8 +27,17 @@ from db.server_control_db import (
     resolve_canonical_guild_id,
     set_server_active,
 )
-from utils.guards import is_admin, is_special_check_error, send_special_check_error
-from utils.league import get_league_announce_channel_ids, get_leagues
+from utils.guards import (
+    is_admin,
+    is_local_admin,
+    is_special_check_error,
+    send_special_check_error,
+)
+from utils.league import (
+    get_league_announce_channel_ids,
+    get_league_announce_channels,
+    get_leagues,
+)
 from utils.logger import bot_log
 
 logger = logging.getLogger(__name__)
@@ -87,15 +96,16 @@ class ServerControlCog(commands.Cog):
         ensure_server_state_row(guild.id, default_active=False)
 
     async def _maybe_schedule_start_reconcile(self, guild: discord.Guild) -> bool:
-        """Schedule role reconciliation when a linked secondary is re-activated.
-
-        Wired to utils.league.reconcile_secondary_on_start (implemented in Task 06).
-        """
-        if not is_linked_secondary(guild.id):
-            return False
+        """Schedule silent league-role reconciliation when a guild re-activates via /start."""
         import utils.league as _league_mod
 
-        reconcile_fn = getattr(_league_mod, "reconcile_secondary_on_start", None)
+        if is_linked_secondary(guild.id):
+            reconcile_fn = getattr(_league_mod, "reconcile_secondary_on_start", None)
+        elif db_exists(guild.id) and get_leagues(guild.id):
+            reconcile_fn = getattr(_league_mod, "reconcile_primary_on_start", None)
+        else:
+            return False
+
         if reconcile_fn is None:
             return False
 
@@ -123,7 +133,7 @@ class ServerControlCog(commands.Cog):
         with_app_command=True,
     )
     @app_commands.guild_only()
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def start(self, ctx: commands.Context) -> None:
         guild = ctx.guild
         if guild is None:
@@ -175,7 +185,7 @@ class ServerControlCog(commands.Cog):
         with_app_command=True,
     )
     @app_commands.guild_only()
-    @commands.check(is_admin)
+    @commands.check(is_local_admin)
     async def shutdown(self, ctx: commands.Context) -> None:
         guild = ctx.guild
         if guild is None:
@@ -325,8 +335,17 @@ class ServerControlCog(commands.Cog):
             if len(valid_announce) > 5:
                 announce_val += f" (+{len(valid_announce) - 5} more)"
         elif linked:
-            primary_announce_ids = get_league_announce_channel_ids(canonical_id)
-            if primary_announce_ids:
+            primary_guild = (
+                self.bot.get_guild(canonical_id)
+                if self.bot is not None and hasattr(self.bot, "get_guild")
+                else None
+            )
+            primary_fallback_ok = (
+                is_server_active(canonical_id)
+                and primary_guild is not None
+                and len(get_league_announce_channels(primary_guild)) > 0
+            )
+            if primary_fallback_ok:
                 announce_val = (
                     "Not set locally *(falls back to Primary's `-lannounce`)*"
                 )
@@ -372,18 +391,20 @@ class ServerControlCog(commands.Cog):
 
         # 8. Bot Permissions
         missing_perms: list[str] = []
-        if me is not None and getattr(me, "guild_permissions", None) is not None:
+        if me is None or getattr(me, "guild_permissions", None) is None:
+            perms_val = "Unknown (bot member not cached)"
+        else:
             perms = me.guild_permissions
             for attr, label in _REQUIRED_BOT_PERMS:
                 if not getattr(perms, attr, False):
                     missing_perms.append(label)
-        if missing_perms:
-            perms_val = "Missing: " + ", ".join(missing_perms)
-            required_missing.append(
-                "Grant bot permissions: " + ", ".join(missing_perms) + "."
-            )
-        else:
-            perms_val = "All required permissions granted"
+            if missing_perms:
+                perms_val = "Missing: " + ", ".join(missing_perms)
+                required_missing.append(
+                    "Grant bot permissions: " + ", ".join(missing_perms) + "."
+                )
+            else:
+                perms_val = "All required permissions granted"
 
         all_set = len(required_missing) == 0
         if all_set:

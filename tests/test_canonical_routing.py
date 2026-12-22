@@ -143,3 +143,22 @@ def test_local_announce_channels_isolated_and_no_zombie_resurrection(routed_env)
     add_league_announce_channel_id(linked_id, 8001)
     assert get_league_announce_channel_ids(primary_id) == [7002]
     assert get_league_announce_channel_ids(linked_id) == [8001]
+
+
+def test_round6_list_all_db_paths_deduplicates_by_canonical_id(tmp_path, monkeypatch):
+    """Low #12 regression: subfolder DB + stray flat <gid>.db must return only ONE path per canonical guild."""
+    monkeypatch.setattr(elo_db, "DB_FOLDER", str(tmp_path))
+    monkeypatch.setattr(elo_db, "_migrated_dbs", set())
+    monkeypatch.setattr(scdb, "_migrated_control_dbs", set())
+
+    gid = 444555666
+    sub = tmp_path / str(gid)
+    sub.mkdir()
+    sub_db = sub / f"{gid}.db"
+    flat_db = tmp_path / f"{gid}.db"
+    sub_db.write_bytes(b"")
+    flat_db.write_bytes(b"")
+
+    paths = elo_db.list_all_db_paths()
+    assert len(paths) == 1
+    assert os.path.abspath(paths[0]) == os.path.abspath(str(sub_db))

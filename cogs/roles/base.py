@@ -9,7 +9,11 @@ from discord.ext import commands
 
 from config import YES_EMOJI, NO_EMOJI
 from db.elo_db import db_connection
-from db.server_control_db import resolve_canonical_guild_id
+from db.server_control_db import (
+    get_server_league_roles,
+    get_server_state,
+    resolve_canonical_guild_id,
+)
 from utils import (
     get_league_announce_channel_ids,
     get_leagues,
@@ -53,14 +57,31 @@ class RolesBaseCog(commands.Cog):
     # League task helpers
     # ------------------------------------------------------------------
 
-    def _resolve_primary_guild(self, ctx: commands.Context) -> discord.Guild:
-        """Return the group's Primary guild when invoked from a linked secondary."""
+    def _resolve_primary_guild(self, ctx: commands.Context) -> discord.Guild | None:
+        """Return the group's Primary guild, or None if linked Primary is unreachable."""
         cid = resolve_canonical_guild_id(ctx.guild.id)
-        if cid != ctx.guild.id and self.bot is not None and hasattr(self.bot, "get_guild"):
-            primary = self.bot.get_guild(cid)
-            if primary is not None:
-                return primary
-        return ctx.guild
+        if cid == ctx.guild.id:
+            return ctx.guild
+        if self.bot is not None and hasattr(self.bot, "get_guild"):
+            return self.bot.get_guild(cid)
+        return None
+
+    def _is_guild_active_for_role_sync(self, guild_id: int) -> bool:
+        """Return False if guild_id is explicitly shut down in server_state."""
+        state = get_server_state(guild_id)
+        return True if state is None else bool(state["is_active"])
+
+    async def _send_primary_unavailable(self, ctx: commands.Context) -> None:
+        await ctx.send(
+            embed=discord.Embed(
+                title="Primary Server Unavailable",
+                description=(
+                    "Could not resolve the group's primary server right now. "
+                    "Please retry from the primary server."
+                ),
+                color=discord.Color.red(),
+            )
+        )
 
     def _league_task_key(self, ctx: commands.Context) -> tuple[int, int, int]:
         return (ctx.guild.id, ctx.channel.id, ctx.author.id)
@@ -388,11 +409,18 @@ class RolesBaseCog(commands.Cog):
         self,
         added: list[tuple[int, int]],
         removed: list[tuple[int, int]],
+        *,
+        role_id_to_label: dict[int, str] | None = None,
     ) -> str:
+        def _fmt_role(rid: int) -> str:
+            if role_id_to_label is not None and rid in role_id_to_label:
+                return role_id_to_label[rid]
+            return f"<@&{rid}>"
+
         lines_added: list[str] = []
         if added:
             for uid, rid in sorted(added, key=lambda x: (x[0], x[1])):
-                lines_added.append(f"<@{uid}> -> <@&{rid}>")
+                lines_added.append(f"<@{uid}> -> {_fmt_role(rid)}")
 
         lines_removed: list[str] = []
         if removed:
@@ -401,7 +429,7 @@ class RolesBaseCog(commands.Cog):
                 by_user.setdefault(uid, []).append(rid)
             for uid in sorted(by_user.keys()):
                 rids = sorted(set(by_user[uid]))
-                roles_part = " ".join(f"<@&{r}>" for r in rids)
+                roles_part = " ".join(_fmt_role(r) for r in rids)
                 lines_removed.append(f"<@{uid}>: {roles_part}")
 
         sec1 = "**Players who received a league role:**\n" + (
@@ -412,7 +440,7 @@ class RolesBaseCog(commands.Cog):
         )
         text = f"{sec1}\n\n{sec2}"
         if len(text) > 3500:
-            text = text[:3500] + "\n*(truncated…)*"
+            text = text[:3500] + "\n*(truncated...)*"
         return text
 
     def _count_registered_players_with_league_roles(
@@ -443,9 +471,16 @@ class RolesBaseCog(commands.Cog):
         guild: discord.Guild,
         *,
         mark_populated_leagues_discovered: bool = False,
+        display_guild: discord.Guild | None = None,
     ) -> tuple[int, int, list[str], str]:
-        updated, missing_from_db, added_log, removed_log = await sync_league_roles(guild)
         leagues = get_leagues(guild.id)
+        if self._is_guild_active_for_role_sync(guild.id):
+            updated, missing_from_db, added_log, removed_log = await sync_league_roles(
+                guild, silent=True
+            )
+        else:
+            updated, missing_from_db, added_log, removed_log = 0, [], [], []
+
         grouped = self._get_registered_players_grouped_by_target_league(guild, leagues)
         assigned_count = sum(len(user_ids) for user_ids in grouped.values())
 
@@ -470,7 +505,29 @@ class RolesBaseCog(commands.Cog):
                     )
                     conn.commit()
 
-        details = self._format_league_apply_delta(added_log, removed_log)
+        role_id_to_label: dict[int, str] | None = None
+        if display_guild is not None and display_guild.id != guild.id:
+            sec_roles_by_id = {r.id: r for r in getattr(display_guild, "roles", [])}
+            mapped = {
+                row["league_name"].casefold(): row["role_id"]
+                for row in get_server_league_roles(display_guild.id)
+            }
+            role_id_to_label = {}
+            for row in leagues:
+                lname, primary_rid = row[0], row[5]
+                if primary_rid is None:
+                    continue
+                local_rid = mapped.get(lname.casefold())
+                if local_rid is not None and local_rid in sec_roles_by_id:
+                    role_id_to_label[primary_rid] = f"<@&{local_rid}>"
+                else:
+                    role_id_to_label[primary_rid] = (
+                        f"**{discord.utils.escape_markdown(lname)}**"
+                    )
+
+        details = self._format_league_apply_delta(
+            added_log, removed_log, role_id_to_label=role_id_to_label
+        )
         return updated, assigned_count, missing_from_db, details
 
     def _parse_league_lines(
