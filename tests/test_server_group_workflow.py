@@ -532,3 +532,24 @@ def test_round7_group_join_rejects_mother_server(group_env):
     assert len(ctx.sent) == 1
     assert ctx.sent[0].kwargs["embed"].title == "Not Allowed on Mother Server"
     assert scdb.get_pending_request_for_pair(PRIVATE_GUILD_ID, 100) is None
+
+
+def test_round8_group_block_rejects_currently_linked_server(group_env):
+    """Low #5 regression: -group_block rejects blocking a server that is currently linked."""
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+
+    primary_guild = _make_guild(primary_id, "Primary")
+    sec_guild = _make_guild(sec_id, "Secondary")
+    bot = SimpleNamespace(
+        get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid),
+        user=None,
+    )
+    cog = ServerGroupsCog(bot)
+    ctx = _make_ctx(primary_guild, bot, user_id=1)
+
+    run(cog.group_block.callback(cog, ctx, sec_id))
+    assert len(ctx.sent) == 1
+    assert ctx.sent[0].kwargs["embed"].title == "Server Is Currently Linked"
+    assert scdb.is_guild_blocked(primary_id, sec_id) is False

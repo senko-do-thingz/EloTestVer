@@ -273,3 +273,39 @@ def test_round7_pending_primary_strip_roles_helpers(isolated_control_db):
     assert scdb.remove_pending_primary_strip_roles(100, [501]) == [502]
     scdb.clear_pending_primary_strip_roles(100)
     assert scdb.get_pending_primary_strip_roles(100) == []
+
+
+def test_round8_create_group_request_enforces_db_invariants_and_exports(isolated_control_db):
+    """Medium #4 & Low #8 regressions: create_group_request checks invariants inside BEGIN IMMEDIATE; db/__init__ exports helpers."""
+    import db
+
+    # Low #8: public helpers re-exported from db package
+    for attr in (
+        "get_server_state",
+        "get_pending_primary_strip_roles",
+        "add_pending_primary_strip_roles",
+        "remove_pending_primary_strip_roles",
+        "clear_pending_primary_strip_roles",
+    ):
+        assert hasattr(db, attr)
+
+    # Target group does not exist
+    with pytest.raises(ValueError, match="not a registered group primary"):
+        scdb.create_group_request(200, 999, 1)
+
+    scdb.create_group(100, "GroupA", 5000, now=1000)
+    scdb.create_group(300, "GroupB", 5001, now=1000)
+
+    # Requester is already a Primary (even with 0 linked members)
+    with pytest.raises(ValueError, match="owns a group"):
+        scdb.create_group_request(300, 100, 1, now=1005)
+
+    # Requester is already linked to a group
+    scdb.link_guild_to_group(200, 300, now=1010)
+    with pytest.raises(ValueError, match="already linked"):
+        scdb.create_group_request(200, 100, 1, now=1015)
+
+    # Requester is blocked by target Primary
+    scdb.block_guild(100, 400, now=1020)
+    with pytest.raises(ValueError, match="blocked"):
+        scdb.create_group_request(400, 100, 1, now=1025)

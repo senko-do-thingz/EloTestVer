@@ -20,6 +20,7 @@ from db.server_control_db import (
     is_linked_secondary,
     is_server_active,
     remove_local_announce_channel_id,
+    remove_pending_primary_strip_roles,
     resolve_canonical_guild_id,
     set_local_announce_channel_ids,
     set_meta,
@@ -850,10 +851,13 @@ async def reconcile_secondary_on_start(
     secondary_guild: discord.Guild,
     *,
     delay: float = 0.25,
+    require_active: bool = False,
 ) -> dict[str, int]:
     """Reconcile a linked secondary's league roles & members when re-activated via /start."""
     if not is_linked_secondary(secondary_guild.id):
         return {"removed": 0, "created": 0, "reused": 0, "failed": 0, "backfilled": 0}
+    if require_active and not is_server_active(secondary_guild.id):
+        return {"removed": 0, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
 
     primary_id = resolve_canonical_guild_id(secondary_guild.id)
     primary_leagues = get_leagues(primary_id)
@@ -869,7 +873,9 @@ async def reconcile_secondary_on_start(
 
     removed = 0
     for row in existing_mappings:
-        if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+        if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+            require_active and not is_server_active(secondary_guild.id)
+        ):
             return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
         lname_lower = row["league_name"].casefold()
         role = role_by_id.get(row["role_id"])
@@ -899,7 +905,9 @@ async def reconcile_secondary_on_start(
                     and (getattr(role, "colour", None) != p_colour or getattr(role, "hoist", None) != p_hoist)
                     and hasattr(role, "edit")
                 ):
-                    if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+                    if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+                        require_active and not is_server_active(secondary_guild.id)
+                    ):
                         return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
                     try:
                         await role.edit(
@@ -910,7 +918,9 @@ async def reconcile_secondary_on_start(
                     except Exception:
                         pass
 
-    if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+    if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+        require_active and not is_server_active(secondary_guild.id)
+    ):
         return {"removed": removed, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
 
     stats = await provision_secondary_league_roles(
@@ -918,7 +928,9 @@ async def reconcile_secondary_on_start(
     )
     stats["removed"] = removed
 
-    if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+    if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+        require_active and not is_server_active(secondary_guild.id)
+    ):
         stats["stripped_stale"] = 0
         return stats
 
@@ -944,7 +956,9 @@ async def reconcile_secondary_on_start(
     if can_manage:
         fresh_role_by_id = {r.id: r for r in secondary_guild.roles}
         for row in get_server_league_roles(secondary_guild.id):
-            if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+            if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+                require_active and not is_server_active(secondary_guild.id)
+            ):
                 break
             role = fresh_role_by_id.get(row["role_id"])
             if role is None:
@@ -952,7 +966,9 @@ async def reconcile_secondary_on_start(
             if bot_top_role is not None and role >= bot_top_role:
                 continue
             for member in list(getattr(role, "members", []) or []):
-                if resolve_canonical_guild_id(secondary_guild.id) != primary_id:
+                if resolve_canonical_guild_id(secondary_guild.id) != primary_id or (
+                    require_active and not is_server_active(secondary_guild.id)
+                ):
                     break
                 if member.id in active_player_ids:
                     continue
@@ -980,9 +996,12 @@ async def reconcile_primary_on_start(
     guild: discord.Guild,
     *,
     delay: float = 0.25,
+    require_active: bool = False,
 ) -> dict[str, int]:
     """Silently reconcile league roles when a Primary/standalone server re-activates via /start."""
     if is_linked_secondary(guild.id):
+        return {"synced": 0, "stripped_stale": 0}
+    if require_active and not is_server_active(guild.id):
         return {"synced": 0, "stripped_stale": 0}
 
     has_db = db_exists(guild.id)
@@ -999,6 +1018,9 @@ async def reconcile_primary_on_start(
             raise
         except Exception:
             logger.exception("Silent role sync failed on /start for guild %s", guild.id)
+
+    if require_active and not is_server_active(guild.id):
+        return {"synced": synced, "stripped_stale": 0}
 
     active_player_ids: set[int] = set()
     if has_db:
@@ -1022,12 +1044,16 @@ async def reconcile_primary_on_start(
 
         # 1. Strip active league roles from members who are no longer active registered players
         for rid in league_role_ids:
+            if require_active and not is_server_active(guild.id):
+                break
             role = role_by_id.get(rid)
             if role is None:
                 continue
             if bot_top_role is not None and role >= bot_top_role:
                 continue
             for member in list(getattr(role, "members", []) or []):
+                if require_active and not is_server_active(guild.id):
+                    break
                 if member.id in active_player_ids:
                     continue
                 try:
@@ -1045,14 +1071,28 @@ async def reconcile_primary_on_start(
                         role.id, member.id, guild.id,
                     )
 
-        # 2. Strip roles removed by -lclear / -ladd / -ledit Mode 2 while Primary was shut down
+        # 2. Strip roles removed by -lclear / -ladd / -ledit Mode 2 while Primary was shut down.
+        # Only remove role IDs from the persistent queue once completely stripped (or gone / re-active),
+        # so hierarchy-blocked, API-failed, or concurrently queued roles are never silently lost.
+        resolved_strip_ids: set[int] = set(pending_strip_ids & league_role_ids)
         for rid in sorted(pending_strip_ids - league_role_ids):
+            if require_active and not is_server_active(guild.id):
+                break
             role = role_by_id.get(rid)
             if role is None:
+                resolved_strip_ids.add(rid)
                 continue
             if bot_top_role is not None and role >= bot_top_role:
+                logger.warning(
+                    "Deferring strip of cleared role %s (%s) in guild %s: above bot top role",
+                    role.name, role.id, guild.id,
+                )
                 continue
+            role_failed = False
             for member in list(getattr(role, "members", []) or []):
+                if require_active and not is_server_active(guild.id):
+                    role_failed = True
+                    break
                 try:
                     await member.remove_roles(
                         role, reason="EloBot deferred league clear on /start"
@@ -1063,13 +1103,16 @@ async def reconcile_primary_on_start(
                 except asyncio.CancelledError:
                     raise
                 except Exception:
+                    role_failed = True
                     logger.exception(
                         "Failed to strip deferred cleared role %s from member %s in guild %s",
                         role.id, member.id, guild.id,
                     )
+            if not role_failed:
+                resolved_strip_ids.add(rid)
 
-        if pending_strip_ids:
-            clear_pending_primary_strip_roles(guild.id)
+        if resolved_strip_ids:
+            remove_pending_primary_strip_roles(guild.id, resolved_strip_ids)
 
     return {"synced": synced, "stripped_stale": stripped_stale}
 

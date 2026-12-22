@@ -808,3 +808,54 @@ def test_round7_lclear_on_shutdown_primary_strips_orphaned_roles_on_start(sync_e
         assert sec_id not in _secondary_sync_tasks
 
     run(_verify_cancel_inactive())
+
+
+def test_round8_reconcile_primary_preserves_blocked_and_failed_strip_roles(sync_env):
+    """Medium #2 & #3 regressions: hierarchy-blocked / API-failed strip roles stay queued; require_active stops when shut down."""
+    from utils.league import reconcile_primary_on_start
+
+    primary_id = 100
+    scdb.set_server_active(primary_id, True)
+
+    # Role 1001 (position 2) < bot_top (5): succeeds
+    # Role 1002 (position 8) >= bot_top (5): hierarchy-blocked -> MUST stay queued
+    # Role 1003 (position 3) < bot_top (5): member.remove_roles raises -> MUST stay queued
+    # Role 1004 (deleted from Discord): resolved and removed from queue
+    r_ok = _FakeRole(1001, "Bronze", position=2)
+    r_high = _FakeRole(1002, "Mythic", position=8)
+    r_err = _FakeRole(1003, "Broken", position=3)
+    bot_top = _FakeRole(9999, "EloBot", position=5)
+
+    alice = _FakeMember(10, "Alice", [r_ok, r_high])
+    bob = _FakeMember(20, "Bob", [r_err])
+    r_ok.members.append(alice)
+    r_high.members.append(alice)
+    r_err.members.append(bob)
+
+    async def _failing_remove(*_roles, **_kw):
+        raise RuntimeError("transient Discord API error")
+
+    bob.remove_roles = _failing_remove
+    primary_guild = _FakeGuild(
+        primary_id, "Primary", roles=[r_ok, r_high, r_err, bot_top], members=[alice, bob]
+    )
+    primary_guild.me.top_role = bot_top
+    bot = SimpleNamespace(get_guild=lambda gid: primary_guild if gid == primary_id else None)
+
+    scdb.add_pending_primary_strip_roles(primary_id, [1001, 1002, 1003, 1004])
+
+    stats = run(reconcile_primary_on_start(bot, primary_guild, delay=0, require_active=True))
+    assert stats["stripped_stale"] == 1
+    assert r_ok not in alice.roles
+    assert r_high in alice.roles
+    assert r_err in bob.roles
+    # Only 1001 and 1004 were resolved; 1002 and 1003 remain queued for retry!
+    assert scdb.get_pending_primary_strip_roles(primary_id) == [1002, 1003]
+
+    # When shut down, require_active=True aborts without touching roles or queue
+    scdb.set_server_active(primary_id, False)
+    r_high.position = 1  # now strippable, but server is shut down
+    stats_inactive = run(reconcile_primary_on_start(bot, primary_guild, delay=0, require_active=True))
+    assert stats_inactive["stripped_stale"] == 0
+    assert r_high in alice.roles
+    assert scdb.get_pending_primary_strip_roles(primary_id) == [1002, 1003]

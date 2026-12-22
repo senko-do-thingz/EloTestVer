@@ -36,24 +36,70 @@ class ReportingCog(commands.Cog):
         self.bot = bot
         # Bug fix #2: keyed by guild_id so locks are per-guild, not global
         self.pending_report_players: dict[int, set[int]] = {}
+        # Maps (physical_guild_id, player_id) -> canonical_id locked under, so
+        # mid-report link/unlink changes never strand players in an orphaned bucket.
+        self._pending_report_lock_cids: dict[tuple[int, int], int] = {}
 
     # ------------------------------------------------------------------
     # Pending-report lock
     # ------------------------------------------------------------------
 
-    def _acquire_pending_report_lock(self, guild_id: int, player_ids: set[int]) -> bool:
-        cid = resolve_canonical_guild_id(guild_id)
+    def _acquire_pending_report_lock(
+        self,
+        guild_id: int,
+        player_ids: set[int],
+        *,
+        canonical_id: int | None = None,
+    ) -> bool:
+        cid = (
+            int(canonical_id)
+            if canonical_id is not None
+            else resolve_canonical_guild_id(guild_id)
+        )
         guild_set = self.pending_report_players.setdefault(cid, set())
         if any(pid in guild_set for pid in player_ids):
             return False
         guild_set.update(player_ids)
+        gid = int(guild_id)
+        for pid in player_ids:
+            self._pending_report_lock_cids[(gid, int(pid))] = cid
         return True
 
-    def _release_pending_report_lock(self, guild_id: int, player_ids: set[int]) -> None:
-        cid = resolve_canonical_guild_id(guild_id)
-        guild_set = self.pending_report_players.get(cid)
-        if guild_set:
-            guild_set.difference_update(player_ids)
+    def _release_pending_report_lock(
+        self,
+        guild_id: int,
+        player_ids: set[int],
+        *,
+        canonical_id: int | None = None,
+    ) -> None:
+        gid = int(guild_id)
+        if canonical_id is not None:
+            cid = int(canonical_id)
+            guild_set = self.pending_report_players.get(cid)
+            if guild_set:
+                guild_set.difference_update(player_ids)
+                if not guild_set:
+                    self.pending_report_players.pop(cid, None)
+            for pid in player_ids:
+                key = (gid, int(pid))
+                if self._pending_report_lock_cids.get(key) == cid:
+                    self._pending_report_lock_cids.pop(key, None)
+            return
+
+        fallback_cid: int | None = None
+        for pid in player_ids:
+            recorded = self._pending_report_lock_cids.pop((gid, int(pid)), None)
+            if recorded is None:
+                if fallback_cid is None:
+                    fallback_cid = resolve_canonical_guild_id(gid)
+                target_cid = fallback_cid
+            else:
+                target_cid = recorded
+            guild_set = self.pending_report_players.get(target_cid)
+            if guild_set:
+                guild_set.discard(pid)
+                if not guild_set:
+                    self.pending_report_players.pop(target_cid, None)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -208,7 +254,10 @@ class ReportingCog(commands.Cog):
 
         lock_player_ids = {winner.id, loser.id}
         guild_id = ctx.guild.id
-        if not self._acquire_pending_report_lock(guild_id, lock_player_ids):
+        locked_cid = resolve_canonical_guild_id(guild_id)
+        if not self._acquire_pending_report_lock(
+            guild_id, lock_player_ids, canonical_id=locked_cid
+        ):
             await ctx.send(embed=discord.Embed(
                 title="Match Report Error",
                 description=(
@@ -336,6 +385,18 @@ class ReportingCog(commands.Cog):
                 return
 
             if not confirmed:
+                return
+
+            if resolve_canonical_guild_id(guild_id) != locked_cid:
+                await self._remove_bot_reactions(message)
+                await message.edit(embed=discord.Embed(
+                    title="Match Report Aborted",
+                    description=(
+                        "This server's group membership changed while the report was pending.\n"
+                        "No Elo changes were applied. Please re-submit the match report."
+                    ),
+                    color=discord.Color.red(),
+                ))
                 return
 
             # --- Bug #1 fix: re-read Elo fresh at commit time ---
@@ -493,7 +554,9 @@ class ReportingCog(commands.Cog):
             ))
         finally:
             if lock_acquired:
-                self._release_pending_report_lock(guild_id, lock_player_ids)
+                self._release_pending_report_lock(
+                    guild_id, lock_player_ids, canonical_id=locked_cid
+                )
 
     # ------------------------------------------------------------------
     # Admin report (ad_rp) implementation
@@ -561,7 +624,10 @@ class ReportingCog(commands.Cog):
 
             lock_player_ids = {winner.id, loser.id}
             guild_id = ctx.guild.id
-            if not self._acquire_pending_report_lock(guild_id, lock_player_ids):
+            locked_cid = resolve_canonical_guild_id(guild_id)
+            if not self._acquire_pending_report_lock(
+                guild_id, lock_player_ids, canonical_id=locked_cid
+            ):
                 await ctx.send(embed=discord.Embed(
                     title="Match Report Error",
                     description=(
@@ -646,6 +712,17 @@ class ReportingCog(commands.Cog):
                             "No Elo changes were applied.\n"
                             f"**{winner_name}**: {winner_elo}\n"
                             f"**{loser_name}**: {loser_elo}"
+                        ),
+                        color=discord.Color.red(),
+                    ))
+                    return
+                if resolve_canonical_guild_id(guild_id) != locked_cid:
+                    await self._remove_bot_reactions(message)
+                    await message.edit(embed=discord.Embed(
+                        title="Match Report Aborted",
+                        description=(
+                            "This server's group membership changed while the report was pending.\n"
+                            "No Elo changes were applied. Please re-submit the match report."
                         ),
                         color=discord.Color.red(),
                     ))
@@ -781,7 +858,9 @@ class ReportingCog(commands.Cog):
             ))
         finally:
             if lock_acquired:
-                self._release_pending_report_lock(guild_id, lock_player_ids)
+                self._release_pending_report_lock(
+                    guild_id, lock_player_ids, canonical_id=locked_cid
+                )
 
     # ------------------------------------------------------------------
     # Commands

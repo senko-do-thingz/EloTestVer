@@ -6,6 +6,7 @@ import discord
 from discord.ext import commands
 
 from db.elo_db import db_connection
+from db.server_control_db import resolve_canonical_guild_id
 from utils import (
     get_leagues,
     get_leagues_for_guild,
@@ -378,11 +379,19 @@ class RolesEditCog(RolesBaseCog):
             )
         )
 
+        def _still_linked() -> bool:
+            return (
+                ctx.guild.id == primary_guild.id
+                or resolve_canonical_guild_id(ctx.guild.id) == primary_guild.id
+            )
+
         def _update_pair(
             name_a, min_a, max_a, min_kind_a, max_kind_a,
             name_b, min_b, max_b, min_kind_b, max_kind_b,
-        ) -> None:
-            with db_connection(ctx.guild.id) as (conn, cursor):
+        ) -> bool:
+            if not _still_linked():
+                return False
+            with db_connection(primary_guild.id) as (conn, cursor):
                 cursor.execute(
                     "UPDATE leagues SET min_elo=?, max_elo=?, min_kind=?, max_kind=? WHERE name=?",
                     (min_a, max_a, min_kind_a, max_kind_a, name_a),
@@ -392,6 +401,7 @@ class RolesEditCog(RolesBaseCog):
                     (min_b, max_b, min_kind_b, max_kind_b, name_b),
                 )
                 conn.commit()
+            return True
 
         # Case 1: lowest league - edit its max_elo
         if sel_i == 0:
@@ -437,10 +447,19 @@ class RolesEditCog(RolesBaseCog):
                 self._end_league_task(ctx)
                 return
 
-            _update_pair(
+            if not _update_pair(
                 sel_name, sel_min, int(new_max), sel_min_kind, "n",
                 n_name, n_new_min, n_new_max, "n", n_max_kind,
-            )
+            ):
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Edit Aborted",
+                        description="This server is no longer linked to the group primary. No changes were applied.",
+                        color=discord.Color.red(),
+                    )
+                )
+                self._end_league_task(ctx)
+                return
             await ctx.send(
                 embed=discord.Embed(
                     title="Boundary Applied",
@@ -496,10 +515,19 @@ class RolesEditCog(RolesBaseCog):
                 self._end_league_task(ctx)
                 return
 
-            _update_pair(
+            if not _update_pair(
                 p_name, p_min, p_new_max, p_min_kind, "n",
                 sel_name, sel_new_min, sel_max, "n", sel_max_kind,
-            )
+            ):
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Edit Aborted",
+                        description="This server is no longer linked to the group primary. No changes were applied.",
+                        color=discord.Color.red(),
+                    )
+                )
+                self._end_league_task(ctx)
+                return
             await ctx.send(
                 embed=discord.Embed(
                     title="Boundary Applied",
@@ -527,7 +555,7 @@ class RolesEditCog(RolesBaseCog):
                 return
 
         # Final safety overlap check
-        updated_leagues = get_leagues(ctx.guild.id)
+        updated_leagues = get_leagues(primary_guild.id)
         updated_sorted = sorted(
             updated_leagues,
             key=lambda r: (
@@ -656,10 +684,18 @@ class RolesEditCog(RolesBaseCog):
                 )
                 return False
 
-            _update_pair(
+            if not _update_pair(
                 p_name, p_min, p_new_max, p_min_kind, "n",
                 sel_name, sel_new_min, sel_max, "n", sel_max_kind,
-            )
+            ):
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Edit Aborted",
+                        description="This server is no longer linked to the group primary. No changes were applied.",
+                        color=discord.Color.red(),
+                    )
+                )
+                return False
             await ctx.send(
                 embed=discord.Embed(
                     title="Boundary Applied",
@@ -716,10 +752,18 @@ class RolesEditCog(RolesBaseCog):
                 )
                 return False
 
-            _update_pair(
+            if not _update_pair(
                 sel_name, sel_min, sel_new_max, "n", "n",
                 n_name, n_new_min, n_max, "n", n_max_kind,
-            )
+            ):
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Edit Aborted",
+                        description="This server is no longer linked to the group primary. No changes were applied.",
+                        color=discord.Color.red(),
+                    )
+                )
+                return False
             await ctx.send(
                 embed=discord.Embed(
                     title="Boundary Applied",
@@ -799,14 +843,21 @@ class RolesEditCog(RolesBaseCog):
                 )
                 return False
 
-            _update_pair(
+            if not _update_pair(
                 p_name, p_min, p_new_max, p_min_kind, "n",
                 sel_name, sel_new_min, sel_new_max, "n", "n",
-            )
-            _update_pair(
+            ) or not _update_pair(
                 sel_name, sel_new_min, sel_new_max, "n", "n",
                 n_name, n_new_min, n_max, "n", n_max_kind,
-            )
+            ):
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Edit Aborted",
+                        description="This server is no longer linked to the group primary. No changes were applied.",
+                        color=discord.Color.red(),
+                    )
+                )
+                return False
             await ctx.send(
                 embed=discord.Embed(
                     title="Boundary Applied",

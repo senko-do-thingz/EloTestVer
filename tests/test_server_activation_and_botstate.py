@@ -404,3 +404,36 @@ def test_round7_shutdown_rejected_on_mother_server(isolated_env):
     assert ctx.sent[0][1]["embed"].title == "Cannot Shut Down Mother Server"
     assert scdb.get_server_state(PRIVATE_GUILD_ID) is None
     assert scdb.is_server_active(PRIVATE_GUILD_ID) is True
+
+
+def test_round8_shutdown_cancels_inflight_start_reconcile_task(isolated_env):
+    """Medium #3 regression: /shutdown immediately cancels an in-flight /start reconcile task."""
+    from utils.league import _secondary_sync_tasks, register_secondary_sync_task
+
+    gid = 555001
+    scdb.set_server_active(gid, True)
+    guild = _make_guild(gid, "Active Server")
+    ctx = _make_ctx(guild, is_manager=True, cmd_name="shutdown")
+    cog = ServerControlCog(SimpleNamespace(get_guild=lambda _id: guild, get_channel=lambda _cid: None))
+
+    async def _run_case():
+        cancelled = False
+
+        async def _slow_reconcile():
+            nonlocal cancelled
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        register_secondary_sync_task(gid, _slow_reconcile())
+        await asyncio.sleep(0)
+        assert gid in _secondary_sync_tasks
+
+        await cog.shutdown.callback(cog, ctx)
+        assert cancelled is True
+        assert gid not in _secondary_sync_tasks
+        assert scdb.is_server_active(gid) is False
+
+    run(_run_case())

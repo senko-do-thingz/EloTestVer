@@ -601,3 +601,58 @@ def test_round6_polish_ledit_secondary_mentions_and_private_guild_role_sync(
     assert len(selected_embeds) == 1
     assert "<@&6002>" in selected_embeds[0].description
     assert "<@&5002>" not in selected_embeds[0].description
+
+
+def test_round8_ledit_mode1_aborts_if_secondary_unlinked_mid_prompt(group_perm_env, monkeypatch):
+    """Low #7 regression: -ledit Mode 1 writes to primary_guild.id and aborts cleanly if unlinked mid-edit."""
+    primary_id, linked_id, _ = group_perm_env
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(linked_id, True)
+
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.executemany(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("Silver", None, 599, "l", "n", 5001, 1),
+                ("Gold", 600, None, "n", "h", 5002, 1),
+            ],
+        )
+        conn.commit()
+
+    primary_guild = SimpleNamespace(id=primary_id, name="Primary HQ", roles=[])
+    ctx = _ctx(linked_id, is_manager=False, primary_manager=True)
+    ctx.channel = SimpleNamespace(id=500)
+    ctx.guild.roles = []
+    bot = SimpleNamespace(
+        get_guild=lambda gid: {primary_id: primary_guild, linked_id: ctx.guild}.get(gid)
+    )
+    ctx.bot = bot
+
+    cog = RolesEditCog(bot)
+    step = {"n": 0}
+
+    async def _ask_then_unlink(*_a, **_kw):
+        step["n"] += 1
+        if step["n"] == 1:
+            return 1  # select lowest league (Silver)
+        # Unlink secondary before replying with new max_elo
+        scdb.unlink_guild_from_group(linked_id)
+        return 620
+
+    monkeypatch.setattr(cog, "_ask_reply_number", _ask_then_unlink)
+    cancel_ev = cog._try_begin_league_task(ctx)
+    leagues = [
+        ("Silver", None, 599, "l", "n", 5001, 1),
+        ("Gold", 600, None, "n", "h", 5002, 1),
+    ]
+    run(cog._ledit_one(ctx, leagues, cancel_ev))
+
+    titles = [kwargs["embed"].title for _args, kwargs in ctx.sent if "embed" in kwargs]
+    assert "Edit Aborted" in titles
+    assert "League Updated" not in titles
+    # Primary DB untouched and no phantom DB created for secondary
+    assert not elo_db.db_exists(linked_id)
+    with elo_db.db_connection(primary_id) as (_conn, cursor):
+        cursor.execute("SELECT name, max_elo FROM leagues WHERE name='Silver'")
+        assert cursor.fetchone() == ("Silver", 599)

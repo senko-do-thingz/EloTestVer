@@ -651,6 +651,32 @@ def create_group_request(
     expires_at = ts + int(ttl_seconds)
 
     with server_control_connection(immediate=True) as (conn, cursor):
+        # Enforce star-topology, group existence, and blocklist invariants atomically
+        cursor.execute("SELECT 1 FROM server_groups WHERE primary_guild_id=?", (pri_gid,))
+        if cursor.fetchone() is None:
+            raise ValueError("Target server is not a registered group primary.")
+
+        cursor.execute("SELECT 1 FROM server_group_members WHERE linked_guild_id=?", (pri_gid,))
+        if cursor.fetchone() is not None:
+            raise ValueError("Target primary server is itself a linked secondary.")
+
+        cursor.execute("SELECT 1 FROM server_groups WHERE primary_guild_id=?", (req_gid,))
+        if cursor.fetchone() is not None:
+            raise ValueError(
+                "A server that owns a group cannot join another group. Disband its group first."
+            )
+
+        cursor.execute("SELECT 1 FROM server_group_members WHERE linked_guild_id=?", (req_gid,))
+        if cursor.fetchone() is not None:
+            raise ValueError("This server is already linked to a group.")
+
+        cursor.execute(
+            "SELECT 1 FROM server_group_blocks WHERE primary_guild_id=? AND blocked_guild_id=?",
+            (pri_gid, req_gid),
+        )
+        if cursor.fetchone() is not None:
+            raise ValueError("This server is blocked from requesting to join this group.")
+
         # Expire any already-stale pending request for this pair before inserting
         cursor.execute(
             """

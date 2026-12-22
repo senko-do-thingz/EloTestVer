@@ -162,3 +162,81 @@ def test_round6_list_all_db_paths_deduplicates_by_canonical_id(tmp_path, monkeyp
     paths = elo_db.list_all_db_paths()
     assert len(paths) == 1
     assert os.path.abspath(paths[0]) == os.path.abspath(str(sub_db))
+
+
+def test_round8_pending_report_lock_releases_after_mid_report_unlink_or_link(routed_env):
+    """High #1 regression: unlinking or linking mid-report must never strand pending_report_players lock."""
+    primary_id, linked_id = 1001, 2002
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(linked_id, primary_id)
+
+    rcog = ReportingCog(bot=None)
+
+    # 1. Acquire on linked secondary (locks under primary_id), then unlink before releasing
+    assert rcog._acquire_pending_report_lock(linked_id, {10, 20}) is True
+    assert 10 in rcog.pending_report_players.get(primary_id, set())
+    scdb.unlink_guild_from_group(linked_id)
+    rcog._release_pending_report_lock(linked_id, {10, 20})
+    assert primary_id not in rcog.pending_report_players
+    assert rcog._acquire_pending_report_lock(primary_id, {10, 20}) is True
+    rcog._release_pending_report_lock(primary_id, {10, 20})
+
+    # 2. Symmetric case: acquire while standalone (locks under linked_id), then link into primary_id
+    locked_cid = scdb.resolve_canonical_guild_id(linked_id)
+    assert locked_cid == linked_id
+    assert rcog._acquire_pending_report_lock(linked_id, {30, 40}, canonical_id=locked_cid) is True
+    scdb.link_guild_to_group(linked_id, primary_id)
+    rcog._release_pending_report_lock(linked_id, {30, 40}, canonical_id=locked_cid)
+    assert linked_id not in rcog.pending_report_players
+    assert primary_id not in rcog.pending_report_players
+
+
+def test_round8_match_ids_uses_canonical_primary_id_when_nickname_unset(routed_env):
+    """Low #6 regression: -match_ids on Linked Secondary labels export with Primary ID when nickname is unset."""
+    import asyncio
+    from types import SimpleNamespace
+    from cogs.match_ids import MatchIdsCog
+    from db.match_history_db import add_match_history_row
+
+    primary_id, linked_id = 1001, 2002
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(linked_id, primary_id)
+
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute("INSERT INTO players (id, name, elo) VALUES ('10', 'Alice', 520)")
+        cursor.execute("INSERT INTO players (id, name, elo) VALUES ('20', 'Bob', 480)")
+        add_match_history_row(
+            cursor,
+            match_id=1,
+            player_id=10,
+            opponent_name="Bob",
+            wins=3,
+            losses=1,
+            elo_init=500,
+            elo_final=520,
+            season=1,
+            month=1,
+        )
+        conn.commit()
+
+    sent = []
+
+    async def _send(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    ctx = SimpleNamespace(
+        guild=SimpleNamespace(id=linked_id, name="Linked"),
+        author=SimpleNamespace(id=1, mention="<@1>"),
+        bot=SimpleNamespace(get_channel=lambda _cid: None),
+        send=_send,
+    )
+    cog = MatchIdsCog(ctx.bot)
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(cog.match_ids.callback(cog, ctx))
+    finally:
+        loop.close()
+
+    assert len(sent) == 1
+    uploaded = sent[0][1]["file"]
+    assert uploaded.filename == f"{primary_id}_match_ids.xlsx"

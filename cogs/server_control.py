@@ -113,7 +113,7 @@ class ServerControlCog(commands.Cog):
 
         async def _runner():
             try:
-                await reconcile_fn(self.bot, guild)
+                await reconcile_fn(self.bot, guild, require_active=True)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -211,6 +211,9 @@ class ServerControlCog(commands.Cog):
 
         was_active = is_server_active(guild.id)
         set_server_active(guild.id, False, updated_by=ctx.author.id)
+        import utils.league as _league_mod
+
+        await _league_mod.cancel_secondary_sync_task(guild.id)
 
         extra = "\n*(The bot was already shut down on this server.)*" if not was_active else ""
         await ctx.send(

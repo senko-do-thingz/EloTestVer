@@ -1235,6 +1235,18 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 )
             )
             return
+        if server_id in get_linked_guild_ids(ctx.guild.id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Server Is Currently Linked",
+                    description=(
+                        f"{self._guild_label(server_id)} is currently linked to this group. "
+                        f"Run `-group_kick {server_id}` first before blocking it."
+                    ),
+                    color=discord.Color.red(),
+                )
+            )
+            return
         try:
             auto_denied = block_guild(
                 ctx.guild.id, server_id, handled_by=ctx.author.id
