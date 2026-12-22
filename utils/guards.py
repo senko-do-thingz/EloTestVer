@@ -174,10 +174,15 @@ def is_local_admin(ctx) -> bool:
     Used for local physical-server controls (/start, /shutdown, -counting,
     -lannounce, -lrannounce, and group lifecycle commands) so a Primary server
     manager cannot mutate a linked Foreign server's local settings.
+    Always returns False in DMs (ctx.guild is None).
     """
+    if hasattr(ctx, "guild") and ctx.guild is None:
+        return False
     author = getattr(ctx, "author", None)
     if _has_local_manager_role(author):
         return True
+    if getattr(ctx, "guild", None) is None:
+        return False
     user_id = getattr(author, "id", None)
     return has_mother_manager_role(getattr(ctx, "bot", None), user_id)
 

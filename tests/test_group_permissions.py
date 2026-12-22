@@ -433,6 +433,35 @@ def test_round6_ledit_middle_invalid_boundary_aborts_without_propagate(group_per
     assert "League Updated" not in titles
 
 
+def test_round7_dm_context_returns_false_even_for_mother_manager(group_perm_env):
+    """High #2 regression: is_local_admin / is_admin / is_primary_admin must return False in DMs."""
+    mother_ctx_dm = _ctx(100, is_manager=False, primary_manager=False, mother_manager=True)
+    mother_ctx_dm.guild = None
+
+    assert is_local_admin(mother_ctx_dm) is False
+    assert is_admin(mother_ctx_dm) is False
+    assert is_primary_admin(mother_ctx_dm) is False
+
+
+def test_round7_lannounce_rejects_foreign_guild_channel_and_lhelp_is_public(group_perm_env):
+    """Low #6 & #9 regressions: -lannounce rejects foreign channel; lhelp registry entry is public."""
+    from utils.command_registry import lookup_command_help
+
+    cog = RolesManageCog(SimpleNamespace())
+    ctx = _ctx(200, is_manager=True)
+    foreign_ch = SimpleNamespace(id=8888, guild=SimpleNamespace(id=100), mention="<#8888>")
+
+    run(cog.lannounce.callback(cog, ctx, channel=foreign_ch))
+    assert len(ctx.sent) == 1
+    assert ctx.sent[0][1]["embed"].title == "Invalid Channel"
+    assert scdb.get_local_announce_channel_ids(200) == []
+
+    entry = lookup_command_help("lhelp")
+    assert entry is not None
+    assert entry.admin is False
+    assert entry.permission == "Everyone"
+
+
 def test_primary_only_and_allowed_command_decorations(group_perm_env):
     bot = SimpleNamespace()
     primary_only_prefix_cmds = [

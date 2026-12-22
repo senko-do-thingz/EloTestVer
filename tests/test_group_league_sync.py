@@ -725,3 +725,86 @@ def test_round6_primary_reconciles_roles_on_start_after_shutdown(sync_env):
         await cancel_secondary_sync_task(primary_id)
 
     run(_check_schedule())
+
+
+def test_round7_lclear_on_shutdown_primary_strips_orphaned_roles_on_start(sync_env):
+    """Medium #3 regression: -lclear while Primary is shut down queues role IDs and /start strips them."""
+    from cogs.roles.manage import RolesManageCog
+    from cogs.server_control import ServerControlCog
+    from utils.league import reconcile_primary_on_start, propagate_primary_league_changes
+
+    primary_id, sec_id = 100, 200
+    scdb.create_group(primary_id, "Alpha", 9000)
+    scdb.link_guild_to_group(sec_id, primary_id)
+    scdb.set_server_active(primary_id, False)  # Primary is shut down!
+    scdb.set_server_active(sec_id, True)
+
+    r_silver = _FakeRole(1001, "Silver")
+    r_gold = _FakeRole(1002, "Gold")
+    alice = _FakeMember(10, "Alice", roles=[r_silver])
+    bob = _FakeMember(20, "Bob", roles=[r_gold])
+    r_silver.members = [alice]
+    r_gold.members = [bob]
+
+    primary_guild = _FakeGuild(
+        primary_id, "Primary", roles=[r_silver, r_gold], members=[alice, bob]
+    )
+    sec_guild = _FakeGuild(sec_id, "Secondary", roles=[])
+    set_leagues(
+        primary_id,
+        [
+            ("Silver", None, 599, "l", "n", 1001, 1),
+            ("Gold", 600, None, "n", "h", 1002, 1),
+        ],
+    )
+    bot = SimpleNamespace(
+        get_guild=lambda gid: {primary_id: primary_guild, sec_id: sec_guild}.get(gid)
+    )
+
+    # Simulate deferred clear while Primary is shut down (same path as -lclear)
+    roles_cog = RolesManageCog(bot)
+    deferred = roles_cog._queue_deferred_primary_role_cleanup(primary_id, [])
+    assert deferred is True
+    set_leagues(primary_id, [])
+    assert scdb.get_pending_primary_strip_roles(primary_id) == [1001, 1002]
+
+    # ServerControlCog._maybe_schedule_start_reconcile must schedule even though leagues table is now empty!
+    async def _verify_schedule():
+        sc_cog = ServerControlCog(bot)
+        assert await sc_cog._maybe_schedule_start_reconcile(primary_guild) is True
+        from utils.league import cancel_secondary_sync_task
+        await cancel_secondary_sync_task(primary_id)
+
+    run(_verify_schedule())
+
+    # When Primary runs /start -> reconcile_primary_on_start strips both orphaned roles and clears queue
+    stats = run(reconcile_primary_on_start(bot, primary_guild, delay=0))
+    assert stats["stripped_stale"] == 2
+    assert r_silver not in alice.roles
+    assert r_gold not in bob.roles
+    assert scdb.get_pending_primary_strip_roles(primary_id) == []
+
+    # Low #7 regression: propagate_primary_league_changes cancels in-flight task even for shut-down secondary
+    scdb.set_server_active(sec_id, False)
+
+    async def _verify_cancel_inactive():
+        from utils.league import register_secondary_sync_task, _secondary_sync_tasks
+
+        cancelled = False
+
+        async def _slow_task():
+            nonlocal cancelled
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        register_secondary_sync_task(sec_id, _slow_task())
+        await asyncio.sleep(0)
+        assert sec_id in _secondary_sync_tasks
+        await propagate_primary_league_changes(bot, primary_guild, clear_all=True, delay=0)
+        assert cancelled is True
+        assert sec_id not in _secondary_sync_tasks
+
+    run(_verify_cancel_inactive())

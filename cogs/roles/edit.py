@@ -284,6 +284,7 @@ class RolesEditCog(RolesBaseCog):
             )
             return
 
+        self._queue_deferred_primary_role_cleanup(primary_guild.id, leagues_to_store)
         set_leagues(primary_guild.id, leagues_to_store)
         _u, _assigned_count, missing_from_db, apply_details = await self._apply_leagues(
             primary_guild, display_guild=ctx.guild

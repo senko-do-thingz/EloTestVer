@@ -47,8 +47,9 @@ class AdminImportCog(commands.Cog):
             return
 
         buf = build_zip_bytes(categories)
-        nickname = get_nickname(ctx.guild.id)
-        zip_name = f"leaderboard_{nickname or ctx.guild.id}.zip"
+        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
+        nickname = get_nickname(canonical_id)
+        zip_name = f"leaderboard_{nickname or canonical_id}.zip"
         await ctx.send(file=discord.File(buf, filename=zip_name))
 
     @commands.command(

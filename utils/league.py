@@ -7,12 +7,14 @@ import discord
 from db.elo_db import db_connection, db_exists
 from db.server_control_db import (
     add_local_announce_channel_id,
+    clear_pending_primary_strip_roles,
     clear_server_league_roles,
     delete_server_league_role,
     get_group_guild_ids,
     get_linked_guild_ids,
     get_local_announce_channel_ids,
     get_meta,
+    get_pending_primary_strip_roles,
     get_server_league_role_id,
     get_server_league_roles,
     is_linked_secondary,
@@ -980,30 +982,34 @@ async def reconcile_primary_on_start(
     delay: float = 0.25,
 ) -> dict[str, int]:
     """Silently reconcile league roles when a Primary/standalone server re-activates via /start."""
-    if is_linked_secondary(guild.id) or not db_exists(guild.id):
+    if is_linked_secondary(guild.id):
         return {"synced": 0, "stripped_stale": 0}
 
-    leagues = get_leagues(guild.id)
-    if not leagues:
+    has_db = db_exists(guild.id)
+    leagues = get_leagues(guild.id) if has_db else []
+    pending_strip_ids = set(get_pending_primary_strip_roles(guild.id))
+    if not leagues and not pending_strip_ids:
         return {"synced": 0, "stripped_stale": 0}
 
     synced = 0
-    try:
-        synced, _missing, _adds, _rems = await sync_league_roles(guild, silent=True)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.exception("Silent role sync failed on /start for guild %s", guild.id)
+    if leagues:
+        try:
+            synced, _missing, _adds, _rems = await sync_league_roles(guild, silent=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Silent role sync failed on /start for guild %s", guild.id)
 
     active_player_ids: set[int] = set()
-    with db_connection(guild.id) as (_conn, cursor):
-        cursor.execute("SELECT id, games_won, games_lost FROM players")
-        for pid_raw, gw, gl in cursor.fetchall():
-            try:
-                if int(gw) + int(gl) > 0:
-                    active_player_ids.add(int(pid_raw))
-            except (TypeError, ValueError):
-                continue
+    if has_db:
+        with db_connection(guild.id) as (_conn, cursor):
+            cursor.execute("SELECT id, games_won, games_lost FROM players")
+            for pid_raw, gw, gl in cursor.fetchall():
+                try:
+                    if int(gw) + int(gl) > 0:
+                        active_player_ids.add(int(pid_raw))
+                except (TypeError, ValueError):
+                    continue
 
     me = getattr(guild, "me", None)
     can_manage = me is not None and getattr(me.guild_permissions, "manage_roles", False)
@@ -1013,6 +1019,8 @@ async def reconcile_primary_on_start(
     if can_manage:
         role_by_id = {r.id: r for r in guild.roles}
         league_role_ids = {row[5] for row in leagues if row[5] is not None}
+
+        # 1. Strip active league roles from members who are no longer active registered players
         for rid in league_role_ids:
             role = role_by_id.get(rid)
             if role is None:
@@ -1037,6 +1045,32 @@ async def reconcile_primary_on_start(
                         role.id, member.id, guild.id,
                     )
 
+        # 2. Strip roles removed by -lclear / -ladd / -ledit Mode 2 while Primary was shut down
+        for rid in sorted(pending_strip_ids - league_role_ids):
+            role = role_by_id.get(rid)
+            if role is None:
+                continue
+            if bot_top_role is not None and role >= bot_top_role:
+                continue
+            for member in list(getattr(role, "members", []) or []):
+                try:
+                    await member.remove_roles(
+                        role, reason="EloBot deferred league clear on /start"
+                    )
+                    stripped_stale += 1
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Failed to strip deferred cleared role %s from member %s in guild %s",
+                        role.id, member.id, guild.id,
+                    )
+
+        if pending_strip_ids:
+            clear_pending_primary_strip_roles(guild.id)
+
     return {"synced": synced, "stripped_stale": stripped_stale}
 
 
@@ -1054,13 +1088,16 @@ async def propagate_primary_league_changes(
 
     processed = 0
     for lid in linked_ids:
+        try:
+            await cancel_secondary_sync_task(lid)
+        except Exception:
+            logger.exception("Failed to cancel in-flight sync task for linked guild %s", lid)
         if not is_server_active(lid):
             continue
         sec_guild = bot.get_guild(lid)
         if sec_guild is None:
             continue
         try:
-            await cancel_secondary_sync_task(lid)
             if clear_all:
                 await cleanup_secondary_league_roles(
                     bot,

@@ -514,3 +514,21 @@ def test_round6_group_disband_revalidates_after_confirmation(group_env):
     run(cog.group_disband.callback(cog, ctx))
     last_edit = ctx.sent[-1].edit.await_args.kwargs["embed"]
     assert last_edit.title == "Group Already Disbanded"
+
+
+def test_round7_group_join_rejects_mother_server(group_env):
+    """High #1 regression: -group_join on PRIVATE_GUILD_ID is rejected cleanly."""
+    from config import PRIVATE_GUILD_ID
+
+    scdb.create_group(100, "Alpha", 9000)
+    scdb.set_server_active(100, True)
+
+    mother_guild = _make_guild(PRIVATE_GUILD_ID, "Mother Server", manage_roles=True)
+    bot = SimpleNamespace(get_guild=lambda _gid: None, user=None)
+    cog = ServerGroupsCog(bot)
+    ctx = _make_ctx(mother_guild, bot, user_id=1)
+
+    run(cog.group_join.callback(cog, ctx, group_name="Alpha"))
+    assert len(ctx.sent) == 1
+    assert ctx.sent[0].kwargs["embed"].title == "Not Allowed on Mother Server"
+    assert scdb.get_pending_request_for_pair(PRIVATE_GUILD_ID, 100) is None

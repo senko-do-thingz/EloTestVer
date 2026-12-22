@@ -10,8 +10,10 @@ from discord.ext import commands
 from config import PRIVATE_GUILD_ID, YES_EMOJI, NO_EMOJI
 from db.elo_db import db_connection
 from db.server_control_db import (
+    add_pending_primary_strip_roles,
     get_server_league_roles,
     get_server_state,
+    remove_pending_primary_strip_roles,
     resolve_canonical_guild_id,
 )
 from utils import (
@@ -76,6 +78,28 @@ class RolesBaseCog(commands.Cog):
             return True
         state = get_server_state(guild_id)
         return True if state is None else bool(state["is_active"])
+
+    def _queue_deferred_primary_role_cleanup(
+        self,
+        primary_guild_id: int,
+        new_leagues: list[LeagueRow],
+    ) -> bool:
+        """Queue removed Primary role IDs for /start cleanup if Primary is shut down.
+
+        Returns True if Primary is shut down (cleanup deferred), False otherwise.
+        """
+        if self._is_guild_active_for_role_sync(primary_guild_id):
+            return False
+        old_role_ids = {
+            row[5] for row in get_leagues(primary_guild_id) if row[5] is not None
+        }
+        new_role_ids = {row[5] for row in new_leagues if row[5] is not None}
+        removed = old_role_ids - new_role_ids
+        if removed:
+            add_pending_primary_strip_roles(primary_guild_id, removed)
+        if new_role_ids:
+            remove_pending_primary_strip_roles(primary_guild_id, new_role_ids)
+        return True
 
     async def _send_primary_unavailable(self, ctx: commands.Context) -> None:
         await ctx.send(

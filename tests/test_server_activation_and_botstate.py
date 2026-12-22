@@ -389,3 +389,18 @@ def test_round6_prefix_help_in_dm_and_botstate_edge_cases(isolated_env):
     fields = {f.name: f.value for f in embed.fields}
     assert "Unknown" in fields["Bot Permissions"]
     assert "falls back to Primary" not in fields["League Announce Channel(s)"]
+
+
+def test_round7_shutdown_rejected_on_mother_server(isolated_env):
+    """Medium #4 regression: /shutdown on PRIVATE_GUILD_ID rejects without mutating server_state."""
+    from config import PRIVATE_GUILD_ID
+
+    mother_guild = _make_guild(PRIVATE_GUILD_ID, "Mother Server")
+    ctx = _make_ctx(mother_guild, is_manager=True, cmd_name="shutdown")
+    cog = ServerControlCog(SimpleNamespace(get_guild=lambda _id: mother_guild))
+
+    run(cog.shutdown.callback(cog, ctx))
+    assert len(ctx.sent) == 1
+    assert ctx.sent[0][1]["embed"].title == "Cannot Shut Down Mother Server"
+    assert scdb.get_server_state(PRIVATE_GUILD_ID) is None
+    assert scdb.is_server_active(PRIVATE_GUILD_ID) is True

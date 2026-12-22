@@ -9,6 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from config import PRIVATE_GUILD_ID
 from db.elo_db import (
     db_exists,
     get_decay_log_channel_id,
@@ -20,6 +21,7 @@ from db.server_control_db import (
     ensure_server_state_row,
     get_group_for_guild,
     get_linked_guild_ids,
+    get_pending_primary_strip_roles,
     get_server_league_roles,
     is_group_primary,
     is_linked_secondary,
@@ -101,7 +103,7 @@ class ServerControlCog(commands.Cog):
 
         if is_linked_secondary(guild.id):
             reconcile_fn = getattr(_league_mod, "reconcile_secondary_on_start", None)
-        elif db_exists(guild.id) and get_leagues(guild.id):
+        elif (db_exists(guild.id) and get_leagues(guild.id)) or get_pending_primary_strip_roles(guild.id):
             reconcile_fn = getattr(_league_mod, "reconcile_primary_on_start", None)
         else:
             return False
@@ -192,6 +194,19 @@ class ServerControlCog(commands.Cog):
     async def shutdown(self, ctx: commands.Context) -> None:
         guild = ctx.guild
         if guild is None:
+            return
+
+        if guild.id == PRIVATE_GUILD_ID:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Cannot Shut Down Mother Server",
+                    description=(
+                        "The Mother/management server is always active and cannot "
+                        "be shut down."
+                    ),
+                    color=discord.Color.orange(),
+                )
+            )
             return
 
         was_active = is_server_active(guild.id)

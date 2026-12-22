@@ -11,6 +11,7 @@ Elo SQLite database:
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -301,7 +302,7 @@ def seed_existing_servers_active_once(
     """
     ts = _now_ts(now)
     inserted = 0
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         cursor.execute(
             "SELECT value FROM server_control_meta WHERE key='initial_seed_done'"
         )
@@ -350,6 +351,8 @@ def _group_row_to_dict(row) -> dict | None:
 def resolve_canonical_guild_id(guild_id: int) -> int:
     """Return Primary guild ID if guild_id is a linked secondary, else guild_id."""
     gid = int(guild_id)
+    if gid == PRIVATE_GUILD_ID:
+        return gid
     with server_control_connection() as (_conn, cursor):
         cursor.execute(
             "SELECT primary_guild_id FROM server_group_members WHERE linked_guild_id=?",
@@ -361,6 +364,8 @@ def resolve_canonical_guild_id(guild_id: int) -> int:
 
 def is_linked_secondary(guild_id: int) -> bool:
     gid = int(guild_id)
+    if gid == PRIVATE_GUILD_ID:
+        return False
     with server_control_connection() as (_conn, cursor):
         cursor.execute(
             "SELECT 1 FROM server_group_members WHERE linked_guild_id=?",
@@ -501,6 +506,8 @@ def link_guild_to_group(
     """Link linked_guild_id under primary_guild_id, enforcing star-topology invariants."""
     lid = int(linked_guild_id)
     pid = int(primary_guild_id)
+    if lid == PRIVATE_GUILD_ID:
+        raise ValueError("The Mother/management server cannot link as a secondary server.")
     if lid == pid:
         raise ValueError("A server cannot link to itself.")
 
@@ -635,6 +642,8 @@ def create_group_request(
 ) -> dict:
     req_gid = int(requester_guild_id)
     pri_gid = int(primary_guild_id)
+    if req_gid == PRIVATE_GUILD_ID:
+        raise ValueError("The Mother/management server cannot link as a secondary server.")
     if req_gid == pri_gid:
         raise ValueError("A server cannot request to join itself.")
 
@@ -844,6 +853,9 @@ def approve_and_link_group_request(
 
         lid = req["requester_guild_id"]
         pid = req["primary_guild_id"]
+        if lid == PRIVATE_GUILD_ID:
+            conn.rollback()
+            return None, "The Mother/management server cannot link as a secondary server."
         if lid == pid:
             conn.rollback()
             return None, "A server cannot link to itself."
@@ -942,7 +954,7 @@ def approve_and_link_group_request(
 def expire_stale_requests(*, now: int | None = None) -> list[dict]:
     """Mark all expired pending requests as 'expired' and return them."""
     ts = _now_ts(now)
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         cursor.execute(
             """
             SELECT id, requester_guild_id, primary_guild_id, requester_user_id,
@@ -979,7 +991,7 @@ def cancel_pending_requests_for_guild(
     """Cancel all pending requests submitted by guild_id (e.g. on guild remove)."""
     gid = int(guild_id)
     ts = _now_ts(now)
-    with server_control_connection() as (conn, cursor):
+    with server_control_connection(immediate=True) as (conn, cursor):
         cursor.execute(
             """
             SELECT id, requester_guild_id, primary_guild_id, requester_user_id,
@@ -1237,3 +1249,74 @@ def clear_local_announce_channels(guild_id: int) -> int:
         deleted = cursor.rowcount
         conn.commit()
         return deleted
+
+
+# ---------------------------------------------------------------------------
+# Deferred Primary league-role strip queue (for /shutdown -> /start cleanup)
+# ---------------------------------------------------------------------------
+
+def _pending_strip_key(guild_id: int) -> str:
+    return f"pending_primary_strip_roles:{int(guild_id)}"
+
+
+def _parse_role_id_list(raw: str | None) -> list[int]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            return []
+        return sorted({int(x) for x in parsed})
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return []
+
+
+def get_pending_primary_strip_roles(guild_id: int) -> list[int]:
+    return _parse_role_id_list(get_meta(_pending_strip_key(guild_id)))
+
+
+def add_pending_primary_strip_roles(guild_id: int, role_ids: Iterable[int]) -> list[int]:
+    additions = {int(rid) for rid in role_ids if rid is not None}
+    key = _pending_strip_key(guild_id)
+    with server_control_connection(immediate=True) as (conn, cursor):
+        cursor.execute("SELECT value FROM server_control_meta WHERE key=?", (key,))
+        row = cursor.fetchone()
+        merged = sorted(set(_parse_role_id_list(row[0] if row else None)) | additions)
+        if merged:
+            cursor.execute(
+                """
+                INSERT INTO server_control_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, json.dumps(merged)),
+            )
+        conn.commit()
+    return merged
+
+
+def remove_pending_primary_strip_roles(guild_id: int, role_ids: Iterable[int]) -> list[int]:
+    removals = {int(rid) for rid in role_ids if rid is not None}
+    key = _pending_strip_key(guild_id)
+    with server_control_connection(immediate=True) as (conn, cursor):
+        cursor.execute("SELECT value FROM server_control_meta WHERE key=?", (key,))
+        row = cursor.fetchone()
+        remaining = sorted(set(_parse_role_id_list(row[0] if row else None)) - removals)
+        if remaining:
+            cursor.execute(
+                """
+                INSERT INTO server_control_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, json.dumps(remaining)),
+            )
+        else:
+            cursor.execute("DELETE FROM server_control_meta WHERE key=?", (key,))
+        conn.commit()
+    return remaining
+
+
+def clear_pending_primary_strip_roles(guild_id: int) -> None:
+    key = _pending_strip_key(guild_id)
+    with server_control_connection(immediate=True) as (conn, cursor):
+        cursor.execute("DELETE FROM server_control_meta WHERE key=?", (key,))
+        conn.commit()

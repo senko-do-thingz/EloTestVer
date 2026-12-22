@@ -228,6 +228,7 @@ class RolesManageCog(RolesBaseCog):
             )
             return
 
+        self._queue_deferred_primary_role_cleanup(primary_guild.id, leagues_to_store)
         set_leagues(primary_guild.id, leagues_to_store)
         _u, assigned_count, missing_from_db, apply_details = await self._apply_leagues(
             primary_guild, display_guild=ctx.guild
@@ -470,15 +471,25 @@ class RolesManageCog(RolesBaseCog):
             )
             return
 
+        deferred_primary = self._queue_deferred_primary_role_cleanup(
+            primary_guild.id, []
+        )
         set_leagues(primary_guild.id, [])
         await propagate_primary_league_changes(self.bot, primary_guild, clear_all=True)
 
+        deferred_note = (
+            "\n*(Primary server is currently shut down; its league roles will be "
+            "stripped automatically when Primary runs `/start`.)*"
+            if deferred_primary
+            else ""
+        )
         await ctx.send(
             embed=discord.Embed(
                 title="Leagues Cleared",
                 description=(
                     f"Removed league roles from **{removed_from_players}** player(s).\n"
                     f"Cleared **{len(leagues)}** league(s) from the bot data."
+                    f"{deferred_note}"
                 ),
                 color=discord.Color.green(),
             )
@@ -494,6 +505,15 @@ class RolesManageCog(RolesBaseCog):
     )
     @commands.check(is_local_admin)
     async def lannounce(self, ctx: commands.Context, *, channel: discord.TextChannel) -> None:
+        if ctx.guild is None or channel.guild.id != ctx.guild.id:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Channel",
+                    description="The announcement channel must belong to this server.",
+                    color=discord.Color.red(),
+                )
+            )
+            return
         prior = get_league_announce_channel_ids(ctx.guild.id)
         if channel.id in prior:
             lines = self._league_announce_channels_lines(ctx.guild)

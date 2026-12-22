@@ -243,3 +243,33 @@ def test_get_server_state_handles_null_updated_at(isolated_control_db):
         "updated_at": None,
         "updated_by": None,
     }
+
+
+def test_round7_mother_server_cannot_link_as_secondary(isolated_control_db):
+    """High #1 regression: PRIVATE_GUILD_ID can never be linked or request to join an external group."""
+    scdb.create_group(100, "ExternalGroup", 9000)
+
+    with pytest.raises(ValueError, match="Mother"):
+        scdb.link_guild_to_group(PRIVATE_GUILD_ID, 100)
+
+    with pytest.raises(ValueError, match="Mother"):
+        scdb.create_group_request(PRIVATE_GUILD_ID, 100, 1)
+
+    # Even if a raw DB row were manually forced, defense-in-depth guards hold
+    with scdb.server_control_connection(immediate=True) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO server_group_members (linked_guild_id, primary_guild_id, joined_at) "
+            "VALUES (?, ?, 1)",
+            (PRIVATE_GUILD_ID, 100),
+        )
+        conn.commit()
+    assert scdb.resolve_canonical_guild_id(PRIVATE_GUILD_ID) == PRIVATE_GUILD_ID
+    assert scdb.is_linked_secondary(PRIVATE_GUILD_ID) is False
+
+
+def test_round7_pending_primary_strip_roles_helpers(isolated_control_db):
+    assert scdb.get_pending_primary_strip_roles(100) == []
+    assert scdb.add_pending_primary_strip_roles(100, [502, 501, 502]) == [501, 502]
+    assert scdb.remove_pending_primary_strip_roles(100, [501]) == [502]
+    scdb.clear_pending_primary_strip_roles(100)
+    assert scdb.get_pending_primary_strip_roles(100) == []

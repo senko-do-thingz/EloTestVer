@@ -10,7 +10,7 @@ import time
 import discord
 from discord.ext import commands, tasks
 
-from config import NO_EMOJI, YES_EMOJI
+from config import NO_EMOJI, PRIVATE_GUILD_ID, YES_EMOJI
 from db.elo_db import db_connection, db_exists
 from db.server_control_db import (
     approve_and_link_group_request,
@@ -824,6 +824,20 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         if ctx.guild is None:
             return
         guild = ctx.guild
+
+        # Pre-check 0: Mother/management server can never link as a subordinate secondary
+        if guild.id == PRIVATE_GUILD_ID:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Not Allowed on Mother Server",
+                    description=(
+                        "The Mother/management server cannot join another server's "
+                        "group as a linked secondary."
+                    ),
+                    color=discord.Color.red(),
+                )
+            )
+            return
 
         # Pre-check 1: Manage Roles required on requesting server
         me = guild.me
