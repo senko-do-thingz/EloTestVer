@@ -93,6 +93,7 @@ class RolesEditCog(RolesBaseCog):
                 r[0].lower(),
             ),
         )
+        primary_guild = self._resolve_primary_guild(ctx)
         role_by_id = {r.id: r for r in ctx.guild.roles}
         current_lines: list[str] = []
         for i, (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) in enumerate(
@@ -183,7 +184,7 @@ class RolesEditCog(RolesBaseCog):
             return
 
         leagues_to_store, bad_lines, missing_roles = self._parse_league_lines(
-            ctx, raw_lines
+            ctx, raw_lines, target_guild=primary_guild
         )
 
         if bad_lines:
@@ -270,11 +271,11 @@ class RolesEditCog(RolesBaseCog):
             )
             return
 
-        set_leagues(ctx.guild.id, leagues_to_store)
+        set_leagues(primary_guild.id, leagues_to_store)
         _u, _assigned_count, missing_from_db, apply_details = await self._apply_leagues(
-            ctx.guild
+            primary_guild
         )
-        await propagate_primary_league_changes(self.bot, ctx.guild)
+        await propagate_primary_league_changes(self.bot, primary_guild)
 
         missing_all = sorted(set(missing_roles + missing_from_db))
         desc = f"Saved **{len(leagues_to_store)}** league(s).\n\n{apply_details}"
@@ -304,6 +305,7 @@ class RolesEditCog(RolesBaseCog):
                 r[0].lower(),
             ),
         )
+        primary_guild = self._resolve_primary_guild(ctx)
         role_by_id = {r.id: r for r in ctx.guild.roles}
         lines: list[str] = []
         for i, (name, min_elo, max_elo, min_kind, max_kind, role_id, discovered) in enumerate(
@@ -515,8 +517,8 @@ class RolesEditCog(RolesBaseCog):
                 return
             prev_high = high
 
-        await self._apply_leagues(ctx.guild)
-        await propagate_primary_league_changes(self.bot, ctx.guild)
+        await self._apply_leagues(primary_guild)
+        await propagate_primary_league_changes(self.bot, primary_guild)
         await ctx.send(
             embed=discord.Embed(
                 title="League Updated",

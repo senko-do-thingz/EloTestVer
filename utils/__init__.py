@@ -17,6 +17,7 @@ from .guards import (  # noqa: F401
     ServerInactiveError,
     check_guild_active_for_command,
     check_view_server_active,
+    has_primary_manager_role,
     is_admin,
     is_admin_interaction,
     is_primary_admin,

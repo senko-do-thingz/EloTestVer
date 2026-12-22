@@ -164,7 +164,9 @@ class AdminEloDecayCog(AdminEloBaseCog):
         if channel is None:
             current_id = get_decay_log_channel_id(ctx.guild.id)
             if current_id:
-                ch = ctx.guild.get_channel(current_id)
+                ch = ctx.guild.get_channel(current_id) or (
+                    ctx.bot.get_channel(current_id) if ctx.bot else None
+                )
                 desc = f"Current decay log channel: {ch.mention if ch else str(current_id)}"
             else:
                 desc = (
@@ -470,7 +472,16 @@ class AdminEloDecayCog(AdminEloBaseCog):
             ctx.guild,
             silent=True,
         )
-        await self._announce_league_changes(ctx.guild, league_changes_file)
+        announce_guild = ctx.guild
+        from utils.league import get_league_announce_channels
+
+        if not get_league_announce_channels(announce_guild) and self.bot is not None:
+            cid = resolve_canonical_guild_id(ctx.guild.id)
+            if cid != ctx.guild.id:
+                pg = self.bot.get_guild(cid)
+                if pg is not None:
+                    announce_guild = pg
+        await self._announce_league_changes(announce_guild, league_changes_file)
 
         purge_log_line = await purge_old_match_history(
             self.bot, ctx.guild.id, new_season, new_month

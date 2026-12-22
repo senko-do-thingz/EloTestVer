@@ -116,9 +116,51 @@ def is_valid_name(name: str) -> tuple[bool, str]:
     return True, "valid"
 
 
+def _has_local_manager_role(member: object) -> bool:
+    """Return True if *member* holds the 'Elo Bot Manager' role on their guild."""
+    roles = getattr(member, "roles", None)
+    if not roles:
+        return False
+    return get(roles, name="Elo Bot Manager") is not None
+
+
+def has_primary_manager_role(
+    bot,
+    guild_id: int | None,
+    user_id: int | None,
+) -> bool:
+    """Return True if *user_id* holds 'Elo Bot Manager' in the group's Primary server.
+
+    Only applies when *guild_id* is a linked secondary server (never grants
+    cross-server access to standalone servers or PRIVATE_GUILD_ID).
+    """
+    if bot is None or guild_id is None or user_id is None:
+        return False
+    gid = int(guild_id)
+    if gid == PRIVATE_GUILD_ID or not is_linked_secondary(gid):
+        return False
+    primary_id = resolve_canonical_guild_id(gid)
+    primary_guild = bot.get_guild(primary_id) if hasattr(bot, "get_guild") else None
+    if primary_guild is None:
+        return False
+    get_member = getattr(primary_guild, "get_member", None)
+    if not callable(get_member):
+        return False
+    primary_member = get_member(int(user_id))
+    if primary_member is None:
+        return False
+    return _has_local_manager_role(primary_member)
+
+
 def is_admin(ctx) -> bool:
-    """Check if the user has the 'Elo Bot Manager' role."""
-    return get(ctx.author.roles, name="Elo Bot Manager") is not None
+    """Check if the user has 'Elo Bot Manager' locally, or on the group's Primary server."""
+    author = getattr(ctx, "author", None)
+    if _has_local_manager_role(author):
+        return True
+    guild = getattr(ctx, "guild", None)
+    guild_id = getattr(guild, "id", None) if guild is not None else None
+    user_id = getattr(author, "id", None)
+    return has_primary_manager_role(getattr(ctx, "bot", None), guild_id, user_id)
 
 
 def is_admin_interaction(interaction: discord.Interaction) -> bool:
@@ -126,7 +168,15 @@ def is_admin_interaction(interaction: discord.Interaction) -> bool:
     user = interaction.user
     if not isinstance(user, discord.Member):
         return False
-    return get(user.roles, name="Elo Bot Manager") is not None
+    if _has_local_manager_role(user):
+        return True
+    guild = getattr(interaction, "guild", None)
+    guild_id = guild.id if guild is not None else getattr(interaction, "guild_id", None)
+    return has_primary_manager_role(
+        getattr(interaction, "client", None),
+        guild_id,
+        getattr(user, "id", None),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -229,8 +279,8 @@ def build_special_check_error_embed(error: BaseException) -> discord.Embed | Non
         return discord.Embed(
             title="Primary Server Only",
             description=(
-                f"This command can only be used in the group's primary server "
-                f"(**{safe_name}**)."
+                f"This command requires the `Elo Bot Manager` role on the group's "
+                f"primary server (**{safe_name}**)."
             ),
             color=discord.Color.red(),
         )
@@ -303,13 +353,16 @@ def _resolve_primary_display_name(bot, primary_guild_id: int) -> str:
 
 
 def is_primary_admin(ctx) -> bool:
-    """Prefix check: requires Elo Bot Manager AND blocks linked secondary servers."""
+    """Prefix check: requires Elo Bot Manager; on a linked secondary, only Primary managers pass."""
     if not is_admin(ctx):
         return False
     guild = getattr(ctx, "guild", None)
     if guild is None or guild.id == PRIVATE_GUILD_ID:
         return True
     if is_linked_secondary(guild.id):
+        user_id = getattr(getattr(ctx, "author", None), "id", None)
+        if has_primary_manager_role(getattr(ctx, "bot", None), guild.id, user_id):
+            return True
         primary_id = resolve_canonical_guild_id(guild.id)
         primary_name = _resolve_primary_display_name(getattr(ctx, "bot", None), primary_id)
         raise PrimaryServerOnlyError(primary_id, primary_name)
@@ -317,7 +370,7 @@ def is_primary_admin(ctx) -> bool:
 
 
 def is_primary_admin_interaction(interaction: discord.Interaction) -> bool:
-    """Slash check: requires Elo Bot Manager AND blocks linked secondary servers."""
+    """Slash check: requires Elo Bot Manager; on a linked secondary, only Primary managers pass."""
     if not is_admin_interaction(interaction):
         return False
     guild = getattr(interaction, "guild", None)
@@ -325,6 +378,9 @@ def is_primary_admin_interaction(interaction: discord.Interaction) -> bool:
     if guild_id is None or guild_id == PRIVATE_GUILD_ID:
         return True
     if is_linked_secondary(guild_id):
+        user_id = getattr(getattr(interaction, "user", None), "id", None)
+        if has_primary_manager_role(getattr(interaction, "client", None), guild_id, user_id):
+            return True
         primary_id = resolve_canonical_guild_id(guild_id)
         primary_name = _resolve_primary_display_name(
             getattr(interaction, "client", None), primary_id

@@ -60,7 +60,12 @@ class _EloCommandTree(app_commands.CommandTree):
         await super().on_error(interaction, error)
 
 
-bot = commands.Bot(command_prefix="-", intents=intents, tree_cls=_EloCommandTree)
+bot = commands.Bot(
+    command_prefix="-",
+    intents=intents,
+    tree_cls=_EloCommandTree,
+    case_insensitive=True,
+)
 # Remove the default help command; we provide our own in cogs/help.py
 bot.remove_command("help")
 

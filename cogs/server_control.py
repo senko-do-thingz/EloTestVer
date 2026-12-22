@@ -346,7 +346,10 @@ class ServerControlCog(commands.Cog):
             decay_val = f"Managed by Primary (**{discord.utils.escape_markdown(primary_name)}**)"
         else:
             decay_cid = get_decay_log_channel_id(canonical_id) if has_db else None
-            decay_ch = guild.get_channel(decay_cid) if decay_cid else None
+            decay_ch = (
+                guild.get_channel(decay_cid)
+                or (self.bot.get_channel(decay_cid) if self.bot else None)
+            ) if decay_cid else None
             if decay_ch is not None:
                 decay_val = decay_ch.mention
             elif decay_cid is not None:

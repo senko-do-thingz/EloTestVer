@@ -136,8 +136,9 @@ class RolesManageCog(RolesBaseCog):
             )
             return
 
+        primary_guild = self._resolve_primary_guild(ctx)
         leagues_to_store, bad_lines, missing_roles = self._parse_league_lines(
-            ctx, raw_lines
+            ctx, raw_lines, target_guild=primary_guild
         )
 
         if bad_lines:
@@ -224,15 +225,15 @@ class RolesManageCog(RolesBaseCog):
             )
             return
 
-        set_leagues(ctx.guild.id, leagues_to_store)
+        set_leagues(primary_guild.id, leagues_to_store)
         _u, assigned_count, missing_from_db, apply_details = await self._apply_leagues(
-            ctx.guild
+            primary_guild
         )
-        await propagate_primary_league_changes(self.bot, ctx.guild)
+        await propagate_primary_league_changes(self.bot, primary_guild)
         active_league_role_ids = {
             rid
             for (_name, _min, _max, _min_k, _max_k, rid, _d) in leagues_to_store
-            if rid and ctx.guild.get_role(rid) is not None
+            if rid and primary_guild.get_role(rid) is not None
         }
         if not active_league_role_ids:
             assigned_count = 0
@@ -269,10 +270,11 @@ class RolesManageCog(RolesBaseCog):
             )
             return
 
+        primary_guild = self._resolve_primary_guild(ctx)
         _u, _assigned_count, missing_roles, apply_details = await self._apply_leagues(
-            ctx.guild, mark_populated_leagues_discovered=True
+            primary_guild, mark_populated_leagues_discovered=True
         )
-        await propagate_primary_league_changes(self.bot, ctx.guild)
+        await propagate_primary_league_changes(self.bot, primary_guild)
         desc = apply_details
         if missing_roles:
             desc += "\n\nLeague roles not found (skipped):\n" + "\n".join(
@@ -398,15 +400,16 @@ class RolesManageCog(RolesBaseCog):
             )
         )
 
+        primary_guild = self._resolve_primary_guild(ctx)
         role_ids: list[int] = sorted(
             {rid for (_n, _mi, _ma, _mik, _mak, rid, _d) in leagues if rid}
         )
-        role_by_id = {r.id: r for r in ctx.guild.roles}
+        role_by_id = {r.id: r for r in primary_guild.roles}
         roles_to_remove: list[discord.Role] = [
             role_by_id[rid] for rid in role_ids if rid in role_by_id
         ]
 
-        with db_connection(ctx.guild.id) as (conn, cursor):
+        with db_connection(primary_guild.id) as (conn, cursor):
             cursor.execute("SELECT id FROM players")
             player_rows = cursor.fetchall()
 
@@ -420,7 +423,7 @@ class RolesManageCog(RolesBaseCog):
                 user_id = int(user_id_raw)
             except Exception:
                 return 0
-            member = ctx.guild.get_member(user_id)
+            member = primary_guild.get_member(user_id)
             if member is None:
                 return 0
             to_remove = [r for r in roles_to_remove if r in member.roles]
@@ -454,8 +457,8 @@ class RolesManageCog(RolesBaseCog):
             )
             return
 
-        set_leagues(ctx.guild.id, [])
-        await propagate_primary_league_changes(self.bot, ctx.guild, clear_all=True)
+        set_leagues(primary_guild.id, [])
+        await propagate_primary_league_changes(self.bot, primary_guild, clear_all=True)
 
         await ctx.send(
             embed=discord.Embed(

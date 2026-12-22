@@ -9,6 +9,7 @@ from discord.ext import commands
 
 from config import YES_EMOJI, NO_EMOJI
 from db.elo_db import db_connection
+from db.server_control_db import resolve_canonical_guild_id
 from utils import (
     get_league_announce_channel_ids,
     get_leagues,
@@ -51,6 +52,15 @@ class RolesBaseCog(commands.Cog):
     # ------------------------------------------------------------------
     # League task helpers
     # ------------------------------------------------------------------
+
+    def _resolve_primary_guild(self, ctx: commands.Context) -> discord.Guild:
+        """Return the group's Primary guild when invoked from a linked secondary."""
+        cid = resolve_canonical_guild_id(ctx.guild.id)
+        if cid != ctx.guild.id and self.bot is not None and hasattr(self.bot, "get_guild"):
+            primary = self.bot.get_guild(cid)
+            if primary is not None:
+                return primary
+        return ctx.guild
 
     def _league_task_key(self, ctx: commands.Context) -> tuple[int, int, int]:
         return (ctx.guild.id, ctx.channel.id, ctx.author.id)
@@ -464,8 +474,13 @@ class RolesBaseCog(commands.Cog):
         return updated, assigned_count, missing_from_db, details
 
     def _parse_league_lines(
-        self, ctx: commands.Context, raw_lines: list[str]
+        self,
+        ctx: commands.Context,
+        raw_lines: list[str],
+        *,
+        target_guild: discord.Guild | None = None,
     ) -> tuple[list[LeagueRow], list[str], list[str]]:
+        guild = target_guild or ctx.guild
         bad_lines: list[str] = []
         missing_roles: list[str] = []
         leagues_to_store: list[LeagueRow] = []
@@ -521,7 +536,7 @@ class RolesBaseCog(commands.Cog):
                     bad_lines.append(ln)
                     continue
 
-            role = discord.utils.get(ctx.guild.roles, name=name)
+            role = discord.utils.get(guild.roles, name=name)
             if not role:
                 missing_roles.append(name)
                 continue

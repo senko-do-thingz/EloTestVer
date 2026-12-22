@@ -428,7 +428,7 @@ class RegistrationCog(commands.Cog):
                 ))
                 return
 
-        is_admin_user = any(r.name == "Elo Bot Manager" for r in getattr(ctx.author, "roles", []))
+        is_admin_user = is_admin(ctx)
         await self._do_rename(
             ctx, user_id, new_name, current_name, "your",
             skip_cooldown=is_admin_user,
