@@ -482,6 +482,10 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     await interaction.response.send_message(msg, ephemeral=True)
                 return False, msg
 
+            import utils.league as _league_mod
+
+            _league_mod.ensure_local_announce_migrated(requester_guild_id)
+
             won, err_reason = approve_and_link_group_request(
                 request_id,
                 now=ts,
@@ -1413,6 +1417,10 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     # Text approval / denial commands
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_valid_sqlite_id(value: int) -> bool:
+        return 1 <= value <= (1 << 63) - 1
+
     @commands.command(
         name="group_approve",
         help="Approve a pending server group join request by Request ID (Primary admin only).",
@@ -1420,6 +1428,15 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     @commands.check(is_local_admin)
     async def group_approve(self, ctx: commands.Context, request_id: int) -> None:
         if ctx.guild is None:
+            return
+        if not self._is_valid_sqlite_id(request_id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Request ID",
+                    description="Request ID must be a positive integer.",
+                    color=discord.Color.red(),
+                )
+            )
             return
         if not is_group_primary(ctx.guild.id):
             await ctx.send(
@@ -1451,6 +1468,15 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     @commands.check(is_local_admin)
     async def group_deny(self, ctx: commands.Context, request_id: int) -> None:
         if ctx.guild is None:
+            return
+        if not self._is_valid_sqlite_id(request_id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Request ID",
+                    description="Request ID must be a positive integer.",
+                    color=discord.Color.red(),
+                )
+            )
             return
         if not is_group_primary(ctx.guild.id):
             await ctx.send(
@@ -1486,6 +1512,15 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     @commands.check(is_local_admin)
     async def group_block(self, ctx: commands.Context, server_id: int) -> None:
         if ctx.guild is None:
+            return
+        if not self._is_valid_sqlite_id(server_id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Server ID",
+                    description="Server ID must be a valid positive Discord server ID.",
+                    color=discord.Color.red(),
+                )
+            )
             return
         if not is_group_primary(ctx.guild.id):
             await ctx.send(
@@ -1565,6 +1600,15 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
     @commands.check(is_local_admin)
     async def group_unblock(self, ctx: commands.Context, server_id: int) -> None:
         if ctx.guild is None:
+            return
+        if not self._is_valid_sqlite_id(server_id):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Server ID",
+                    description="Server ID must be a valid positive Discord server ID.",
+                    color=discord.Color.red(),
+                )
+            )
             return
         if not is_group_primary(ctx.guild.id):
             await ctx.send(

@@ -527,3 +527,26 @@ def test_round9_autocomplete_bypasses_tree_gate_and_start_repairs_active_guild(i
     set_leagues(p_id, [])
     scdb.upsert_server_league_role(s_id, "StaleRemoved", 6001, created_by_bot=True)
     assert sc_cog2._needs_active_reconcile(s_guild) is True
+
+
+def test_shutdown_cancels_pending_reports(isolated_env):
+    """/shutdown immediately cancels pending reports for the guild so locks are released."""
+    gid = 778001
+    scdb.set_server_active(gid, True)
+    guild = _make_guild(gid, "ActiveGuild")
+    ctx = _make_ctx(guild, is_manager=True, cmd_name="shutdown")
+
+    cancelled = []
+    fake_reporting = SimpleNamespace(
+        cancel_pending_reports_for_guild=lambda g: cancelled.append(g)
+    )
+    bot = SimpleNamespace(
+        get_guild=lambda g: guild if g == gid else None,
+        get_channel=lambda _cid: None,
+        get_cog=lambda name: fake_reporting if name == "ReportingCog" else None,
+    )
+    cog = ServerControlCog(bot)
+    run(cog.shutdown.callback(cog, ctx))
+
+    assert scdb.is_server_active(gid) is False
+    assert cancelled == [gid]

@@ -418,3 +418,15 @@ def test_round9_lb_cache_poisoning_list_paths_c_reg_and_reporting_shutdown(route
         loop.run_until_complete(_test_report_cancel_and_shutdown())
     finally:
         loop.close()
+
+
+def test_list_all_db_paths_skips_top_level_non_numeric_db(routed_env):
+    """Top-level backup/auxiliary .db files without a numeric guild ID prefix are ignored."""
+    with elo_db.db_connection(1001) as (conn, _cur):
+        conn.commit()
+    backup = routed_env / "QS_S6M3.db"
+    backup.write_bytes(b"")
+
+    paths = elo_db.list_all_db_paths()
+    assert any("1001" in p for p in paths)
+    assert all("QS_S6M3.db" not in p for p in paths)

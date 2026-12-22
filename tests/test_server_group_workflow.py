@@ -625,3 +625,72 @@ def test_round9_workflow_sweeper_shutdown_approve_remove_and_embed_limits(group_
     scdb.set_server_active(primary_id, True)
     run(cog.on_guild_remove(primary_guild))
     assert scdb.is_server_active(primary_id) is False
+
+
+def test_round10_compact_fixes(group_env, monkeypatch):
+    """Round 10 compact fixes: pre-link announce migration, ID bounds validation, no phantom Primary DB."""
+    from utils.league import (
+        get_league_announce_channel_ids,
+        provision_secondary_league_roles,
+        reconcile_secondary_on_start,
+    )
+
+    primary_id, sec_id = 3100, 3200
+    req_ch = _FakeChannel(9100, primary_id)
+    mgr_role = SimpleNamespace(id=999, name="Elo Bot Manager", mention="<@&999>")
+    primary_guild = _make_guild(primary_id, "FreshPrimary", channels=[req_ch], roles=[mgr_role])
+    sec_guild = _make_guild(sec_id, "LegacySec", manage_roles=True, roles=[mgr_role])
+
+    # Legacy secondary has settings.league_announce_channel_ids before ever migrating
+    with elo_db.db_connection(sec_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT OR REPLACE INTO settings (guild_id, league_announce_channel_ids) VALUES (?, ?)",
+            (sec_id, "[777123]"),
+        )
+        conn.commit()
+
+    scdb.create_group(primary_id, "FreshGroup", 9100)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(sec_id, True)
+
+    guilds = {primary_id: primary_guild, sec_id: sec_guild}
+    bot = SimpleNamespace(
+        user=SimpleNamespace(id=1),
+        get_guild=lambda gid: guilds.get(gid),
+        get_channel=lambda cid: req_ch if cid == 9100 else None,
+        get_user=lambda _uid: None,
+        get_cog=lambda _name: None,
+    )
+    cog = ServerGroupsCog(bot)
+
+    # 1. Approving migrates legacy secondary's announce channels before linking
+    #    and provisioning/reconciling does NOT create a phantom Primary .db
+    monkeypatch.setattr(cog, "_start_provision_task", lambda _p, _g: None)
+    req = scdb.create_group_request(sec_id, primary_id, 50)
+    ok, _msg = run(
+        cog.process_request_decision("approve", req["id"], actor_guild_id=primary_id, actor_user_id=1)
+    )
+    assert ok is True
+    assert get_league_announce_channel_ids(sec_id) == [777123]
+
+    assert elo_db.db_exists(primary_id) is False
+    run(provision_secondary_league_roles(bot, primary_id, sec_guild))
+    run(reconcile_secondary_on_start(bot, sec_guild))
+    assert elo_db.db_exists(primary_id) is False
+
+    # 2. Invalid IDs (<= 0 or > 64-bit SQLite int) return clean embeds without OverflowError
+    ctx_p = _make_ctx(primary_guild, bot, user_id=1)
+    huge = 10**30
+    for cmd_fn, bad_val in [
+        (cog.group_approve.callback, huge),
+        (cog.group_approve.callback, 0),
+        (cog.group_deny.callback, huge),
+        (cog.group_block.callback, -5),
+        (cog.group_block.callback, huge),
+        (cog.group_unblock.callback, huge),
+    ]:
+        ctx_p.sent.clear()
+        run(cmd_fn(cog, ctx_p, bad_val))
+        assert len(ctx_p.sent) == 1
+        assert "Invalid" in ctx_p.sent[0].kwargs["embed"].title
+    assert scdb.list_blocked_guilds(primary_id) == []

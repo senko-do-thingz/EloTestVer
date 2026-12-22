@@ -239,6 +239,11 @@ class ServerControlCog(commands.Cog):
         import utils.league as _league_mod
 
         await _league_mod.cancel_secondary_sync_task(guild.id)
+        reporting_cog = self.bot.get_cog("ReportingCog") if hasattr(self.bot, "get_cog") else None
+        if reporting_cog is not None and hasattr(
+            reporting_cog, "cancel_pending_reports_for_guild"
+        ):
+            reporting_cog.cancel_pending_reports_for_guild(guild.id)
 
         extra = "\n*(The bot was already shut down on this server.)*" if not was_active else ""
         await ctx.send(

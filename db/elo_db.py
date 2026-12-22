@@ -118,16 +118,17 @@ def list_all_db_paths() -> list[str]:
 
     def _maybe_add(candidate: str) -> None:
         gid = _extract_guild_id_from_db_path(candidate)
-        if gid is not None:
-            if is_linked_secondary(gid):
-                return
-            cid = gid
-            if cid in seen_canonical_ids:
-                return
-            seen_canonical_ids.add(cid)
-            preferred = get_db_path(cid)
-            if os.path.isfile(preferred):
-                candidate = preferred
+        if gid is None:
+            return
+        if is_linked_secondary(gid):
+            return
+        cid = gid
+        if cid in seen_canonical_ids:
+            return
+        seen_canonical_ids.add(cid)
+        preferred = get_db_path(cid)
+        if os.path.isfile(preferred):
+            candidate = preferred
         abs_p = os.path.abspath(candidate)
         if abs_p not in seen_abs:
             seen_abs.add(abs_p)

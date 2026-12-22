@@ -337,8 +337,14 @@ def remove_league_announce_channel_id(guild_id: int, channel_id: int) -> bool:
     gid = int(guild_id)
     _ensure_local_announce_migrated(gid)
     removed = remove_local_announce_channel_id(gid, int(channel_id))
-    set_meta(_announce_migrated_key(gid), "1")
+    if removed or not is_linked_secondary(gid):
+        set_meta(_announce_migrated_key(gid), "1")
     return removed
+
+
+def ensure_local_announce_migrated(guild_id: int) -> None:
+    """Public hook to migrate legacy local announce channels before linking."""
+    _ensure_local_announce_migrated(guild_id)
 
 
 def get_league_announce_channels(guild: discord.Guild) -> list[discord.TextChannel]:
@@ -761,7 +767,7 @@ async def _provision_secondary_league_roles_unlocked(
     if require_active and not is_server_active(secondary_guild.id):
         return {"created": 0, "reused": 0, "failed": 0, "backfilled": 0}
 
-    leagues = get_leagues(primary_guild_id)
+    leagues = get_leagues(primary_guild_id) if db_exists(primary_guild_id) else []
     if not leagues:
         return {"created": 0, "reused": 0, "failed": 0, "backfilled": 0}
 
@@ -986,7 +992,7 @@ async def reconcile_secondary_on_start(
             return {"removed": 0, "created": 0, "reused": 0, "failed": 0, "backfilled": 0, "stripped_stale": 0}
 
         primary_id = resolve_canonical_guild_id(secondary_guild.id)
-        primary_leagues = get_leagues(primary_id)
+        primary_leagues = get_leagues(primary_id) if db_exists(primary_id) else []
         primary_names = {row[0].casefold() for row in primary_leagues}
         primary_guild = bot.get_guild(primary_id) if bot else None
         primary_roles = (

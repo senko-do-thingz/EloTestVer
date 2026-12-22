@@ -111,13 +111,6 @@ class AdminEloDecayCog(AdminEloBaseCog):
     def _chunk_decay_summary(lines: list[str], *, max_len: int = 3800) -> list[str]:
         return chunk_decay_summary(lines, max_len=max_len)
 
-    async def _announce_league_changes(
-        self,
-        guild: discord.Guild,
-        league_changes_file: str,
-    ) -> None:
-        await announce_league_changes(guild, league_changes_file)
-
     # ------------------------------------------------------------------
     # Commands
     # ------------------------------------------------------------------

@@ -1131,6 +1131,8 @@ def block_guild(
     """
     pid = int(primary_guild_id)
     bid = int(blocked_guild_id)
+    if bid <= 0:
+        raise ValueError("Invalid server ID.")
     if pid == bid:
         raise ValueError("A server cannot block itself.")
 
