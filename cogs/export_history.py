@@ -173,7 +173,10 @@ class ExportCog(commands.GroupCog, name="export", description="Export your data 
                 await interaction.followup.send(
                     embed=discord.Embed(
                         title="Player Not Registered",
-                        description="You are not registered. Use `-register <name>` to sign up!",
+                        description=(
+                            "You are not registered yet. "
+                            "Please use `/register` or `-register <name>` to register."
+                        ),
                         color=discord.Color.red(),
                     )
                 )

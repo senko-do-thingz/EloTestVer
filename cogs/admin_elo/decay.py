@@ -246,8 +246,8 @@ class AdminEloDecayCog(AdminEloBaseCog):
                 embed=discord.Embed(
                     title="Next Elo Decay",
                     description=(
-                        "Dev mode is disabled, `-decay` only reports the "
-                        "countdown here\n\n"
+                        "Dev mode is currently disabled, so `-decay` only displays "
+                        "the countdown.\n\n"
                         f"Next automatic Elo decay: <t:{ts}:R> (<t:{ts}:F>)."
                     ),
                     color=discord.Color.blue(),
@@ -270,9 +270,9 @@ class AdminEloDecayCog(AdminEloBaseCog):
                 f"{season_end_notice(pre_season, auto_clear_registrations=True)}\n\n"
                 f"**Season/Month transition:** Season {old_season}, Month {old_month} "
                 f"-> Season {new_season}, Month {new_month}\n\n"
-                f"Instead of Elo decay, the bot will export Season {pre_season}'s "
-                f"leaderboard archive (current Month + season Overall), then run "
-                f"`-c_reg` automatically, before moving on."
+                f"Instead of applying Elo decay, the bot will export Season {pre_season}'s "
+                f"final monthly and overall leaderboards, run `-c_reg` automatically, "
+                f"and advance to the next season."
             )
             embed = discord.Embed(
                 title="Season End Confirmation",
@@ -293,12 +293,13 @@ class AdminEloDecayCog(AdminEloBaseCog):
             preview_chunks = self._chunk_decay_summary(preview_lines)
 
             header = (
-                f"**This function affects all player stats.** Are you sure you want to "
-                f"apply Elo decay? React with {YES_EMOJI} to confirm or {NO_EMOJI} to "
-                f"cancel within 5 minutes.\n\n"
+                f"**Warning: This action affects all player statistics.** Are you sure "
+                f"you wish to apply Elo decay? Please react with {YES_EMOJI} to confirm "
+                f"or {NO_EMOJI} to cancel within 5 minutes.\n\n"
                 f"**Season/Month transition:** Season {old_season}, Month {old_month} "
                 f"-> Season {new_season}, Month {new_month}\n\n"
-                f"**Preview of Elo changes ({len(preview_changes)} player(s) affected):**\n"
+                f"**Preview of Elo changes ({len(preview_changes)} "
+                f"{'player' if len(preview_changes) == 1 else 'players'} affected):**\n"
             )
 
             embed = discord.Embed(
@@ -371,8 +372,8 @@ class AdminEloDecayCog(AdminEloBaseCog):
                         },
                     )
             else:
-                embed.title = "Elo Decay Canceled"
-                embed.description = "Elo decay has been canceled."
+                embed.title = "Elo Decay Cancelled"
+                embed.description = "Elo decay has been cancelled."
                 embed.color = discord.Color.red()
 
             await self._remove_bot_reactions(message)
@@ -381,7 +382,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
             await self._remove_bot_reactions(message)
             await message.edit(
                 embed=discord.Embed(
-                    title="Timeout",
+                    title="Timed Out",
                     description="Elo decay confirmation timed out. Please try again.",
                     color=discord.Color.red(),
                 )
@@ -426,10 +427,10 @@ class AdminEloDecayCog(AdminEloBaseCog):
         # next season without an extra manual step.
         result = await clear_all_registrations(self.bot, ctx.guild.id)
         c_reg_log_line = (
-            f"Ran `-c_reg` automatically: {result.players_cleared} registered "
-            "player(s) and their stats permanently deleted. League role "
-            f"cleanup: {result.roles.removed} removed, {result.roles.failed} "
-            f"failed, {result.roles.not_found} not found in server."
+            f"Ran `-c_reg` automatically: permanently deleted {result.players_cleared} "
+            f"registered {'player' if result.players_cleared == 1 else 'players'} and their stats. "
+            f"League role cleanup: {result.roles.removed} removed, {result.roles.failed} "
+            f"failed, {result.roles.not_found} not found in the server."
             if result.players_cleared
             else "Ran `-c_reg` automatically: no registered players to clear."
         )
@@ -514,8 +515,8 @@ class AdminEloDecayCog(AdminEloBaseCog):
 
         embed.title = "Elo Decay Applied"
         embed.description = (
-            "Elo decay has been applied successfully, and monthly stats "
-            "have been reset!\n\n"
+            "Elo decay has been applied and monthly statistics "
+            "have been reset.\n\n"
             f"**Season/Month transition:** Season {old_season}, Month "
             f"{old_month} -> Season {new_season}, Month {new_month}\n\n"
             f"**File export log:**\n- {month_log_line}\n- {purge_log_line}\n\n"
@@ -546,9 +547,9 @@ class AdminEloDecayCog(AdminEloBaseCog):
         embed = discord.Embed(
             title="Confirm Elo Reset",
             description=(
-                f"**This function affects all player stats**, Are you sure you want to "
-                f"reset all players' Elo to 500? React with {YES_EMOJI} to confirm or "
-                f"{NO_EMOJI} to cancel within 5 minutes."
+                f"**Warning: This action affects all player statistics.** Are you sure "
+                f"you wish to reset all players' Elo to 500? Please react with {YES_EMOJI} "
+                f"to confirm or {NO_EMOJI} to cancel within 5 minutes."
             ),
             color=discord.Color.orange(),
         )
@@ -596,8 +597,8 @@ class AdminEloDecayCog(AdminEloBaseCog):
                     )
             else:
                 embed = discord.Embed(
-                    title="Elo Reset Canceled",
-                    description="Reset Elo operation has been canceled.",
+                    title="Elo Reset Cancelled",
+                    description="The Elo reset has been cancelled.",
                     color=discord.Color.red(),
                 )
             await self._remove_bot_reactions(message)
@@ -606,8 +607,8 @@ class AdminEloDecayCog(AdminEloBaseCog):
             await self._remove_bot_reactions(message)
             await message.edit(
                 embed=discord.Embed(
-                    title="Timeout",
-                    description="Reset confirmation timed out. Please try again.",
+                    title="Timed Out",
+                    description="Elo reset confirmation timed out. Please try again.",
                     color=discord.Color.red(),
                 )
             )

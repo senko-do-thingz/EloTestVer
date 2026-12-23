@@ -65,7 +65,7 @@ def test_nickname_sets_own_guild_without_server_id(monkeypatch):
 
     _run(cog.nickname.callback(cog, ctx, args="MyServer"))
     assert saved[111111111111111111] == "MyServer"
-    assert sent[-1][1]["embed"].title == "Nickname Set"
+    assert sent[-1][1]["embed"].title == "Nickname Updated"
 
 
 def test_nickname_blocks_other_guild_from_regular_server(monkeypatch):
@@ -95,7 +95,7 @@ def test_nickname_allows_other_guild_from_private_guild(monkeypatch):
 
     _run(cog.nickname.callback(cog, ctx, args="222222222222222222 PartnerSrv"))
     assert saved[222222222222222222] == "PartnerSrv"
-    assert sent[-1][1]["embed"].title == "Nickname Set"
+    assert sent[-1][1]["embed"].title == "Nickname Updated"
 
 
 def test_counting_blocks_other_guild_from_regular_server():

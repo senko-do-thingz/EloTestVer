@@ -95,8 +95,8 @@ Administrator commands require the configured `Elo Bot Manager` role unless a sp
 
 | Purpose | Command | Notes |
 | --- | --- | --- |
-| Register another player | `-register_o` / `-register_oid` | By mention or Discord ID |
-| Rename another player | `-rename_o` / `-rename_oid` | By mention or Discord ID |
+| Register another player | `-register_o` | By mention or Discord ID |
+| Rename another player | `-rename_o` | By mention or Discord ID |
 | Administrator match report | `-ad_rp` | By Discord IDs |
 | Update ratings and counts | `-set_e`, `-set_w`, `-set_l`, `-set_stats` | See `-adhelp` for arguments |
 | Reset Elo | `-reset_e` | Requires confirmation |

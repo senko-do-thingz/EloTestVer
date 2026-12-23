@@ -125,12 +125,13 @@ class RevertCog(commands.Cog):
                 missing.append(f"<@{winner_row.player_id}>")
             if not loser_player:
                 missing.append(f"<@{loser_row.player_id}>")
+            if len(missing) == 2:
+                missing_text = f"{missing[0]} and {missing[1]} are"
+            else:
+                missing_text = f"{missing[0]} is"
             await ctx.send(embed=discord.Embed(
                 title="Revert Error",
-                description=(
-                    "Cannot revert: " + ", ".join(missing) +
-                    " is no longer registered."
-                ),
+                description=f"Cannot revert: {missing_text} no longer registered.",
                 color=discord.Color.red(),
             ))
             return
@@ -174,7 +175,7 @@ class RevertCog(commands.Cog):
                 f"{loser_name}: **{target_loser_elo}** ({cur_loser_elo} "
                 f"{'+' if loser_delta >= 0 else '-'} {abs(loser_delta)})\n\n"
                 f"This match will also be deleted from match history.\n"
-                f"Admin ({ctx.author.mention}), please react with {YES_EMOJI} to confirm or "
+                f"{ctx.author.mention}, please react with {YES_EMOJI} to confirm or "
                 f"{NO_EMOJI} to cancel within 5 minutes."
             ),
             color=discord.Color.orange(),
@@ -196,9 +197,9 @@ class RevertCog(commands.Cog):
             if str(reaction.emoji) != YES_EMOJI:
                 await self._remove_bot_reactions(message)
                 await message.edit(embed=discord.Embed(
-                    title="Match Revert Canceled",
+                    title="Match Revert Cancelled",
                     description=(
-                        "The match revert has been canceled.\n"
+                        "The match revert has been cancelled.\n"
                         "No Elo changes were applied.\n"
                         f"**{winner_name}**: {cur_winner_elo}\n"
                         f"**{loser_name}**: {cur_loser_elo}"
@@ -209,9 +210,9 @@ class RevertCog(commands.Cog):
         except asyncio.TimeoutError:
             await self._remove_bot_reactions(message)
             await message.edit(embed=discord.Embed(
-                title="Match Revert Timeout",
+                title="Match Revert Timed Out",
                 description=(
-                    "Match revert canceled due to timeout. Please try again.\n"
+                    "Match revert confirmation timed out. Please try again.\n"
                     "No Elo changes were applied.\n"
                     f"**{winner_name}**: {cur_winner_elo}\n"
                     f"**{loser_name}**: {cur_loser_elo}"
@@ -247,7 +248,7 @@ class RevertCog(commands.Cog):
                 await ctx.send(embed=discord.Embed(
                     title="Revert Error",
                     description=(
-                        "Revert canceled: a player's matches count would drop below 0."
+                        "Revert cancelled: a player's match count cannot drop below 0."
                     ),
                     color=discord.Color.red(),
                 ))
@@ -367,13 +368,13 @@ class RevertCog(commands.Cog):
         if isinstance(error, commands.CheckFailure):
             await ctx.send(embed=discord.Embed(
                 title="Permission Denied",
-                description="You do not have permission to use this command.",
+                description="You do not have permission to use this admin command.",
                 color=discord.Color.red(),
             ))
         elif isinstance(error, commands.MissingRequiredArgument):
             await ctx.send(embed=discord.Embed(
                 title="Revert Error",
-                description=f"Missing arguments.\n{self._REVERT_USAGE}",
+                description=f"Missing Match ID.\n{self._REVERT_USAGE}",
                 color=discord.Color.red(),
             ))
         elif isinstance(error, commands.BadArgument):

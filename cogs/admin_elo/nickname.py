@@ -106,13 +106,15 @@ class AdminEloNicknameCog(commands.Cog, name="AdminEloNickname"):
         old_name = get_nickname(target_id)
         set_nickname(target_id, name)
 
+        desc = (
+            f"Updated server `{target_id}`'s nickname from `{old_name}` to `{name}`."
+            if old_name
+            else f"Set server `{target_id}`'s nickname to `{name}`."
+        )
         await ctx.send(
             embed=discord.Embed(
-                title="Nickname Set",
-                description=(
-                    f"Server `{target_id}` nickname: "
-                    f"{f'`{old_name}` -> ' if old_name else ''}`{name}`"
-                ),
+                title="Nickname Updated",
+                description=desc,
                 color=discord.Color.green(),
             )
         )

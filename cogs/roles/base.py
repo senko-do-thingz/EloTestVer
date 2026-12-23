@@ -127,8 +127,8 @@ class RolesBaseCog(commands.Cog):
             embed=discord.Embed(
                 title="Primary Server Unavailable",
                 description=(
-                    "Could not resolve the group's primary server right now. "
-                    "Please retry from the primary server."
+                    "Could not reach this group's primary server at present. "
+                    "Please try again from the primary server."
                 ),
                 color=discord.Color.red(),
             )
@@ -361,27 +361,26 @@ class RolesBaseCog(commands.Cog):
             row = cursor.fetchone()
 
         if not row:
-            header = f"**Your league:** - *({ctx.author.display_name} is not registered)*"
+            header = "**Your league:** None *(not registered yet)*"
             footer = (
-                "*Register with `-register <name>` to get a league by Elo after you "
-                "play matches.*"
+                "*Please register with `/register` or `-register <name>` and play "
+                "a match to be placed into a league.*"
             )
             return header, footer
 
         elo, gw, gl = int(row[0]), int(row[1]), int(row[2])
         if gw + gl <= 0:
-            header = "**Your league:** - *(no wins or losses yet)*"
+            header = "**Your league:** None *(no matches played yet)*"
             footer = (
-                "*Play at least one set (record a win or loss) to be placed into a "
-                "league by Elo.*"
+                "*Play at least one match to be placed into a league.*"
             )
             return header, footer
 
         lname = pick_league_name_for_elo(leagues, elo)
         if lname is None:
-            header = "**Your league:** - *(Elo is outside every configured range)*"
+            header = "**Your league:** None *(outside current league ranges)*"
             footer = (
-                "*Your Elo does not fall into any league bracket yet.*"
+                "*Your Elo does not currently fall within any league range.*"
             )
             return header, footer
 

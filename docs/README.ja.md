@@ -92,8 +92,8 @@ EloBotは、プレイヤー登録、試合結果の報告、Elo計算、ラン�
 
 | 機能 | コマンド |
 | --- | --- |
-| 他プレイヤーの登録 | `-register_o`、`-register_oid` |
-| 他プレイヤーの名前変更 | `-rename_o`、`-rename_oid` |
+| 他プレイヤーの登録 | `-register_o` |
+| 他プレイヤーの名前変更 | `-rename_o` |
 | IDによる試合報告 | `-ad_rp` |
 | Eloや統計の編集 | `-set_e`、`-set_w`、`-set_l`、`-set_stats` |
 | Eloリセット | `-reset_e` |

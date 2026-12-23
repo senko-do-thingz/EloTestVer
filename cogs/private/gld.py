@@ -21,11 +21,10 @@ class PrivateGldCog(commands.Cog, name="PrivateGld"):
             return
 
         if not db_exists(server_id):
-            db_path = get_db_path(server_id).replace("\\", "/")
             await ctx.send(
                 embed=discord.Embed(
                     title="Database Not Found",
-                    description=f"No database found for server ID **{server_id}** (`{db_path}`).",
+                    description=f"No database was found for server `{server_id}`.",
                     color=discord.Color.red(),
                 )
             )
@@ -41,7 +40,7 @@ class PrivateGldCog(commands.Cog, name="PrivateGld"):
             await ctx.send(
                 embed=discord.Embed(
                     title="No Players Found",
-                    description=f"No players registered in server **{server_id}**.",
+                    description=f"No players are registered in server `{server_id}`.",
                     color=discord.Color.orange(),
                 )
             )
@@ -73,7 +72,11 @@ class PrivateGldCog(commands.Cog, name="PrivateGld"):
         buf.seek(0)
 
         await ctx.send(
-            content=f"Dev Mode - Leaderboard data from Server {server_id}",
+            embed=discord.Embed(
+                title="Leaderboard Export",
+                description=f"Full leaderboard data for server `{server_id}`.",
+                color=discord.Color.green(),
+            ),
             file=discord.File(buf, filename=f"leaderboard_{server_id}.zip"),
         )
 

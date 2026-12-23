@@ -60,7 +60,7 @@ class SeasonDropdown(discord.ui.Select):
             await interaction.response.edit_message(
                 embed=discord.Embed(
                     title="No Months Found",
-                    description=f"No months in {season}.",
+                    description=f"No archived months were found for {season}.",
                     color=discord.Color.red(),
                 ),
                 view=None,
@@ -146,8 +146,8 @@ class MonthDropdown(discord.ui.Select):
         if not os.path.exists(os.path.join(mpath, "data.txt")):
             await interaction.response.edit_message(
                 embed=discord.Embed(
-                    title="Coming Soon",
-                    description="This leaderboard is not available yet. Stay tuned!",
+                    title="Leaderboard Unavailable",
+                    description="This leaderboard is not available yet. Please check back later.",
                     color=discord.Color.orange(),
                 ),
                 view=MonthView(
@@ -173,11 +173,14 @@ class MonthDropdown(discord.ui.Select):
                 )
             )
             await lb_view.update(interaction)
-        except Exception as e:
+        except Exception:
             await interaction.response.edit_message(
                 embed=discord.Embed(
-                    title="Error",
-                    description=str(e),
+                    title="Something Went Wrong",
+                    description=(
+                        "An unexpected error occurred whilst loading this leaderboard. "
+                        "Please try again later."
+                    ),
                     color=discord.Color.red(),
                 ),
                 view=None,

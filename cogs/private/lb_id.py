@@ -26,13 +26,10 @@ class PrivateLbIdCog(commands.Cog, name="PrivateLbId"):
             return
 
         if not db_exists(server_id):
-            db_path = get_db_path(server_id).replace("\\", "/")
             await ctx.send(
                 embed=discord.Embed(
                     title="Database Not Found",
-                    description=(
-                        f"No database found for server ID **{server_id}** (`{db_path}`)."
-                    ),
+                    description=f"No database was found for server `{server_id}`.",
                     color=discord.Color.red(),
                 )
             )
@@ -42,8 +39,8 @@ class PrivateLbIdCog(commands.Cog, name="PrivateLbId"):
         if lb_cog is None:
             await ctx.send(
                 embed=discord.Embed(
-                    title="Error",
-                    description="LeaderboardCog is not loaded.",
+                    title="Leaderboard Unavailable",
+                    description="The leaderboard module is not currently loaded.",
                     color=discord.Color.red(),
                 )
             )

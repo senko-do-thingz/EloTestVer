@@ -253,11 +253,11 @@ class Compare(commands.Cog):
             rows.append(("H2H WR (%)", "-", "-", 0))
 
         if points1 > points2:
-            winner_text = f"{name1} wins with {points1:.1f} - {points2:.1f} points"
+            winner_text = f"{name1} wins ({points1:.1f} - {points2:.1f})"
         elif points2 > points1:
-            winner_text = f"{name2} wins with {points2:.1f} - {points1:.1f} points"
+            winner_text = f"{name2} wins ({points2:.1f} - {points1:.1f})"
         else:
-            winner_text = f"It's a tie! Both players have {points1:.1f} points"
+            winner_text = f"It is a tie ({points1:.1f} points each)"
 
         return {
             "name1": name1,
@@ -304,9 +304,9 @@ class Compare(commands.Cog):
                             mention = await self._safe_fetch_mention(row[0])
             except Exception:
                 mention = ""
-            desc = "You cannot compare the same player. Please choose two different players."
+            desc = "You cannot compare a player with themselves. Please choose two different players."
             if mention:
-                desc = f"You cannot compare the same player {mention}. Please choose two different players."
+                desc = f"You cannot compare {mention} with themselves. Please choose two different players."
             await ctx.send(
                 embed=discord.Embed(
                     title="Comparison Error",
@@ -387,14 +387,14 @@ class Compare(commands.Cog):
                             mention_text = f"<@{uid}>"
                     player_list.append(f"{i}. {pname} ({mention_text})")
                 embed = discord.Embed(
-                    title="Comparison Error",
-                    description=f"Found {len(matches)} players with name containing '{search_name}':\n\n"
+                    title="Multiple Players Found",
+                    description=f"Found {len(matches)} players matching `{search_name}`:\n\n"
                     + "\n".join(player_list),
                     color=discord.Color.yellow(),
                 )
                 embed.add_field(
-                    name="",
-                    value="Please be more specific, use IDs or mention the player with @",
+                    name="\u200b",
+                    value="Please be more specific, or use their Discord ID or @mention.",
                     inline=False,
                 )
                 await ctx.send(embed=embed)
@@ -431,22 +431,41 @@ class Compare(commands.Cog):
             description = ""
             if stats1 is None and stats2 is None:
                 if user_id1 and user_id2:
-                    description = f"{await self._safe_fetch_mention(user_id1)}, {await self._safe_fetch_mention(user_id2)} are not registered. Use `-register <name>` to register."
+                    description = (
+                        f"{await self._safe_fetch_mention(user_id1)} and "
+                        f"{await self._safe_fetch_mention(user_id2)} are not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
+                    )
                 else:
-                    description = "Both players are not registered. Use `-register <name>` to register."
+                    description = (
+                        "Neither player is registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
+                    )
             elif stats1 is None:
                 if user_id1:
-                    description = f"{await self._safe_fetch_mention(user_id1)} is not registered. Use `-register <name>` to register."
+                    description = (
+                        f"{await self._safe_fetch_mention(user_id1)} is not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
+                    )
                 else:
-                    description = "The first player is not registered. Use `-register <name>` to register."
+                    description = (
+                        "The first player is not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
+                    )
             else:
                 if user_id2:
-                    description = f"{await self._safe_fetch_mention(user_id2)} is not registered. Use `-register <name>` to register."
+                    description = (
+                        f"{await self._safe_fetch_mention(user_id2)} is not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
+                    )
                 else:
-                    description = "The second player is not registered. Use `-register <name>` to register."
+                    description = (
+                        "The second player is not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
+                    )
             await ctx.send(
                 embed=discord.Embed(
-                    title="Comparison Error",
+                    title="Player Not Registered",
                     description=description,
                     color=discord.Color.red(),
                 )
@@ -465,9 +484,9 @@ class Compare(commands.Cog):
             mention = await self._safe_fetch_mention(
                 user_id1 or (user1.id if user1 else None)
             )
-            desc = "You cannot compare the same player. Please choose two different players."
+            desc = "You cannot compare a player with themselves. Please choose two different players."
             if mention:
-                desc = f"You cannot compare the same player {mention}. Please choose two different players."
+                desc = f"You cannot compare {mention} with themselves. Please choose two different players."
             await ctx.send(
                 embed=discord.Embed(
                     title="Comparison Error",
@@ -488,8 +507,9 @@ class Compare(commands.Cog):
                     mention1 = await self._safe_fetch_mention(
                         user1.id if user1 is not None else user_id1
                     )
+                label1 = f"{name1} ({mention1})" if mention1 else name1
                 lines.append(
-                    f"{name1} ({mention1}) hasn't played any sets. Cannot compare."
+                    f"{label1} has not played any sets yet and cannot be compared."
                 )
             if total2 == 0:
                 mention2 = ""
@@ -497,8 +517,9 @@ class Compare(commands.Cog):
                     mention2 = await self._safe_fetch_mention(
                         user2.id if user2 is not None else user_id2
                     )
+                label2 = f"{name2} ({mention2})" if mention2 else name2
                 lines.append(
-                    f"{name2} ({mention2}) hasn't played any sets. Cannot compare."
+                    f"{label2} has not played any sets yet and cannot be compared."
                 )
             await ctx.send(
                 embed=discord.Embed(

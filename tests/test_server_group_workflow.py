@@ -530,7 +530,7 @@ def test_round7_group_join_rejects_mother_server(group_env):
 
     run(cog.group_join.callback(cog, ctx, group_name="Alpha"))
     assert len(ctx.sent) == 1
-    assert ctx.sent[0].kwargs["embed"].title == "Not Allowed on Mother Server"
+    assert ctx.sent[0].kwargs["embed"].title == "Not Allowed on Management Server"
     assert scdb.get_pending_request_for_pair(PRIVATE_GUILD_ID, 100) is None
 
 
@@ -597,7 +597,7 @@ def test_round9_workflow_sweeper_shutdown_approve_remove_and_embed_limits(group_
         cog.process_request_decision("approve", req_gone["id"], actor_guild_id=primary_id, actor_user_id=1)
     )
     assert ok_g is False
-    assert "canceled" in msg_g.lower()
+    assert "cancelled" in msg_g.lower()
     assert scdb.get_group_request(req_gone["id"])["status"] == "canceled"
 
     # 3. sweep_expired_requests catches sqlite3.Error without propagating

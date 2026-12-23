@@ -95,8 +95,8 @@ Các lệnh quản trị thường yêu cầu role `Elo Bot Manager`, trừ khi 
 
 | Chức năng | Lệnh | Ghi chú |
 | --- | --- | --- |
-| Đăng ký hộ | `-register_o`, `-register_oid` | Theo mention hoặc Discord ID |
-| Đổi tên hộ | `-rename_o`, `-rename_oid` | Theo mention hoặc Discord ID |
+| Đăng ký hộ | `-register_o` | Theo mention hoặc Discord ID |
+| Đổi tên hộ | `-rename_o` | Theo mention hoặc Discord ID |
 | Báo cáo trận theo ID | `-ad_rp` | Quản trị viên thực hiện |
 | Điều chỉnh Elo và thống kê | `-set_e`, `-set_w`, `-set_l`, `-set_stats` | Xem `-adhelp` để biết tham số |
 | Reset Elo | `-reset_e` | Cần xác nhận |

@@ -233,7 +233,7 @@ class ReportingCog(commands.Cog):
             except (ValueError, TypeError):
                 loser = None
             if loser is None:
-                return "Could not find the mentioned user. Please make sure to properly mention the user."
+                return "Could not find the mentioned user. Please ensure that you mention them properly."
 
             if winner_score < loser_score:
                 winner_score, loser_score = loser_score, winner_score
@@ -289,7 +289,7 @@ class ReportingCog(commands.Cog):
         if winner == loser:
             await ctx.send(embed=discord.Embed(
                 title="Match Report Error",
-                description="A player cannot report a match against themselves.",
+                description="You cannot report a match against yourself.",
                 color=discord.Color.red(),
             ))
             return
@@ -312,7 +312,7 @@ class ReportingCog(commands.Cog):
                 title="Match Report Error",
                 description=(
                     f"<@{winner.id}> or <@{loser.id}> already has a pending report.\n"
-                    "Please wait until the current report is confirmed or canceled."
+                    "Please wait until the current report is confirmed or cancelled."
                 ),
                 color=discord.Color.red(),
             ))
@@ -332,13 +332,22 @@ class ReportingCog(commands.Cog):
 
             if not winner_name_row or not loser_name_row:
                 if not winner_name_row and not loser_name_row:
-                    desc = f"<@{winner.id}>, <@{loser.id}> are not registered. Use `-register <name>` to register."
+                    desc = (
+                        f"<@{winner.id}> and <@{loser.id}> are not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
+                    )
                 elif not winner_name_row:
-                    desc = f"<@{winner.id}> is not registered. Use `-register <name>` to register."
+                    desc = (
+                        f"<@{winner.id}> is not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
+                    )
                 else:
-                    desc = f"<@{loser.id}> is not registered. Use `-register <name>` to register."
+                    desc = (
+                        f"<@{loser.id}> is not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
+                    )
                 await ctx.send(embed=discord.Embed(
-                    title="Match Report Error",
+                    title="Player Not Registered",
                     description=desc,
                     color=discord.Color.red(),
                 ))
@@ -418,9 +427,9 @@ class ReportingCog(commands.Cog):
                         canceling_name = winner_name if winner in reactions[NO_EMOJI] else loser_name
                         await self._remove_bot_reactions(message)
                         await message.edit(embed=discord.Embed(
-                            title="Match Report Canceled",
+                            title="Match Report Cancelled",
                             description=(
-                                f"**{canceling_name}** canceled the match report.\n"
+                                f"**{canceling_name}** cancelled the match report.\n"
                                 "No Elo changes were applied."
                             ),
                             color=discord.Color.red(),
@@ -429,8 +438,11 @@ class ReportingCog(commands.Cog):
             except asyncio.TimeoutError:
                 await self._remove_bot_reactions(message)
                 await message.edit(embed=discord.Embed(
-                    title="Match Confirmation Timeout",
-                    description="Match report canceled due to timeout. Please try again.\nNo Elo changes were applied.",
+                    title="Match Confirmation Timed Out",
+                    description=(
+                        "The match confirmation timed out and the report has been cancelled. "
+                        "Please try again.\nNo Elo changes were applied."
+                    ),
                     color=discord.Color.red(),
                 ))
                 return
@@ -605,13 +617,13 @@ class ReportingCog(commands.Cog):
                 color=discord.Color.green(),
             ))
 
-        except Exception as e:
+        except Exception:
             logger.exception("Unexpected error in _report_impl for guild %s", ctx.guild.id)
             await ctx.send(embed=discord.Embed(
                 title="Match Report Error",
                 description=(
-                    f"An unexpected error occurred: {e}\n"
-                    "Please use the format: `-report @player1 score1 score2 @player2` or `-report @winner score @loser`"
+                    "An unexpected error occurred whilst processing the match report. "
+                    "Please try again later."
                 ),
                 color=discord.Color.red(),
             ))
@@ -646,15 +658,18 @@ class ReportingCog(commands.Cog):
         except discord.NotFound:
             await ctx.send(embed=discord.Embed(
                 title="User Not Found",
-                description="One or both users were not found with the provided Discord IDs.",
+                description="Could not find one or both users with the provided Discord IDs.",
                 color=discord.Color.red(),
             ))
             return
-        except Exception as e:
+        except Exception:
             logger.exception("fetch_user failed in _ad_rp_impl")
             await ctx.send(embed=discord.Embed(
                 title="Match Report Error",
-                description=f"An error occurred: {e}\n{self._AD_RP_USAGE}",
+                description=(
+                    "An unexpected error occurred whilst looking up those Discord IDs. "
+                    f"Please try again.\n{self._AD_RP_USAGE}"
+                ),
                 color=discord.Color.red(),
             ))
             return
@@ -663,7 +678,7 @@ class ReportingCog(commands.Cog):
             if winner == loser:
                 await ctx.send(embed=discord.Embed(
                     title="Match Report Error",
-                    description="A player cannot report a match against themselves.",
+                    description="A player cannot play a match against themselves.",
                     color=discord.Color.red(),
                 ))
                 return
@@ -721,14 +736,14 @@ class ReportingCog(commands.Cog):
 
             if not winner_data or not loser_data:
                 if not winner_data and not loser_data:
-                    desc = f"<@{winner.id}>, <@{loser.id}> are not registered."
+                    desc = f"<@{winner.id}> and <@{loser.id}> are not registered yet."
                 elif not winner_data:
-                    desc = f"<@{winner.id}> is not registered."
+                    desc = f"<@{winner.id}> is not registered yet."
                 else:
-                    desc = f"<@{loser.id}> is not registered."
+                    desc = f"<@{loser.id}> is not registered yet."
                 await ctx.send(embed=discord.Embed(
-                    title="Match Report Error",
-                    description=desc + " Use `-register <name>` to register.",
+                    title="Player Not Registered",
+                    description=desc + " Please use `/register` or `-register <name>` to register.",
                     color=discord.Color.red(),
                 ))
                 return
@@ -752,7 +767,7 @@ class ReportingCog(commands.Cog):
                     f"**New Elo Ratings Preview:**\n"
                     f"🏆 {winner_name}: **{new_winner_elo}** ({winner_elo} + {winner_delta})\n"
                     f"💀 {loser_name}: **{new_loser_elo}** ({loser_elo} - {abs(loser_delta)})\n\n"
-                    f"Admin ({ctx.author.mention}), please react with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 1 hour." # Modified: increased timeout to 1 hour
+                    f"{ctx.author.mention}, please react with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 1 hour." # Modified: increased timeout to 1 hour
                 ),
                 color=discord.Color.orange(),
             )
@@ -773,9 +788,9 @@ class ReportingCog(commands.Cog):
                 if str(reaction.emoji) != YES_EMOJI:
                     await self._remove_bot_reactions(message)
                     await message.edit(embed=discord.Embed(
-                        title="Match Report Canceled",
+                        title="Match Report Cancelled",
                         description=(
-                            "The match report has been canceled.\n"
+                            "The match report has been cancelled.\n"
                             "No Elo changes were applied.\n"
                             f"**{winner_name}**: {winner_elo}\n"
                             f"**{loser_name}**: {loser_elo}"
@@ -808,10 +823,10 @@ class ReportingCog(commands.Cog):
             except asyncio.TimeoutError:
                 await self._remove_bot_reactions(message)
                 await message.edit(embed=discord.Embed(
-                    title="Match Confirmation Timeout",
+                    title="Match Confirmation Timed Out",
                     description=(
-                        "Match report canceled due to timeout. Please try again.\n"
-                        "No Elo changes were applied.\n"
+                        "The match confirmation timed out and the report has been cancelled. "
+                        "Please try again.\nNo Elo changes were applied.\n"
                         f"**{winner_name}**: {winner_elo}\n"
                         f"**{loser_name}**: {loser_elo}"
                     ),
@@ -836,7 +851,10 @@ class ReportingCog(commands.Cog):
                     await self._remove_bot_reactions(message)
                     await message.edit(embed=discord.Embed(
                         title="Match Report Error",
-                        description="A player was unregistered while the report was pending. No changes applied.",
+                        description=(
+                            "One of the players was unregistered whilst the report was pending. "
+                            "No Elo changes were applied."
+                        ),
                         color=discord.Color.red(),
                     ))
                     return
@@ -957,11 +975,14 @@ class ReportingCog(commands.Cog):
                 color=discord.Color.green(),
             ))
 
-        except Exception as e:
+        except Exception:
             logger.exception("Unexpected error in _ad_rp_impl for guild %s", ctx.guild.id)
             await ctx.send(embed=discord.Embed(
                 title="Match Report Error",
-                description=f"An unexpected error occurred: {e}\n{self._AD_RP_USAGE}",
+                description=(
+                    "An unexpected error occurred whilst processing the match report. "
+                    f"Please try again later.\n{self._AD_RP_USAGE}"
+                ),
                 color=discord.Color.red(),
             ))
         finally:

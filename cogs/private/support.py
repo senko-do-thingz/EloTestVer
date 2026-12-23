@@ -4,6 +4,7 @@ from discord.ext import commands
 from db.elo_db import get_support_channel_id, set_support_channel_id
 from utils import PRIVATE_GUILD_ID, is_admin
 from utils.logger import bot_log
+from utils.private_guard import send_not_available
 
 
 class PrivateSupportCog(commands.Cog, name="PrivateSupport"):
@@ -20,7 +21,7 @@ class PrivateSupportCog(commands.Cog, name="PrivateSupport"):
     @commands.command(
         name="support",
         hidden=True,
-        help="Set or clear the channel /msg relays DM messages into (private guild only).",
+        help="Set or clear the channel where /msg direct messages are relayed (private server only).",
     )
     @commands.check(is_admin)
     async def support(
@@ -32,13 +33,7 @@ class PrivateSupportCog(commands.Cog, name="PrivateSupport"):
           -support off         - clear / disable it
         """
         if ctx.guild is None or ctx.guild.id != PRIVATE_GUILD_ID:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Not Available",
-                    description="This command is only available in the private server.",
-                    color=discord.Color.red(),
-                )
-            )
+            await send_not_available(ctx)
             return
 
         raw = ctx.message.content.strip()
@@ -48,7 +43,7 @@ class PrivateSupportCog(commands.Cog, name="PrivateSupport"):
             await ctx.send(
                 embed=discord.Embed(
                     title="Support Channel Cleared",
-                    description="/msg will no longer relay DM messages anywhere.",
+                    description="Direct message relaying for `/msg` has been disabled.",
                     color=discord.Color.orange(),
                 )
             )
@@ -88,8 +83,8 @@ class PrivateSupportCog(commands.Cog, name="PrivateSupport"):
             embed=discord.Embed(
                 title="Support Channel Set",
                 description=(
-                    f"/msg will now relay every DM message into a thread under "
-                    f"{channel.mention}, named after the sender."
+                    f"`/msg` will now relay incoming direct messages into threads under "
+                    f"{channel.mention}, named after each sender."
                 ),
                 color=discord.Color.green(),
             )

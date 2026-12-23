@@ -385,7 +385,7 @@ class TestPromptForMonthValidation:
                 FakePromptCtx(prompt), FakeInteraction(), season=1, months=[1, 3]
             )
             assert result is None
-            assert prompt.edits[0].title == "Timeout"
+            assert prompt.edits[0].title == "Timed Out"
 
         run(_body())
 
@@ -400,7 +400,7 @@ class TestPromptForMonthValidation:
             )
             assert result is None
             assert prompt.edits[0].title == "Invalid Month"
-            assert prompt.edits[1].title == "Timeout"
+            assert prompt.edits[1].title == "Timed Out"
 
         run(_body())
 

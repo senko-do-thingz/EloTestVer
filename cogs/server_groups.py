@@ -445,17 +445,24 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     handled_by=actor_user_id,
                 )
                 msg = (
-                    f"Cannot approve request `#{request_id}`: bot is no longer in "
-                    f"server `{requester_guild_id}`. Request has been canceled."
+                    f"Cannot approve request `#{request_id}`: EloBot is no longer in "
+                    f"server `{requester_guild_id}`. The request has been cancelled."
                 )
                 if interaction is not None:
-                    await interaction.response.send_message(msg, ephemeral=True)
+                    await interaction.response.send_message(
+                        embed=discord.Embed(
+                            title="Join Request Cancelled",
+                            description=msg,
+                            color=discord.Color.red(),
+                        ),
+                        ephemeral=True,
+                    )
                 if canceled or fallback_msg is not None:
                     await self._disable_request_message(
                         canceled or req,
-                        status_title=f"Join Request #{request_id} Canceled",
+                        status_title=f"Join Request #{request_id} Cancelled",
                         status_note=(
-                            f"Request from `{requester_guild_id}` canceled: "
+                            f"Request from `{requester_guild_id}` cancelled: "
                             "EloBot is no longer in that server."
                         ),
                         color=discord.Color.light_grey(),
@@ -466,11 +473,18 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             me = getattr(target_guild, "me", None)
             if me is None or not getattr(me.guild_permissions, "manage_roles", False):
                 msg = (
-                    f"Cannot approve request `#{request_id}`: bot lacks `Manage Roles` "
-                    f"on {self._guild_label(requester_guild_id)}."
+                    f"Cannot approve request `#{request_id}`: EloBot does not have "
+                    f"the `Manage Roles` permission on {self._guild_label(requester_guild_id)}."
                 )
                 if interaction is not None:
-                    await interaction.response.send_message(msg, ephemeral=True)
+                    await interaction.response.send_message(
+                        embed=discord.Embed(
+                            title="Missing Bot Permission",
+                            description=msg,
+                            color=discord.Color.red(),
+                        ),
+                        ephemeral=True,
+                    )
                 return False, msg
 
             if is_group_primary(requester_guild_id) or is_linked_secondary(requester_guild_id):
@@ -891,12 +905,12 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         confirm_embed = discord.Embed(
             title="Confirm Group Disband",
             description=(
-                f"Are you sure you want to disband group "
+                f"Are you sure you wish to disband group "
                 f"**{discord.utils.escape_markdown(grp['group_name'])}**?\n"
                 f"- **{len(linked_ids)}** linked server(s) will be unlinked and have their "
-                "bot-provisioned league roles cleaned up.\n"
+                "bot-created league roles cleaned up.\n"
                 "- All pending join requests and blocklist entries will be cleared.\n\n"
-                f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
+                f"Please react with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
             ),
             color=discord.Color.orange(),
         )
@@ -944,8 +958,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 ctx,
                 message,
                 embed=discord.Embed(
-                    title="Disband Canceled",
-                    description="Group disband has been canceled.",
+                    title="Disband Cancelled",
+                    description="The group disband has been cancelled.",
                     color=discord.Color.red(),
                 ),
             )
@@ -996,8 +1010,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         for req in canceled_reqs:
             await self._disable_request_message(
                 req,
-                status_title=f"Join Request #{req['id']} Canceled",
-                status_note="Group was disbanded by Primary admin.",
+                status_title=f"Join Request #{req['id']} Cancelled",
+                status_note="The group was disbanded by a primary server admin.",
                 color=discord.Color.light_grey(),
             )
         partial_cleanup = 0
@@ -1020,7 +1034,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 title="Server Group Disbanded",
                 description=(
                     f"Group **{discord.utils.escape_markdown(grp['group_name'])}** has been disbanded.\n"
-                    f"Unlinked **{len(unlinked_ids)}** server(s) and canceled **{len(canceled_reqs)}** pending request(s)."
+                    f"Unlinked **{len(unlinked_ids)}** server(s) and cancelled **{len(canceled_reqs)}** pending request(s)."
                     f"{cleanup_note}"
                 ),
                 color=discord.Color.green(),
@@ -1045,9 +1059,9 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         if guild.id == PRIVATE_GUILD_ID:
             await ctx.send(
                 embed=discord.Embed(
-                    title="Not Allowed on Mother Server",
+                    title="Not Allowed on Management Server",
                     description=(
-                        "The Mother/management server cannot join another server's "
+                        "The management server cannot join another server's "
                         "group as a linked secondary."
                     ),
                     color=discord.Color.red(),
@@ -1063,7 +1077,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                     title="Missing Manage Roles Permission",
                     description=(
                         "EloBot requires the **`Manage Roles`** permission on this server "
-                        "before joining a server group so it can synchronize league roles."
+                        "before joining a server group so it can synchronise league roles."
                     ),
                     color=discord.Color.red(),
                 )
@@ -1170,7 +1184,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                         f"If approved into **{discord.utils.escape_markdown(grp['group_name'])}**, "
                         "this server will switch to the Primary server's Elo database & archives "
                         "(your local data will be hidden until you run `-group_leave`).\n\n"
-                        f"React with {YES_EMOJI} to send the join request anyway, or {NO_EMOJI} to cancel."
+                        f"Please react with {YES_EMOJI} to send the join request anyway, or {NO_EMOJI} to cancel within 5 minutes."
                     ),
                     color=discord.Color.orange(),
                 )
@@ -1807,7 +1821,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             title=f"Server Group - {grp['group_name']}",
             color=discord.Color.blurple(),
         )
-        embed.add_field(name="This Server Role", value=role_label, inline=True)
+        embed.add_field(name="Group Role", value=role_label, inline=True)
         embed.add_field(name="Primary Server", value=self._guild_label(primary_id), inline=True)
 
         if ctx.guild.id == primary_id:

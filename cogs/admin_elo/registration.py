@@ -299,8 +299,8 @@ class AdminEloRegistrationCog(AdminEloBaseCog):
                     )
                     embed.color = discord.Color.green()
             else:
-                embed.title = "Clear Canceled"
-                embed.description = "Clearing all registered player data has been canceled."
+                embed.title = "Clear Cancelled"
+                embed.description = "Clearing all registered player data has been cancelled."
                 embed.color = discord.Color.red()
 
             await self._remove_bot_reactions(message)
@@ -309,7 +309,7 @@ class AdminEloRegistrationCog(AdminEloBaseCog):
             await self._remove_bot_reactions(message)
             await message.edit(
                 embed=discord.Embed(
-                    title="Timeout",
+                    title="Timed Out",
                     description="Clear-all confirmation timed out. Please try again.",
                     color=discord.Color.red(),
                 )

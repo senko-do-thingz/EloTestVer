@@ -46,18 +46,19 @@ class PrivateStCog(commands.Cog, name="PrivateSt"):
         self, ctx: commands.Context, most_played_with: list[str], cursor, player_id: str
     ) -> str:
         if not most_played_with:
-            return "Play at least 1 set to see your dream person"
+            return "Play at least 1 set to see your most frequent opponent."
         formatted_list = []
         for name in most_played_with:
             cursor.execute("SELECT id FROM players WHERE name = ?", (name,))
             row = cursor.fetchone()
             games = get_opponent_games(cursor, player_id, name)
+            game_word = "game" if games == 1 else "games"
             if row:
                 uid = int(row[0])
                 mention = await self._safe_fetch_mention(uid)
-                formatted_list.append(f"**{name}** ({mention}) - {games} games")
+                formatted_list.append(f"**{name}** ({mention}) - {games} {game_word}")
             else:
-                formatted_list.append(f"**{name}** - {games} games")
+                formatted_list.append(f"**{name}** - {games} {game_word}")
         return "; ".join(formatted_list)
 
     @commands.command(name="st", hidden=True)
@@ -68,13 +69,10 @@ class PrivateStCog(commands.Cog, name="PrivateSt"):
             return
 
         if not db_exists(server_id):
-            db_path = get_db_path(server_id).replace("\\", "/")
             await ctx.send(
                 embed=discord.Embed(
                     title="Database Not Found",
-                    description=(
-                        f"No database found for server ID **{server_id}** (`{db_path}`)."
-                    ),
+                    description=f"No database was found for server `{server_id}`.",
                     color=discord.Color.red(),
                 )
             )

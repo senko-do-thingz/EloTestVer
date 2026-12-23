@@ -341,7 +341,7 @@ async def _reject_wrong_user(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(
         embed=discord.Embed(
             title="Not Your Menu",
-            description="Run the help command yourself to use an interactive menu.",
+            description="Please run the help command yourself to use this interactive menu.",
             color=discord.Color.red(),
         ),
         ephemeral=True,
@@ -692,8 +692,8 @@ class HelpCog(commands.Cog):
                     embed=discord.Embed(
                         title="Command Not Found",
                         description=(
-                            f"No help entry for `{command}`.\n"
-                            "Use `-help` without arguments to see all commands."
+                            f"No command named `{command}` was found.\n"
+                            "Please use `-help` on its own to view all available commands."
                         ),
                         color=discord.Color.red(),
                     )
@@ -724,7 +724,7 @@ class HelpCog(commands.Cog):
     @app_commands.autocomplete(command=help_command_autocomplete)
     @app_commands.guild_only()
     async def help_command(
-        self, ctx: commands.Context, command: str | None = None
+        self, ctx: commands.Context, *, command: str | None = None
     ):
         await self._help_impl(ctx, command)
 
@@ -758,7 +758,7 @@ class HelpCog(commands.Cog):
                 season, month = get_season_month(canonical_id)
                 season_text = f"Season: {season}, Month: {month}"
             else:
-                season_text = "Not initialized yet"
+                season_text = "Not initialised yet"
             bot_status_text = "Active" if is_server_active(ctx.guild.id) else "Shut down"
         else:
             season_text = "Not available outside a server"
@@ -771,8 +771,8 @@ class HelpCog(commands.Cog):
             name="\u200b",
             value=(
                 "Thank you for using EloBot!\n"
-                "If you encounter any issues or have suggestions, use "
-                "/msg to contact <@674610469977194521>."
+                "If you encounter any issues or have suggestions, please use "
+                "`/msg` to contact <@674610469977194521>."
             ),
             inline=False,
         )
@@ -789,7 +789,7 @@ class HelpCog(commands.Cog):
     @app_commands.autocomplete(command=adhelp_command_autocomplete)
     @app_commands.guild_only()
     @commands.check(is_admin)
-    async def adhelp(self, ctx: commands.Context, command: str | None = None):
+    async def adhelp(self, ctx: commands.Context, *, command: str | None = None):
         guild_id = ctx.guild.id if ctx.guild else None
         if command:
             entry = _lookup_command_help_scoped(command, guild_id)
@@ -798,8 +798,8 @@ class HelpCog(commands.Cog):
                     embed=discord.Embed(
                         title="Command Not Found",
                         description=(
-                            f"No help entry for `{command}`.\n"
-                            "Use `-adhelp` without arguments to see all admin commands."
+                            f"No command named `{command}` was found.\n"
+                            "Please use `-adhelp` on its own to view all admin commands."
                         ),
                         color=discord.Color.red(),
                     )

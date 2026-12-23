@@ -66,10 +66,15 @@ class MatchIdsCog(commands.Cog):
         buf = workbook_to_file_bytes(workbook)
 
         filename = f"{_sanitize_filename(nickname)}_match_ids.xlsx"
+        record_word = "record" if len(rows) == 1 else "records"
         await ctx.send(
-            content=(
-                f"Match ID export - {len(rows)} match row(s). "
-                "Use a `Match ID` with `-revert <match_id>` to undo that match."
+            embed=discord.Embed(
+                title="Match ID Export",
+                description=(
+                    f"Exported **{len(rows)}** match {record_word}. "
+                    "Use a `Match ID` with `-revert <match_id>` to undo a match."
+                ),
+                color=discord.Color.green(),
             ),
             file=discord.File(buf, filename=filename),
         )
@@ -90,7 +95,7 @@ class MatchIdsCog(commands.Cog):
             await ctx.send(
                 embed=discord.Embed(
                     title="Permission Denied",
-                    description="You do not have permission to use this command.",
+                    description="You do not have permission to use this admin command.",
                     color=discord.Color.red(),
                 )
             )

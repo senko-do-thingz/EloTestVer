@@ -170,13 +170,13 @@ class AdminEloSettersCog(AdminEloBaseCog):
                         )
             else:
                 result_embed = discord.Embed(
-                    title="Operation Canceled",
+                    title="Action Cancelled",
                     description=cancel_desc,
                     color=discord.Color.red(),
                 )
         except asyncio.TimeoutError:
             result_embed = discord.Embed(
-                title="Timeout",
+                title="Timed Out",
                 description=timeout_desc,
                 color=discord.Color.red(),
             )
@@ -209,11 +209,11 @@ class AdminEloSettersCog(AdminEloBaseCog):
             column="elo",
             value=elo,
             confirm_title="Confirm Elo Change",
-            confirm_desc=f"Are you sure you want to set {player_name}'s Elo to {elo}?",
+            confirm_desc=f"Are you sure you wish to set {player_name}'s Elo to {elo}?",
             updated_title="Elo Updated",
             updated_desc=f"{player_name}'s Elo has been set to {elo}.",
-            cancel_desc="Set Elo operation has been canceled.",
-            timeout_desc="Set Elo confirmation timed out. Please try again.",
+            cancel_desc=f"The Elo update for {player_name} has been cancelled.",
+            timeout_desc="Elo update confirmation timed out. Please try again.",
         )
 
     @commands.hybrid_command(
@@ -236,12 +236,12 @@ class AdminEloSettersCog(AdminEloBaseCog):
             player_name=player_name,
             column="games_won",
             value=wins,
-            confirm_title="Confirm Action",
-            confirm_desc=f"Are you sure you want to set {player_name}'s games won to {wins}?",
+            confirm_title="Confirm Win Count Update",
+            confirm_desc=f"Are you sure you wish to set {player_name}'s wins to {wins}?",
             updated_title="Win Count Updated",
-            updated_desc=f"{player_name}'s games won has been set to {wins}.",
-            cancel_desc=f"Win count update for {player_name} has been canceled.",
-            timeout_desc="Set win count confirmation timed out. Please try again.",
+            updated_desc=f"{player_name}'s wins have been set to {wins}.",
+            cancel_desc=f"The win count update for {player_name} has been cancelled.",
+            timeout_desc="Win count update confirmation timed out. Please try again.",
         )
 
     @commands.hybrid_command(
@@ -264,12 +264,12 @@ class AdminEloSettersCog(AdminEloBaseCog):
             player_name=player_name,
             column="games_lost",
             value=losses,
-            confirm_title="Confirm Action",
-            confirm_desc=f"Are you sure you want to set {player_name}'s games lost to {losses}?",
+            confirm_title="Confirm Loss Count Update",
+            confirm_desc=f"Are you sure you wish to set {player_name}'s losses to {losses}?",
             updated_title="Loss Count Updated",
-            updated_desc=f"{player_name}'s games lost has been set to {losses}.",
-            cancel_desc=f"Loss count update for {player_name} has been canceled.",
-            timeout_desc="Set loss count confirmation timed out. Please try again.",
+            updated_desc=f"{player_name}'s losses have been set to {losses}.",
+            cancel_desc=f"The loss count update for {player_name} has been cancelled.",
+            timeout_desc="Loss count update confirmation timed out. Please try again.",
         )
 
     @commands.hybrid_command(
@@ -297,8 +297,8 @@ class AdminEloSettersCog(AdminEloBaseCog):
                 embed=discord.Embed(
                     title="Invalid Game Count",
                     description=(
-                        f"The specified game count {games_played} exceeds the total "
-                        f"games played {total_games}."
+                        f"Monthly games played ({games_played}) cannot exceed "
+                        f"total games played ({total_games})."
                     ),
                     color=discord.Color.red(),
                 )
@@ -310,15 +310,15 @@ class AdminEloSettersCog(AdminEloBaseCog):
             player_name=player_name,
             column="games_played_this_month",
             value=games_played,
-            confirm_title="Confirm Action",
+            confirm_title="Confirm Monthly Games Update",
             confirm_desc=(
-                f"Are you sure you want to set {player_name}'s monthly game count to "
+                f"Are you sure you wish to set {player_name}'s monthly games played to "
                 f"{games_played}?"
             ),
             updated_title="Monthly Games Played Updated",
-            updated_desc=f"{player_name}'s monthly game count has been set to {games_played}.",
-            cancel_desc="Game count update has been canceled.",
-            timeout_desc="Game count update confirmation timed out. Please try again.",
+            updated_desc=f"{player_name}'s monthly games played has been set to {games_played}.",
+            cancel_desc=f"The monthly games update for {player_name} has been cancelled.",
+            timeout_desc="Monthly games update confirmation timed out. Please try again.",
         )
 
     # ------------------------------------------------------------------
@@ -363,8 +363,8 @@ class AdminEloSettersCog(AdminEloBaseCog):
                 embed=discord.Embed(
                     title="Invalid Game Count",
                     description=(
-                        f"The specified monthly game count {games_played} exceeds the "
-                        f"total games played {total_games}."
+                        f"Monthly games played ({games_played}) cannot exceed "
+                        f"total games played ({total_games})."
                     ),
                     color=discord.Color.red(),
                 )
@@ -466,8 +466,8 @@ class AdminEloSettersCog(AdminEloBaseCog):
                         )
             else:
                 result_embed = discord.Embed(
-                    title="Operation Canceled",
-                    description="Stats update has been canceled.",
+                    title="Action Cancelled",
+                    description="The statistics update has been cancelled.",
                     color=discord.Color.red(),
                 )
         except asyncio.TimeoutError:

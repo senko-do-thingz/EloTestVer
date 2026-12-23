@@ -4,6 +4,7 @@ from discord.ext import commands
 from db import get_log_channel_id, set_log_channel_id
 from utils import PRIVATE_GUILD_ID, is_admin
 from utils.logger import bot_log
+from utils.private_guard import send_not_available
 
 
 class PrivateLogCog(commands.Cog, name="PrivateLog"):
@@ -25,13 +26,7 @@ class PrivateLogCog(commands.Cog, name="PrivateLog"):
           -log off         - clear / disable the log channel
         """
         if ctx.guild is None or ctx.guild.id != PRIVATE_GUILD_ID:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Not Available",
-                    description="This command is only available in the private server.",
-                    color=discord.Color.red(),
-                )
-            )
+            await send_not_available(ctx)
             return
 
         raw = ctx.message.content.strip()

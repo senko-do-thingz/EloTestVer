@@ -201,8 +201,18 @@ class HistoryGraphToggleButton(discord.ui.Button):
             with db_connection(view.ctx.guild.id) as (_conn, cursor):
                 played_any_set = count_player_match_history(cursor, view.target.id) > 0
             if not played_any_set:
+                is_self = interaction.user.id == view.target.id
+                desc = (
+                    "You must play at least 1 set to view the Elo graph."
+                    if is_self
+                    else "This player must play at least 1 set before an Elo graph can be displayed."
+                )
                 await interaction.followup.send(
-                    "You need to play at least 1 set to use this feature.",
+                    embed=discord.Embed(
+                        title="No Match Data",
+                        description=desc,
+                        color=discord.Color.orange(),
+                    ),
                     ephemeral=True,
                 )
                 return
@@ -225,19 +235,19 @@ class HistoryLegendButton(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         embed = discord.Embed(
-            title="Graph Color Legend",
+            title="Graph Colour Legend",
             description=(
                 "**Green Line**: Winning streaks (Elo gain).\n"
                 "**Red Line**: Losing streaks (Elo loss).\n"
-                "**Dashed Cyan Line**: Your Elo history from the previous month (for comparison).\n"
+                "**Dashed Cyan Line**: Elo history from the previous month (for comparison).\n"
                 "**Light Blue Shaded Area**: Rest periods (multi-day gaps where no matches were played).\n"
-                "**Green Dot**: The peak (highest) Elo reached during the current month.\n"
-                "**Red Dot**: The bottom (lowest) Elo reached during the current month.\n"
-                "**Faded Green/Red Dot**: The peak/bottom Elo from the previous month.\n\n"
-                "**Example:**\n"
-                "- If you win 3 matches in a row -> the line goes up and is colored green.\n"
-                "- If you lose 2 matches -> the line goes down and is colored red.\n"
-                "- If you don't play for 5 days -> that gap is highlighted with a light blue background."
+                "**Green Dot**: Peak (highest) Elo reached during the current month.\n"
+                "**Red Dot**: Lowest Elo reached during the current month.\n"
+                "**Faded Green/Red Dot**: Peak/lowest Elo from the previous month.\n\n"
+                "**Examples:**\n"
+                "- Winning 3 matches in a row turns the line green and moves it upwards.\n"
+                "- Losing 2 matches turns the line red and moves it downwards.\n"
+                "- Not playing for 5 days highlights that gap with a light blue background."
             ),
             color=discord.Color.blue(),
         )
@@ -364,8 +374,8 @@ class HistoryView(discord.ui.LayoutView):
                 discord.Embed(
                     title="Player Not Registered",
                     description=(
-                        f"{self.target.mention} is not registered. "
-                        "Use `-register <name>` to register"
+                        f"{self.target.mention} is not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
                     ),
                     color=discord.Color.red(),
                 ),
@@ -437,7 +447,8 @@ class HistoryView(discord.ui.LayoutView):
             title=f"{truncate_cjk_name(player_name)}'s Match History",
             summary=(
                 f"Page {self.page + 1}/{self.total_pages} - "
-                f"showing {len(history_rows)} of {total_matches} match(es)"
+                f"showing {len(history_rows)} of {total_matches} "
+                f"{'match' if total_matches == 1 else 'matches'}"
             ),
             highest_streak=highest_streak,
             avatar_bytes=avatar_bytes,
@@ -466,8 +477,8 @@ class HistoryView(discord.ui.LayoutView):
                 discord.Embed(
                     title="Player Not Registered",
                     description=(
-                        f"{self.target.mention} is not registered. "
-                        "Use `-register <name>` to register"
+                        f"{self.target.mention} is not registered yet. "
+                        "Please use `/register` or `-register <name>` to register."
                     ),
                     color=discord.Color.red(),
                 ),
@@ -684,8 +695,8 @@ class HistoryCog(commands.Cog):
                 )
             except asyncio.TimeoutError:
                 await prompt.edit(embed=discord.Embed(
-                    title="Timeout",
-                    description="Timed out. Please try again.",
+                    title="Timed Out",
+                    description="This request timed out. Please try again.",
                     color=discord.Color.red(),
                 ))
                 return None
@@ -700,7 +711,7 @@ class HistoryCog(commands.Cog):
                 await prompt.edit(embed=discord.Embed(
                     title="Invalid Month",
                     description=(
-                        f"'{month_text}' isn't one of the months with data: "
+                        f"`{month_text}` is not a valid option. Available months: "
                         f"{months_list}.\nPlease reply to this message with a "
                         "valid month number."
                     ),

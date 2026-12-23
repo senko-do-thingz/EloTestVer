@@ -34,7 +34,7 @@ class SeasonalLBBaseCog(commands.Cog):
         if not seasons:
             return None, discord.Embed(
                 title="No Seasons Found",
-                description="No seasons available.",
+                description="No archived seasons are available yet.",
                 color=discord.Color.red(),
             )
         return SeasonView(seasons, base, lb_guild_id, invoker_id), discord.Embed(
@@ -51,12 +51,8 @@ class SeasonalLBBaseCog(commands.Cog):
         if not os.path.isdir(base):
             await ctx.send(
                 embed=discord.Embed(
-                    title="Error",
-                    description=(
-                        f"No leaderboard archive found for this server "
-                        f"(`{base.replace(os.sep, '/')}/`). "
-                        f"Expected `lb/{lb_guild_id}/` or `lb/{lb_guild_id}_<note>/`."
-                    ),
+                    title="Archive Not Found",
+                    description="No leaderboard archive was found for this server.",
                     color=discord.Color.red(),
                 )
             )

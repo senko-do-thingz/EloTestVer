@@ -22,10 +22,10 @@ class PrivateNicknameCog(commands.Cog, name="PrivateNickname"):
 
     @app_commands.command(
         name="nickname",
-        description="Set a server's nickname, used for -get_lb/-sum_lb/-decay file names.",
+        description="Set a short nickname for a server (used for -get_lb, -sum_lb, and -decay file names).",
     )
     @app_commands.describe(
-        server_id="The server (guild) ID to name",
+        server_id="The server ID to nickname",
         name="The nickname to use, e.g. 'QS'",
     )
     @app_commands.guild_only()
@@ -36,7 +36,7 @@ class PrivateNicknameCog(commands.Cog, name="PrivateNickname"):
             await interaction.response.send_message(
                 embed=discord.Embed(
                     title="Not Available",
-                    description="This command is only available in the private server.",
+                    description="This command is not available in this server.",
                     color=discord.Color.red(),
                 ),
                 ephemeral=True,
@@ -49,7 +49,7 @@ class PrivateNicknameCog(commands.Cog, name="PrivateNickname"):
             await interaction.response.send_message(
                 embed=discord.Embed(
                     title="Invalid Server ID",
-                    description="`server_id` must be a numeric Discord server ID.",
+                    description="The server ID must be a valid numeric Discord server ID.",
                     color=discord.Color.red(),
                 ),
                 ephemeral=True,
@@ -71,13 +71,15 @@ class PrivateNicknameCog(commands.Cog, name="PrivateNickname"):
         old_name = get_nickname(guild_id)
         set_nickname(guild_id, name)
 
+        desc = (
+            f"Updated server `{guild_id}`'s nickname from `{old_name}` to `{name}`."
+            if old_name
+            else f"Set server `{guild_id}`'s nickname to `{name}`."
+        )
         await interaction.response.send_message(
             embed=discord.Embed(
-                title="Nickname Set",
-                description=(
-                    f"Server `{guild_id}` nickname: "
-                    f"{f'`{old_name}` -> ' if old_name else ''}`{name}`"
-                ),
+                title="Nickname Updated",
+                description=desc,
                 color=discord.Color.green(),
             ),
             ephemeral=True,
