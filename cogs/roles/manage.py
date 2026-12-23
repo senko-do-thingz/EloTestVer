@@ -412,8 +412,8 @@ class RolesManageCog(RolesBaseCog):
                     await self._remove_bot_reactions(message)
                     await message.edit(
                         embed=discord.Embed(
-                            title="Cancelled",
-                            description="The league task has been cancelled.",
+                            title="Canceled",
+                            description="The league task has been canceled.",
                             color=discord.Color.red(),
                         )
                     )
@@ -434,8 +434,8 @@ class RolesManageCog(RolesBaseCog):
                 await self._remove_bot_reactions(message)
                 await message.edit(
                     embed=discord.Embed(
-                        title="League Clear Cancelled",
-                        description="League clear has been cancelled.",
+                        title="League Clear Canceled",
+                        description="League clear has been canceled.",
                         color=discord.Color.red(),
                     )
                 )
@@ -523,8 +523,8 @@ class RolesManageCog(RolesBaseCog):
             if cancel_event.is_set():
                 await ctx.send(
                     embed=discord.Embed(
-                        title="Cancelled",
-                        description="The league task has been cancelled.",
+                        title="Canceled",
+                        description="The league task has been canceled.",
                         color=discord.Color.red(),
                     )
                 )

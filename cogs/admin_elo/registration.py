@@ -299,8 +299,8 @@ class AdminEloRegistrationCog(AdminEloBaseCog):
                     )
                     embed.color = discord.Color.green()
             else:
-                embed.title = "Clear Cancelled"
-                embed.description = "Clearing all registered player data has been cancelled."
+                embed.title = "Clear Canceled"
+                embed.description = "Clearing all registered player data has been canceled."
                 embed.color = discord.Color.red()
 
             await self._remove_bot_reactions(message)

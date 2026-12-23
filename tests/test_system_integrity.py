@@ -386,7 +386,7 @@ def test_bot_messages_sync_and_british_english_invariants():
     """Verify shared message helpers, ASCII cleanliness, no private-server leaks, and fixed copy regressions."""
     from cogs.help import HelpCog
     from utils.messages import (
-        cancelled_embed,
+        canceled_embed,
         not_registered_embed,
         permission_denied_embed,
         plural,
@@ -408,7 +408,7 @@ def test_bot_messages_sync_and_british_english_invariants():
     assert permission_denied_embed().title == "Permission Denied"
     assert not_registered_embed(is_self=True).title == "Player Not Registered"
     assert timeout_embed("Rename").title == "Rename Timed Out"
-    assert cancelled_embed("Rename").title == "Rename Cancelled"
+    assert canceled_embed("Rename").title == "Rename Canceled"
     assert unexpected_error_embed().title == "Something Went Wrong"
 
     # Multi-word prefix help lookups (e.g. -help export history, -help stats expanded)

@@ -213,7 +213,7 @@ def test_c_reg_removes_league_roles_in_leaderboard_order(gid, monkeypatch):
 
 @pytest.mark.parametrize("choice, remaining, title", [
     ("confirm", 0, "All Registrations Cleared"),
-    ("cancel", 1, "Clear Cancelled"),
+    ("cancel", 1, "Clear Canceled"),
     ("timeout", 1, "Timed Out"),
 ])
 def test_manual_confirmation_cancel_timeout(gid, choice, remaining, title):

@@ -597,7 +597,7 @@ def test_round9_workflow_sweeper_shutdown_approve_remove_and_embed_limits(group_
         cog.process_request_decision("approve", req_gone["id"], actor_guild_id=primary_id, actor_user_id=1)
     )
     assert ok_g is False
-    assert "cancelled" in msg_g.lower()
+    assert "canceled" in msg_g.lower()
     assert scdb.get_group_request(req_gone["id"])["status"] == "canceled"
 
     # 3. sweep_expired_requests catches sqlite3.Error without propagating

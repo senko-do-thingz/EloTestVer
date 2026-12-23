@@ -197,9 +197,9 @@ class RevertCog(commands.Cog):
             if str(reaction.emoji) != YES_EMOJI:
                 await self._remove_bot_reactions(message)
                 await message.edit(embed=discord.Embed(
-                    title="Match Revert Cancelled",
+                    title="Match Revert Canceled",
                     description=(
-                        "The match revert has been cancelled.\n"
+                        "The match revert has been canceled.\n"
                         "No Elo changes were applied.\n"
                         f"**{winner_name}**: {cur_winner_elo}\n"
                         f"**{loser_name}**: {cur_loser_elo}"
@@ -248,7 +248,7 @@ class RevertCog(commands.Cog):
                 await ctx.send(embed=discord.Embed(
                     title="Revert Error",
                     description=(
-                        "Revert cancelled: a player's match count cannot drop below 0."
+                        "Revert canceled: a player's match count cannot drop below 0."
                     ),
                     color=discord.Color.red(),
                 ))

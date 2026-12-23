@@ -10,7 +10,7 @@ from db.elo_db import db_connection
 from utils import is_valid_name, is_admin, update_lb_name, sync_against_names, NAME_RULE_TEXT
 from utils.guards import NAME_MIN_LENGTH, NAME_MAX_LENGTH, is_special_check_error, parse_user_id
 from utils.messages import (
-    cancelled_embed,
+    canceled_embed,
     not_registered_embed,
     permission_denied_embed,
     plural,
@@ -335,7 +335,7 @@ class RegistrationCog(commands.Cog):
 
         if str(reaction.emoji) != YES_EMOJI:
             await self._remove_bot_reactions(message)
-            await message.edit(embed=cancelled_embed("Rename", detail="The rename has been cancelled."))
+            await message.edit(embed=canceled_embed("Rename", detail="The rename has been canceled."))
             return
 
         with db_connection(ctx.guild.id) as (conn, cursor):

@@ -73,19 +73,19 @@ def timeout_embed(
     )
 
 
-def cancelled_embed(
+def canceled_embed(
     action: str | None = None,
     *,
     detail: str | None = None,
 ) -> discord.Embed:
     """Standard embed when a user cancels an interactive operation."""
-    title = f"{action} Cancelled" if action else "Cancelled"
+    title = f"{action} Canceled" if action else "Canceled"
     if detail is not None:
         desc = detail
     elif action:
-        desc = f"{action} has been cancelled."
+        desc = f"{action} has been canceled."
     else:
-        desc = "The action has been cancelled."
+        desc = "The action has been canceled."
     return discord.Embed(
         title=title,
         description=desc,

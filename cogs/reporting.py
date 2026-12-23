@@ -312,7 +312,7 @@ class ReportingCog(commands.Cog):
                 title="Match Report Error",
                 description=(
                     f"<@{winner.id}> or <@{loser.id}> already has a pending report.\n"
-                    "Please wait until the current report is confirmed or cancelled."
+                    "Please wait until the current report is confirmed or canceled."
                 ),
                 color=discord.Color.red(),
             ))
@@ -427,9 +427,9 @@ class ReportingCog(commands.Cog):
                         canceling_name = winner_name if winner in reactions[NO_EMOJI] else loser_name
                         await self._remove_bot_reactions(message)
                         await message.edit(embed=discord.Embed(
-                            title="Match Report Cancelled",
+                            title="Match Report Canceled",
                             description=(
-                                f"**{canceling_name}** cancelled the match report.\n"
+                                f"**{canceling_name}** canceled the match report.\n"
                                 "No Elo changes were applied."
                             ),
                             color=discord.Color.red(),
@@ -440,7 +440,7 @@ class ReportingCog(commands.Cog):
                 await message.edit(embed=discord.Embed(
                     title="Match Confirmation Timed Out",
                     description=(
-                        "The match confirmation timed out and the report has been cancelled. "
+                        "The match confirmation timed out and the report has been canceled. "
                         "Please try again.\nNo Elo changes were applied."
                     ),
                     color=discord.Color.red(),
@@ -788,9 +788,9 @@ class ReportingCog(commands.Cog):
                 if str(reaction.emoji) != YES_EMOJI:
                     await self._remove_bot_reactions(message)
                     await message.edit(embed=discord.Embed(
-                        title="Match Report Cancelled",
+                        title="Match Report Canceled",
                         description=(
-                            "The match report has been cancelled.\n"
+                            "The match report has been canceled.\n"
                             "No Elo changes were applied.\n"
                             f"**{winner_name}**: {winner_elo}\n"
                             f"**{loser_name}**: {loser_elo}"
@@ -825,7 +825,7 @@ class ReportingCog(commands.Cog):
                 await message.edit(embed=discord.Embed(
                     title="Match Confirmation Timed Out",
                     description=(
-                        "The match confirmation timed out and the report has been cancelled. "
+                        "The match confirmation timed out and the report has been canceled. "
                         "Please try again.\nNo Elo changes were applied.\n"
                         f"**{winner_name}**: {winner_elo}\n"
                         f"**{loser_name}**: {loser_elo}"

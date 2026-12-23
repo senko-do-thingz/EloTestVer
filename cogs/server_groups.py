@@ -446,12 +446,12 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 )
                 msg = (
                     f"Cannot approve request `#{request_id}`: EloBot is no longer in "
-                    f"server `{requester_guild_id}`. The request has been cancelled."
+                    f"server `{requester_guild_id}`. The request has been canceled."
                 )
                 if interaction is not None:
                     await interaction.response.send_message(
                         embed=discord.Embed(
-                            title="Join Request Cancelled",
+                            title="Join Request Canceled",
                             description=msg,
                             color=discord.Color.red(),
                         ),
@@ -460,9 +460,9 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 if canceled or fallback_msg is not None:
                     await self._disable_request_message(
                         canceled or req,
-                        status_title=f"Join Request #{request_id} Cancelled",
+                        status_title=f"Join Request #{request_id} Canceled",
                         status_note=(
-                            f"Request from `{requester_guild_id}` cancelled: "
+                            f"Request from `{requester_guild_id}` canceled: "
                             "EloBot is no longer in that server."
                         ),
                         color=discord.Color.light_grey(),
@@ -958,8 +958,8 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 ctx,
                 message,
                 embed=discord.Embed(
-                    title="Disband Cancelled",
-                    description="The group disband has been cancelled.",
+                    title="Disband Canceled",
+                    description="The group disband has been canceled.",
                     color=discord.Color.red(),
                 ),
             )
@@ -1010,7 +1010,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
         for req in canceled_reqs:
             await self._disable_request_message(
                 req,
-                status_title=f"Join Request #{req['id']} Cancelled",
+                status_title=f"Join Request #{req['id']} Canceled",
                 status_note="The group was disbanded by a primary server admin.",
                 color=discord.Color.light_grey(),
             )
@@ -1034,7 +1034,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 title="Server Group Disbanded",
                 description=(
                     f"Group **{discord.utils.escape_markdown(grp['group_name'])}** has been disbanded.\n"
-                    f"Unlinked **{len(unlinked_ids)}** server(s) and cancelled **{len(canceled_reqs)}** pending request(s)."
+                    f"Unlinked **{len(unlinked_ids)}** server(s) and canceled **{len(canceled_reqs)}** pending request(s)."
                     f"{cleanup_note}"
                 ),
                 color=discord.Color.green(),

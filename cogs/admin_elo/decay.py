@@ -372,8 +372,8 @@ class AdminEloDecayCog(AdminEloBaseCog):
                         },
                     )
             else:
-                embed.title = "Elo Decay Cancelled"
-                embed.description = "Elo decay has been cancelled."
+                embed.title = "Elo Decay Canceled"
+                embed.description = "Elo decay has been canceled."
                 embed.color = discord.Color.red()
 
             await self._remove_bot_reactions(message)
@@ -597,8 +597,8 @@ class AdminEloDecayCog(AdminEloBaseCog):
                     )
             else:
                 embed = discord.Embed(
-                    title="Elo Reset Cancelled",
-                    description="The Elo reset has been cancelled.",
+                    title="Elo Reset Canceled",
+                    description="The Elo reset has been canceled.",
                     color=discord.Color.red(),
                 )
             await self._remove_bot_reactions(message)
