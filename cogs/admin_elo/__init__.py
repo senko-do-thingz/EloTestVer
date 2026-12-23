@@ -11,11 +11,10 @@ nickname     : AdminEloNicknameCog (-nickname, admin-only, any server -
                moved here from cogs/private/ since it's no longer
                restricted to the private/management guild)
 registration : AdminEloRegistrationCog (c_reg). register/rename (public +
-               admin_o/admin_oid variants) live in cogs/registration.py -
+               admin *_o variants) live in cogs/registration.py -
                see that module's docstring for why this one doesn't
                duplicate them.
-setters      : AdminEloSettersCog (set_e, set_eid, set_w, set_wid,
-                                   set_l, set_lid, set_gid, set_stats)
+setters      : AdminEloSettersCog (set_e, set_w, set_l, set_g, set_stats)
 """
 
 from __future__ import annotations

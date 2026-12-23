@@ -988,7 +988,10 @@ class ReportingCog(commands.Cog):
         arg2: typing.Optional[str] = None,
         player2: typing.Optional[discord.User] = None,
     ):
-        await self._report_impl(ctx, player1, arg1, arg2, player2)
+        await self._report_impl(
+            ctx, player1, arg1, arg2, player2,
+            show_formula_comparison=get_dev_mode(ctx.guild.id),
+        )
 
     @commands.command(
         name="rp",

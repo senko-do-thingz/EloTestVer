@@ -98,8 +98,8 @@ def seed_existing_elo_servers_on_startup() -> int:
 # Commands that get logged when they complete successfully
 # ---------------------------------------------------------------------------
 _USER_COMMANDS = {
-    "register", "register_o", "register_oid",
-    "rename", "rename_o", "rename_oid",
+    "register", "register_o",
+    "rename", "rename_o",
     "report", "rp",
     "history",
 }
@@ -107,10 +107,10 @@ _ADMIN_COMMANDS = {
     "ad_rp",
     "revert",
     "reset_e",
-    "set_e", "set_eid",
-    "set_w", "set_wid",
-    "set_l", "set_lid",
-    "set_g", "set_gid", "set_stats",
+    "set_e",
+    "set_w",
+    "set_l",
+    "set_g", "set_stats",
     "c_reg",
     "get_lb", "set_id", "sum_lb",
     "devmode",

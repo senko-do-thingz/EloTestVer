@@ -1,9 +1,7 @@
 """Stat setter commands (Elo, wins, losses, monthly games, full stats) - admin only.
 
 Every setter accepts either a Discord mention (<@user>) or a raw numeric
-Discord user ID, so separate ``*_id`` commands are no longer needed (legacy
-names like ``set_eid``, ``set_wid``, ``set_lid``, ``set_gid`` are preserved as
-prefix aliases for backwards compatibility).
+Discord user ID, so separate ``*_id`` commands are not needed.
 """
 
 from __future__ import annotations
@@ -192,7 +190,6 @@ class AdminEloSettersCog(AdminEloBaseCog):
 
     @commands.hybrid_command(
         name="set_e",
-        aliases=["set_eid"],
         description="Set the Elo of a player by @mention or Discord ID (admin only).",
         help="Set the Elo of a player by @mention or Discord ID (admin only).",
         with_app_command=True,
@@ -221,7 +218,6 @@ class AdminEloSettersCog(AdminEloBaseCog):
 
     @commands.hybrid_command(
         name="set_w",
-        aliases=["set_wid"],
         description="Set the win count of a player by @mention or Discord ID (admin only).",
         help="Set the win count of a player by @mention or Discord ID (admin only).",
         with_app_command=True,
@@ -250,7 +246,6 @@ class AdminEloSettersCog(AdminEloBaseCog):
 
     @commands.hybrid_command(
         name="set_l",
-        aliases=["set_lid"],
         description="Set the loss count of a player by @mention or Discord ID (admin only).",
         help="Set the loss count of a player by @mention or Discord ID (admin only).",
         with_app_command=True,
@@ -279,7 +274,6 @@ class AdminEloSettersCog(AdminEloBaseCog):
 
     @commands.hybrid_command(
         name="set_g",
-        aliases=["set_gid"],
         description="Set the monthly game count of a player by @mention or Discord ID (admin only).",
         help="Set the monthly game count of a player by @mention or Discord ID (admin only).",
         with_app_command=True,
