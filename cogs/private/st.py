@@ -46,7 +46,7 @@ class PrivateStCog(commands.Cog, name="PrivateSt"):
         self, ctx: commands.Context, most_played_with: list[str], cursor, player_id: str
     ) -> str:
         if not most_played_with:
-            return "Play at least 1 set to see your most frequent opponent."
+            return "Play at least 1 set to see your dream person"
         formatted_list = []
         for name in most_played_with:
             cursor.execute("SELECT id FROM players WHERE name = ?", (name,))

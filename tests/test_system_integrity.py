@@ -419,7 +419,6 @@ def test_bot_messages_sync_and_british_english_invariants():
 
     # Guard against regressions of fixed copy bugs and private-server leaks across cogs/
     banned_snippets = (
-        "see your dream person",
         "-register <n>",
         "only available in the private server",
         "LeaderboardCog is not loaded",

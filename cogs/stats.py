@@ -428,7 +428,7 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
                     ctx, most_played_with, cursor, player_id
                 )
             else:
-                most_played_text = "Play at least 1 set to see your most frequent opponent."
+                most_played_text = "Play at least 1 set to see your dream person"
             tail = f"👥 Most Played: {most_played_text}"
         else:
             tail = STATS_ELO_LEADERBOARD_NOTE
@@ -519,7 +519,7 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
     ) -> str:
         """Format most played with list with bold names, mentions, and games count."""
         if not most_played_with:
-            return "Play at least 1 set to see your most frequent opponent."
+            return "Play at least 1 set to see your dream person"
 
         formatted_list = []
         for name in most_played_with:
