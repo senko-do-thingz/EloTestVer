@@ -17,6 +17,7 @@ from db.elo_db import db_connection
 from db.server_control_db import get_server_state, resolve_canonical_guild_id
 from utils import is_admin, sync_league_roles_for_group
 from utils.guards import parse_user_id
+from utils.messages import timeout_embed
 from utils.lb_cache import (
     invalidate as lb_cache_invalidate,
     schedule_rebuild as lb_cache_rebuild,
@@ -175,11 +176,7 @@ class AdminEloSettersCog(AdminEloBaseCog):
                     color=discord.Color.red(),
                 )
         except asyncio.TimeoutError:
-            result_embed = discord.Embed(
-                title="Timed Out",
-                description=timeout_desc,
-                color=discord.Color.red(),
-            )
+            result_embed = timeout_embed(detail=timeout_desc)
 
         await self._remove_bot_reactions(message)
         await message.edit(embed=result_embed)
@@ -471,10 +468,8 @@ class AdminEloSettersCog(AdminEloBaseCog):
                     color=discord.Color.red(),
                 )
         except asyncio.TimeoutError:
-            result_embed = discord.Embed(
-                title="Timeout",
-                description="Stats update confirmation timed out. Please try again.",
-                color=discord.Color.red(),
+            result_embed = timeout_embed(
+                detail="Stats update confirmation timed out. Please try again."
             )
 
         await self._remove_bot_reactions(message)

@@ -18,6 +18,8 @@ import os
 
 import discord
 
+from utils.messages import unexpected_error_embed
+
 from .helpers import sort_months
 from .lb_view import LBView
 
@@ -175,14 +177,7 @@ class MonthDropdown(discord.ui.Select):
             await lb_view.update(interaction)
         except Exception:
             await interaction.response.edit_message(
-                embed=discord.Embed(
-                    title="Something Went Wrong",
-                    description=(
-                        "An unexpected error occurred whilst loading this leaderboard. "
-                        "Please try again later."
-                    ),
-                    color=discord.Color.red(),
-                ),
+                embed=unexpected_error_embed("loading this leaderboard"),
                 view=None,
             )
 

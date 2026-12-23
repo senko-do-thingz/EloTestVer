@@ -25,6 +25,7 @@ from utils import (
     pick_league_role_id_for_elo,
     sync_league_roles,
 )
+from utils.messages import timeout_embed
 
 
 LeagueRow = tuple[str, int | None, int | None, str, str, int | None, int]
@@ -744,13 +745,7 @@ class RolesBaseCog(commands.Cog):
                     return None
                 reply = message_task.result()
         except Exception:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Timeout",
-                    description="Timed out. Please try again.",
-                    color=discord.Color.red(),
-                )
-            )
+            await ctx.send(embed=timeout_embed())
             return None
 
         try:

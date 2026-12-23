@@ -12,6 +12,7 @@ from discord.ext import commands, tasks
 
 from config import NO_EMOJI, PRIVATE_GUILD_ID, YES_EMOJI
 from db.elo_db import db_connection, db_exists
+from utils.messages import plural
 from db.server_control_db import (
     approve_and_link_group_request,
     block_guild,
@@ -907,7 +908,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             description=(
                 f"Are you sure you wish to disband group "
                 f"**{discord.utils.escape_markdown(grp['group_name'])}**?\n"
-                f"- **{len(linked_ids)}** linked server(s) will be unlinked and have their "
+                f"- **{plural(len(linked_ids), 'linked server')}** will be unlinked and have their "
                 "bot-created league roles cleaned up.\n"
                 "- All pending join requests and blocklist entries will be cleared.\n\n"
                 f"Please react with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
@@ -1022,7 +1023,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 partial_cleanup += 1
 
         cleanup_note = (
-            f"\nWarning: Role cleanup was incomplete on **{partial_cleanup}** server(s) "
+            f"\nWarning: Role cleanup was incomplete on **{plural(partial_cleanup, 'server')}** "
             "(check bot `Manage Roles` permission / role hierarchy there)."
             if partial_cleanup
             else ""
@@ -1034,7 +1035,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 title="Server Group Disbanded",
                 description=(
                     f"Group **{discord.utils.escape_markdown(grp['group_name'])}** has been disbanded.\n"
-                    f"Unlinked **{len(unlinked_ids)}** server(s) and canceled **{len(canceled_reqs)}** pending request(s)."
+                    f"Unlinked **{plural(len(unlinked_ids), 'server')}** and canceled **{plural(len(canceled_reqs), 'pending request')}**."
                     f"{cleanup_note}"
                 ),
                 color=discord.Color.green(),
@@ -1179,7 +1180,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
                 warn_embed = discord.Embed(
                     title="Existing Local Elo Data Detected",
                     description=(
-                        f"This server currently has **{local_players}** registered player(s) in its "
+                        f"This server currently has **{plural(local_players, 'registered player')}** in its "
                         "local database.\n"
                         f"If approved into **{discord.utils.escape_markdown(grp['group_name'])}**, "
                         "this server will switch to the Primary server's Elo database & archives "
@@ -1595,7 +1596,7 @@ class ServerGroupsCog(commands.Cog, name="ServerGroupsCog"):
             )
 
         extra = (
-            f"\nAuto-denied **{len(auto_denied)}** pending request(s) from this server."
+            f"\nAuto-denied **{plural(len(auto_denied), 'pending request')}** from this server."
             if auto_denied
             else ""
         )

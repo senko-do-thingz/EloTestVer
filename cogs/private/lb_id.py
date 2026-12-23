@@ -4,6 +4,7 @@ from discord.ext import commands
 from db.elo_db import db_exists, get_db_path
 from utils import PRIVATE_GUILD_ID
 from utils.logger import bot_log
+from utils.private_guard import send_not_available
 
 LB_ID_ALLOWED_GUILD_ID = PRIVATE_GUILD_ID
 
@@ -16,13 +17,7 @@ class PrivateLbIdCog(commands.Cog, name="PrivateLbId"):
     async def lb_id(self, ctx: commands.Context, server_id: int):
         """View leaderboard for another server by guild ID (private guild only)."""
         if ctx.guild is None or ctx.guild.id != LB_ID_ALLOWED_GUILD_ID:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Not Available",
-                    description="This command is not available in this server.",
-                    color=discord.Color.red(),
-                )
-            )
+            await send_not_available(ctx)
             return
 
         if not db_exists(server_id):

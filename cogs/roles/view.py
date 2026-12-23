@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils import get_leagues_for_guild, is_admin
+from utils.messages import plural
 from utils.private_guard import can_target_guild, send_cross_server_denied
 
 from .base import RolesBaseCog
@@ -106,13 +107,13 @@ class RolesViewCog(RolesBaseCog):
             if member_count > 0:
                 pop_stats.append((member_count, role_display))
             lines.append(
-                f"{role_display}: **{range_display}** - **{member_count}** player(s)"
+                f"{role_display}: **{range_display}** - **{plural(member_count, 'player')}**"
             )
 
         body = "\n".join(lines) if lines else "*No leagues discovered yet.*"
         if hidden_count > 0:
             body += (
-                f"\n\n*There are still {hidden_count} league(s) left to discover"
+                f"\n\n*There are still {plural(hidden_count, 'league')} left to discover"
                 " - keep playing!*"
             )
 
@@ -189,7 +190,7 @@ class RolesViewCog(RolesBaseCog):
             status = "discovered" if discovered else "undiscovered"
             member_ids = grouped_by_name.get(name.casefold(), [])
             lines.append(
-                f"{role_display}: **{range_display}** - **{len(member_ids)}** player(s) [{status}]"
+                f"{role_display}: **{range_display}** - **{plural(len(member_ids), 'player')}** [{status}]"
             )
 
         description = "\n".join(lines)

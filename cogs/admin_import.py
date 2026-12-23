@@ -15,6 +15,7 @@ from utils import (
     sync_discord_ids_to_lb_archives,
     get_lb_root,
 )
+from utils.messages import plural
 from utils.private_guard import can_target_guild, send_cross_server_denied
 
 
@@ -118,14 +119,14 @@ class AdminImportCog(commands.Cog):
 
         if lines_updated == 0:
             description = (
-                f"No matching entries found in `lb/` for the **{len(rows)}** registered "
-                "player(s), or all IDs are already up to date."
+                f"No matching entries found in `lb/` for the **{plural(len(rows), 'registered player')}**, "
+                "or all IDs are already up to date."
             )
             color = discord.Color.orange()
         else:
             description = (
-                f"Updated **{lines_updated}** line(s) across **{files_updated}** file(s) "
-                f"for **{players_updated}** player(s) "
+                f"Updated **{plural(lines_updated, 'line')}** across **{plural(files_updated, 'file')}** "
+                f"for **{plural(players_updated, 'player')}** "
                 f"(**{len(rows)}** registered in database)."
             )
             color = discord.Color.green()

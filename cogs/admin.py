@@ -2,6 +2,7 @@ import discord
 from discord.ext import commands
 
 from utils import PRIVATE_GUILD_ID, is_admin, is_special_check_error
+from utils.messages import permission_denied_embed, unexpected_error_embed
 from utils.private_guard import send_not_available
 
 
@@ -13,13 +14,7 @@ class AdminCog(commands.Cog):
         if is_special_check_error(error):
             return
         if isinstance(error, commands.CheckFailure):
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Permission Denied",
-                    description="You do not have permission to use this admin command.",
-                    color=discord.Color.red(),
-                )
-            )
+            await ctx.send(embed=permission_denied_embed(admin=True))
             return
         raise error
 
@@ -98,13 +93,7 @@ class AdminCog(commands.Cog):
             )
 
         except Exception:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Something Went Wrong",
-                    description="An unexpected error occurred whilst sending that message. Please try again later.",
-                    color=discord.Color.red(),
-                )
-            )
+            await ctx.send(embed=unexpected_error_embed("sending that message"))
 
 
 async def setup(bot: commands.Bot):

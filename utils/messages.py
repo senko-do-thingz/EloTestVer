@@ -89,7 +89,7 @@ def canceled_embed(
     return discord.Embed(
         title=title,
         description=desc,
-        color=discord.Color.orange(),
+        color=discord.Color.red(),
     )
 
 
@@ -98,7 +98,7 @@ def unexpected_error_embed(context: str = "processing your request") -> discord.
     return discord.Embed(
         title="Something Went Wrong",
         description=(
-            f"An unexpected error occurred while {context}. Please try again later."
+            f"An unexpected error occurred whilst {context}. Please try again later."
         ),
         color=discord.Color.red(),
     )

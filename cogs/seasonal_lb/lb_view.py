@@ -21,6 +21,7 @@ from utils import (
 )
 
 from utils.lb_archive import parse_leaderboard_lines, read_leaderboard_rows
+from utils.messages import unexpected_error_embed
 
 from .helpers import build_leaderboard_embed
 
@@ -364,14 +365,7 @@ class PlayerSearchModal(discord.ui.Modal, title="Search Player Stats"):
 
         except Exception:
             await interaction.response.send_message(
-                embed=discord.Embed(
-                    title="Something Went Wrong",
-                    description=(
-                        "An unexpected error occurred whilst searching for that player. "
-                        "Please try again later."
-                    ),
-                    color=discord.Color.red(),
-                ),
+                embed=unexpected_error_embed("searching for that player"),
                 ephemeral=True,
             )
 
@@ -672,13 +666,6 @@ class LBView(discord.ui.View):
         except Exception:
             if not interaction.response.is_done():
                 await interaction.response.send_message(
-                    embed=discord.Embed(
-                        title="Something Went Wrong",
-                        description=(
-                            "An unexpected error occurred whilst loading this leaderboard. "
-                            "Please try again later."
-                        ),
-                        color=discord.Color.red(),
-                    ),
+                    embed=unexpected_error_embed("loading this leaderboard"),
                     ephemeral=True,
                 )

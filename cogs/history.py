@@ -673,7 +673,7 @@ class HistoryCog(commands.Cog):
             embed=discord.Embed(
                 title="Select Month",
                 description=(
-                    f"Season {season} has data in month(s): {months_list}.\n"
+                    f"Season {season} has data in {'month' if len(months) == 1 else 'months'}: {months_list}.\n"
                     "Please reply to this message with the month number you want to view."
                 ),
                 color=discord.Color.orange(),
