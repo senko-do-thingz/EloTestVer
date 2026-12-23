@@ -36,7 +36,13 @@ class UtilsCog(commands.Cog, name="Utils"):
         new_state = not get_dev_mode(ctx.guild.id)
         set_dev_mode(ctx.guild.id, new_state)
         state_str = "enabled" if new_state else "disabled"
-        await ctx.send(f"devmode is {state_str}")
+        await ctx.send(
+            embed=discord.Embed(
+                title="Dev Mode Updated",
+                description=f"Dev mode is now **{state_str}** on this server.",
+                color=discord.Color.green() if new_state else discord.Color.orange(),
+            )
+        )
         await bot_log(
             ctx.bot,
             ctx.guild.id if ctx.guild else 0,

@@ -53,6 +53,7 @@ from utils.lb_cache import (
     schedule_rebuild as lb_cache_rebuild,
 )
 from utils.league import get_leagues_for_guild
+from utils.messages import plural, timeout_embed
 
 from .base import AdminEloBaseCog
 
@@ -253,9 +254,9 @@ class AdminEloRegistrationCog(AdminEloBaseCog):
         embed = discord.Embed(
             title="Confirm Clear All Registrations",
             description=(
-                f"**This will permanently delete all {player_count} registered "
-                f"player(s)**, along with their match history and head-to-head "
-                f"stats, and remove their league role(s). This cannot be undone. "
+                f"**This will permanently delete all {plural(player_count, 'registered player')}**"
+                f", along with their match history and head-to-head "
+                f"stats, and remove their league roles. This cannot be undone. "
                 f"React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel "
                 f"within 5 minutes."
             ),
@@ -290,9 +291,9 @@ class AdminEloRegistrationCog(AdminEloBaseCog):
                     result = await clear_all_registrations(self.bot, locked_cid)
                     embed.title = "All Registrations Cleared"
                     embed.description = (
-                        f"{result.players_cleared} registered player(s) and their "
+                        f"{plural(result.players_cleared, 'registered player')} and their "
                         "stats have been permanently deleted.\n\n"
-                        f"**League role cleanup:** {result.roles.removed} member(s) "
+                        f"**League role cleanup:** {plural(result.roles.removed, 'member')} "
                         f"had their league role removed, {result.roles.failed} "
                         f"failed (permission/API error), {result.roles.not_found} "
                         "could not be found in the server."
@@ -308,10 +309,8 @@ class AdminEloRegistrationCog(AdminEloBaseCog):
         except asyncio.TimeoutError:
             await self._remove_bot_reactions(message)
             await message.edit(
-                embed=discord.Embed(
-                    title="Timeout",
-                    description="Clear-all confirmation timed out. Please try again.",
-                    color=discord.Color.red(),
+                embed=timeout_embed(
+                    detail="Clear-all confirmation timed out. Please try again."
                 )
             )
 

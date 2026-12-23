@@ -533,13 +533,14 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
             )
             row = cursor.fetchone()
             games = get_opponent_games(cursor, player_id, name)
+            game_word = "game" if games == 1 else "games"
             if row:
                 user_id = int(row[0])
                 mention = await self._safe_fetch_mention(user_id)
-                formatted_list.append(f"**{name}** ({mention}) - {games} games")
+                formatted_list.append(f"**{name}** ({mention}) - {games} {game_word}")
             else:
                 # If user not found in database, just show name in bold
-                formatted_list.append(f"**{name}** - {games} games")
+                formatted_list.append(f"**{name}** - {games} {game_word}")
 
         return "; ".join(formatted_list)
 
@@ -696,11 +697,8 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
         if not os.path.isdir(base):
             await ctx.send(
                 embed=discord.Embed(
-                    title="Error",
-                    description=(
-                        f"No leaderboard archive found for this server "
-                        f"(`{base.replace(os.sep, '/')}/`)."
-                    ),
+                    title="Archive Not Found",
+                    description="No leaderboard archive was found for this server.",
                     color=discord.Color.red(),
                 )
             )
@@ -833,7 +831,10 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
                 await ctx.send(
                     embed=discord.Embed(
                         title="Player Not Registered",
-                        description="You are not registered. Use `-register <name>` to sign up!",
+                        description=(
+                            "You are not registered yet. "
+                            "Please use `/register` or `-register <name>` to register."
+                        ),
                         color=discord.Color.red(),
                     )
                 )
@@ -877,8 +878,8 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
                     embed=discord.Embed(
                         title="Data Not Found",
                         description=(
-                            f"No matching data found for **{player_name}** in the "
-                            "requested Season/Month."
+                            f"No statistics were found for **{player_name}** in the "
+                            "selected season and month."
                         ),
                         color=discord.Color.red(),
                     )
@@ -987,8 +988,8 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
                 embed=discord.Embed(
                     title="Data Not Found",
                     description=(
-                        f"No matching data found for **{player_name}** in the "
-                        "requested Season(s)/Month(s)."
+                        f"No statistics were found for **{player_name}** in the "
+                        "selected seasons and months."
                     ),
                     color=discord.Color.red(),
                 )
@@ -1199,13 +1200,13 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
                     player_list.append(f"{i}. {pname} ({mention_text})")
                 embed = discord.Embed(
                     title="Multiple Players Found",
-                    description=f"Found {len(matches)} players with name containing '{search_name}':\n\n"
+                    description=f"Found {len(matches)} players matching `{search_name}`:\n\n"
                     + "\n".join(player_list),
                     color=discord.Color.yellow(),
                 )
                 embed.add_field(
-                    name="",
-                    value="Please be more specific, use IDs or mention the player with @",
+                    name="\u200b",
+                    value="Please be more specific, or use their Discord ID or @mention.",
                     inline=False,
                 )
                 await ctx.send(embed=embed)
@@ -1215,8 +1216,8 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
             if user is None:
                 await ctx.send(
                     embed=discord.Embed(
-                        title="Error",
-                        description="Could not find the user.",
+                        title="User Not Found",
+                        description="Could not find the specified user.",
                         color=discord.Color.red(),
                     )
                 )
@@ -1229,7 +1230,10 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
                 await ctx.send(
                     embed=discord.Embed(
                         title="Player Not Registered",
-                        description=f"{mention_text} is not registered. Use `-register <name>` to sign up!",
+                        description=(
+                            f"{mention_text} is not registered yet. "
+                            "Please use `/register` or `-register <name>` to register."
+                        ),
                         color=discord.Color.red(),
                     )
                 )
@@ -1262,7 +1266,10 @@ class StatsCog(commands.GroupCog, name="stats", description="View player statist
                 await ctx.send(
                     embed=discord.Embed(
                         title="Player Not Registered",
-                        description=f"{mention_inline} is not registered. Use `-register <n>` to sign up!",
+                        description=(
+                            f"{mention_inline} is not registered yet. "
+                            "Please use `/register` or `-register <name>` to register."
+                        ),
                         color=discord.Color.red(),
                     )
                 )

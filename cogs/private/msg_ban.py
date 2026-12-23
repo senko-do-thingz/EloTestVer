@@ -15,6 +15,7 @@ from discord.ext import commands
 from db.elo_db import clear_msg_ban, set_msg_ban
 from utils import PRIVATE_GUILD_ID, is_admin
 from utils.logger import bot_log
+from utils.private_guard import send_not_available
 
 
 _NO_REASON_TEXT = "-"
@@ -47,13 +48,7 @@ class PrivateMsgBanCog(commands.Cog, name="PrivateMsgBan"):
     ) -> None:
         """Usage: -ban_msg <discord_id> [reason]"""
         if ctx.guild is None or ctx.guild.id != PRIVATE_GUILD_ID:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Not Available",
-                    description="This command is only available in the private server.",
-                    color=discord.Color.red(),
-                )
-            )
+            await send_not_available(ctx)
             return
 
         reason = self._sanitize_reason(reason)
@@ -92,38 +87,42 @@ class PrivateMsgBanCog(commands.Cog, name="PrivateMsgBan"):
     ) -> None:
         """Usage: -unban_msg <discord_id> [reason]"""
         if ctx.guild is None or ctx.guild.id != PRIVATE_GUILD_ID:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Not Available",
-                    description="This command is only available in the private server.",
-                    color=discord.Color.red(),
-                )
-            )
+            await send_not_available(ctx)
             return
 
         reason = self._sanitize_reason(reason)
         was_banned = clear_msg_ban(PRIVATE_GUILD_ID, discord_id)
 
+        desc = (
+            f"<@{discord_id}> (`{discord_id}`) may now use `/msg` again.\nReason: {reason}"
+            if was_banned
+            else f"<@{discord_id}> (`{discord_id}`) was not banned from `/msg`."
+        )
         await ctx.send(
             embed=discord.Embed(
                 title="User Unbanned" if was_banned else "User Was Not Banned",
-                description=(
-                    f"<@{discord_id}> (`{discord_id}`) can use `/msg` again.\n"
-                    f"Reason: {reason}"
-                ),
+                description=desc,
                 color=discord.Color.green() if was_banned else discord.Color.blue(),
             )
         )
 
         # Best-effort DM: let the user know directly, since (unlike the ban
         # message) there's no /msg attempt to react to and surface this on.
-        try:
-            user = self.bot.get_user(discord_id) or await self.bot.fetch_user(discord_id)
-            await user.send(
-                f"**Ban Lifted**\nYour ban from this command has ended.\nReason: {reason}"
-            )
-        except Exception:
-            pass
+        if was_banned:
+            try:
+                user = self.bot.get_user(discord_id) or await self.bot.fetch_user(discord_id)
+                dm_desc = "Your ban from using `/msg` has been lifted. You may use `/msg` again."
+                if reason != _NO_REASON_TEXT:
+                    dm_desc += f"\nReason: {reason}"
+                await user.send(
+                    embed=discord.Embed(
+                        title="Ban Lifted",
+                        description=dm_desc,
+                        color=discord.Color.green(),
+                    )
+                )
+            except Exception:
+                pass
 
         await bot_log(
             ctx.bot,

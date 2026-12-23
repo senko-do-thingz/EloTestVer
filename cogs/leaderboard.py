@@ -119,7 +119,12 @@ class LeaderboardMyRankButton(discord.ui.Button):
         # Only the user who ran the command can use this button.
         if interaction.user.id != self.custom_view.ctx.author.id:
             await interaction.response.send_message(
-                "You cannot perform this action.", ephemeral=True
+                embed=discord.Embed(
+                    title="Not Your Menu",
+                    description="Only the user who ran this command may use **My Rank**.",
+                    color=discord.Color.red(),
+                ),
+                ephemeral=True,
             )
             return
         self.custom_view.jump_to_target = True
@@ -374,12 +379,12 @@ class LeaderboardView(discord.ui.LayoutView):
 
             target_eligible = target_win_streak > 0
             if target_registered and not target_eligible:
-                note_text = "Win at least one game in a row to be ranked"
+                note_text = "Win at least one game to start a streak and be ranked."
 
         if not display_players:
             embed = discord.Embed(
                 title="Leaderboard Not Found",
-                description="No one has yet qualified for this ranking, be the first to do so!",
+                description="No one has qualified for this ranking yet. Be the first to do so.",
                 color=discord.Color.red(),
             )
             if isinstance(interaction_or_ctx, discord.Interaction):

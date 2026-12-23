@@ -380,3 +380,51 @@ def test_help_and_registry_strict_ascii_and_private_secrecy():
         loop.run_until_complete(_run())
     finally:
         loop.close()
+
+
+def test_bot_messages_sync_and_british_english_invariants():
+    """Verify shared message helpers, ASCII cleanliness, no private-server leaks, and fixed copy regressions."""
+    from cogs.help import HelpCog
+    from utils.messages import (
+        canceled_embed,
+        not_registered_embed,
+        permission_denied_embed,
+        plural,
+        timeout_embed,
+        unexpected_error_embed,
+    )
+
+    msg_path = ROOT / "utils" / "messages.py"
+    text = msg_path.read_text(encoding="utf-8")
+    bad = [
+        (idx + 1, ch)
+        for idx, ch in enumerate(text)
+        if ch not in ("\n", "\r", "\t") and not (0x20 <= ord(ch) <= 0x7E)
+    ]
+    assert not bad, f"Non-ASCII characters found in utils/messages.py: {bad[:5]}"
+
+    assert plural(1, "game") == "1 game"
+    assert plural(2, "game") == "2 games"
+    assert permission_denied_embed().title == "Permission Denied"
+    assert not_registered_embed(is_self=True).title == "Player Not Registered"
+    assert timeout_embed("Rename").title == "Rename Timed Out"
+    assert canceled_embed("Rename").title == "Rename Canceled"
+    assert unexpected_error_embed().title == "Something Went Wrong"
+
+    # Multi-word prefix help lookups (e.g. -help export history, -help stats expanded)
+    help_sig = inspect.signature(HelpCog.help_command.callback)
+    adhelp_sig = inspect.signature(HelpCog.adhelp.callback)
+    assert help_sig.parameters["command"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert adhelp_sig.parameters["command"].kind is inspect.Parameter.KEYWORD_ONLY
+
+    # Guard against regressions of fixed copy bugs and private-server leaks across cogs/
+    banned_snippets = (
+        "-register <n>",
+        "only available in the private server",
+        "LeaderboardCog is not loaded",
+    )
+    for py_file in (ROOT / "cogs").rglob("*.py"):
+        src = py_file.read_text(encoding="utf-8")
+        for snippet in banned_snippets:
+            assert snippet not in src, f"Forbidden snippet {snippet!r} found in {py_file.relative_to(ROOT)}"
+

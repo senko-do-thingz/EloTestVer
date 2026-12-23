@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils import get_leagues_for_guild, is_admin
+from utils.messages import plural
 from utils.private_guard import can_target_guild, send_cross_server_denied
 
 from .base import RolesBaseCog
@@ -41,7 +42,7 @@ class RolesViewCog(RolesBaseCog):
                     embed=discord.Embed(
                         title="Server Not Found",
                         description=(
-                            f"Bot is not in a server with ID `{server_id}`, or that ID is invalid."
+                            f"EloBot is not in a server with ID `{server_id}`, or that ID is invalid."
                         ),
                         color=discord.Color.red(),
                     )
@@ -106,23 +107,23 @@ class RolesViewCog(RolesBaseCog):
             if member_count > 0:
                 pop_stats.append((member_count, role_display))
             lines.append(
-                f"{role_display}: **{range_display}** - **{member_count}** player(s)"
+                f"{role_display}: **{range_display}** - **{plural(member_count, 'player')}**"
             )
 
         body = "\n".join(lines) if lines else "*No leagues discovered yet.*"
         if hidden_count > 0:
             body += (
-                f"\n\n*There are still {hidden_count} league(s) left to discover"
+                f"\n\n*There are still {plural(hidden_count, 'league')} left to discover"
                 " - keep playing!*"
             )
 
         body += "\n\n**Population notes**" + self._population_notes_suffix(pop_stats)
 
         usage_notes = (
-            "\n\n**How to list players in one league**\n"
+            "\n\n**How to list players in a league**\n"
             "*Use* `-leagues <league_name>`\n"
-            "*Do **not** put* `@` *or role mentions in* `<league_name>`*; You will ping "
-            "everyone with that role or treat it as a mention.*"
+            "*Do **not** include* `@` *or role mentions in* `<league_name>`*; "
+            "doing so will ping everyone with that role.*"
         )
         tail = f"\n\n{author_footer}" if author_footer else ""
         description = f"{author_header}\n\n{body}{usage_notes}{tail}"
@@ -157,7 +158,7 @@ class RolesViewCog(RolesBaseCog):
                     embed=discord.Embed(
                         title="Server Not Found",
                         description=(
-                            f"Bot is not in a server with ID `{server_id}`, or that ID is invalid."
+                            f"EloBot is not in a server with ID `{server_id}`, or that ID is invalid."
                         ),
                         color=discord.Color.red(),
                     )
@@ -189,7 +190,7 @@ class RolesViewCog(RolesBaseCog):
             status = "discovered" if discovered else "undiscovered"
             member_ids = grouped_by_name.get(name.casefold(), [])
             lines.append(
-                f"{role_display}: **{range_display}** - **{len(member_ids)}** player(s) [{status}]"
+                f"{role_display}: **{range_display}** - **{plural(len(member_ids), 'player')}** [{status}]"
             )
 
         description = "\n".join(lines)
@@ -219,9 +220,10 @@ class RolesViewCog(RolesBaseCog):
             value=(
                 "- `-ladd <number>` : Create league ranges and sync roles\n"
                 "- `-lapply` : Re-apply league roles for all registered players\n"
-                "- `-lcancel` : Cancel any running league task in this channel\n"
+                "- `-lcancel` : Cancel any running league task for this server or group\n"
                 "- `-lclear` : Remove all league roles from players and clear all leagues\n"
-                "- `-lannounce <channel_name>` : Set a channel for league promotion/demotion announcements\n"
+                "- `-lannounce <channel>` : Add a channel for league promotion/demotion announcements\n"
+                "- `-lrannounce <channel>` : Remove a channel from league announcements\n"
                 "- `-ledit` : Edit league boundaries\n"
                 "- `-leagues` : Show discovered leagues and their Elo ranges\n"
                 "- `-ladmin` : Show all leagues"
@@ -233,9 +235,9 @@ class RolesViewCog(RolesBaseCog):
         embed.add_field(
             name="Required setup",
             value=(
-                "- To start using this feature, grant the bot permission by doing: "
-                "`Server Settings` -> `Roles` -> `Elo Bot` -> search and enable `Manage Roles`.\n"
-                "- Then create the server roles for your leagues (e.g. `Diamond`, `Gold`, etc.)."
+                "- First, grant EloBot the `Manage Roles` permission: "
+                "`Server Settings` -> `Roles` -> `EloBot` -> search for and enable `Manage Roles`.\n"
+                "- Then create the server roles for your leagues (for example, `Diamond`, `Gold`, etc.)."
             ),
             inline=False,
         )
@@ -245,8 +247,8 @@ class RolesViewCog(RolesBaseCog):
             name="Input format for `-ladd` reply",
             value=(
                 "- `league_name minimum_elo maximum_elo [discovered]`\n"
-                "- Use `l` as `minimum_elo` for **Lower** (from `maximum_elo` and below)\n"
-                "- Use `h` as `maximum_elo` for **Higher** (from `minimum_elo` and above)\n"
+                "- Use `l` for minimum Elo to represent **Lower** (up to and including maximum Elo)\n"
+                "- Use `h` for maximum Elo to represent **Higher** (from minimum Elo upwards)\n"
                 "- `discovered` is optional: `1` = discovered, `0` = undiscovered (default: `0`)"
             ),
             inline=False,
@@ -314,8 +316,8 @@ class RolesViewCog(RolesBaseCog):
                 color=discord.Color.yellow(),
             )
             embed.add_field(
-                name="",
-                value="Please be more specific (closer match to one league name).",
+                name="\u200b",
+                value="Please be more specific to match a single league name.",
                 inline=False,
             )
             await ctx.send(embed=embed)
@@ -329,7 +331,7 @@ class RolesViewCog(RolesBaseCog):
                     title="League Not Found",
                     description=(
                         f"No **discovered** league matches `{query.strip()}`. "
-                        "Undiscovered leagues cannot be viewed with this command yet."
+                        "Undiscovered leagues cannot be viewed with this command."
                     ),
                     color=discord.Color.red(),
                 )

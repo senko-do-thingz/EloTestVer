@@ -101,10 +101,10 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
         # must not mark the rollover as successful.
         result = await clear_all_registrations(bot, guild_id)
         c_reg_log_line = (
-            f"Ran `-c_reg` automatically: {result.players_cleared} registered "
-            "player(s) and their stats permanently deleted. League role "
-            f"cleanup: {result.roles.removed} removed, {result.roles.failed} "
-            f"failed, {result.roles.not_found} not found in server."
+            f"Ran `-c_reg` automatically: permanently deleted {result.players_cleared} "
+            f"registered {'player' if result.players_cleared == 1 else 'players'} and their stats. "
+            f"League role cleanup: {result.roles.removed} removed, {result.roles.failed} "
+            f"failed, {result.roles.not_found} not found in the server."
             if result.players_cleared
             else "Ran `-c_reg` automatically: no registered players to clear."
         )

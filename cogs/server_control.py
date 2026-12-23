@@ -176,9 +176,9 @@ class ServerControlCog(commands.Cog):
         extra = ""
         if reconcile_scheduled:
             if is_linked_secondary(guild.id):
-                extra = "\nReconciling linked group league roles in the background."
+                extra = "\nSynchronising linked group league roles in the background."
             else:
-                extra = "\nReconciling league roles in the background."
+                extra = "\nSynchronising league roles in the background."
         elif was_active:
             extra = "\n*(The bot was already active on this server.)*"
 
@@ -224,9 +224,9 @@ class ServerControlCog(commands.Cog):
         if guild.id == PRIVATE_GUILD_ID:
             await ctx.send(
                 embed=discord.Embed(
-                    title="Cannot Shut Down Mother Server",
+                    title="Cannot Shut Down Management Server",
                     description=(
-                        "The Mother/management server is always active and cannot "
+                        "The management server is always active and cannot "
                         "be shut down."
                     ),
                     color=discord.Color.orange(),
@@ -328,7 +328,7 @@ class ServerControlCog(commands.Cog):
                 if not linked:
                     required_missing.append("Set season length with `/months <total_months>`.")
         else:
-            season_val = "Not initialized yet"
+            season_val = "Not initialised yet"
             if not linked:
                 required_missing.append("Set season length with `/months <total_months>`.")
 
@@ -359,7 +359,7 @@ class ServerControlCog(commands.Cog):
             if valid_count < len(leagues):
                 required_missing.append(
                     "Some group league roles are missing on this server "
-                    "(run `/start` or ask Primary to run `-lapply`)."
+                    "(run `/start` or ask a primary server admin to run `-lapply`)."
                 )
             if above_top:
                 leagues_val += f" ({len(above_top)} above bot's top role)"
@@ -416,7 +416,7 @@ class ServerControlCog(commands.Cog):
             else:
                 announce_val = "Not set *(optional)*"
                 optional_notes.append(
-                    "Configure a local league announce channel with `-lannounce <#channel>`."
+                    "Configure a local league announcement channel with `-lannounce <#channel>`."
                 )
         else:
             announce_val = "Not set"
@@ -437,7 +437,7 @@ class ServerControlCog(commands.Cog):
                 decay_val = decay_ch.mention
             elif decay_cid is not None:
                 decay_val = f"Unknown channel (`{decay_cid}`)"
-                required_missing.append("Re-configure decay log channel with `-decay_setup <#channel>`.")
+                required_missing.append("Reconfigure the decay log channel with `-decay_setup <#channel>`.")
             else:
                 decay_val = "Not set"
                 required_missing.append("Set a decay log channel with `-decay_setup <#channel>`.")
@@ -456,7 +456,7 @@ class ServerControlCog(commands.Cog):
         # 8. Bot Permissions
         missing_perms: list[str] = []
         if me is None or getattr(me, "guild_permissions", None) is None:
-            perms_val = "Unknown (bot member not cached)"
+            perms_val = "Unavailable at present"
         else:
             perms = me.guild_permissions
             for attr, label in _REQUIRED_BOT_PERMS:
@@ -465,7 +465,7 @@ class ServerControlCog(commands.Cog):
             if missing_perms:
                 perms_val = "Missing: " + ", ".join(missing_perms)
                 required_missing.append(
-                    "Grant bot permissions: " + ", ".join(missing_perms) + "."
+                    "Grant EloBot the following permissions: " + ", ".join(missing_perms) + "."
                 )
             else:
                 perms_val = "All required permissions granted"

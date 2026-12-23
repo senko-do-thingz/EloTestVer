@@ -14,6 +14,7 @@ from utils import (
     propagate_primary_league_changes,
     set_leagues,
 )
+from utils.messages import plural, timeout_embed
 
 from .base import RolesBaseCog
 
@@ -135,7 +136,7 @@ class RolesEditCog(RolesBaseCog):
                     title="Edit All Leagues",
                     description=(
                         "Current leagues:\n" + "\n".join(current_lines) + "\n\n"
-                        f"Please **reply** to this message with exactly **{expected_lines}** line(s).\n"
+                        f"Please **reply** to this message with exactly **{plural(expected_lines, 'line')}**.\n"
                         "Each line must follow this format:\n"
                         "`league_name minimum_elo maximum_elo [discovered]`\n\n"
                         "Special values:\n"
@@ -181,10 +182,8 @@ class RolesEditCog(RolesBaseCog):
                 reply: discord.Message = message_task.result()
             except Exception:
                 await ctx.send(
-                    embed=discord.Embed(
-                        title="Timeout",
-                        description="Timed out. Please run `-ledit` again.",
-                        color=discord.Color.red(),
+                    embed=timeout_embed(
+                        detail="This request timed out. Please run `-ledit` again."
                     )
                 )
                 return
@@ -217,7 +216,7 @@ class RolesEditCog(RolesBaseCog):
                     embed=discord.Embed(
                         title="Invalid Lines",
                         description=(
-                            f"Expected exactly **{expected_lines}** line(s), "
+                            f"Expected exactly **{plural(expected_lines, 'line')}**, "
                             f"but received **{len(raw_lines)}**."
                         ),
                         color=discord.Color.red(),
@@ -331,7 +330,7 @@ class RolesEditCog(RolesBaseCog):
             await propagate_primary_league_changes(self.bot, primary_guild)
 
             missing_all = sorted(set(missing_roles + missing_from_db))
-            desc = f"Saved **{len(leagues_to_store)}** league(s).\n\n{apply_details}"
+            desc = f"Saved **{plural(len(leagues_to_store), 'league')}**.\n\n{apply_details}"
             if missing_all:
                 desc += "\n\nLeague roles not found (skipped):\n" + "\n".join(
                     f"- `{x}`" for x in missing_all

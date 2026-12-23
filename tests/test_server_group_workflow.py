@@ -530,7 +530,7 @@ def test_round7_group_join_rejects_mother_server(group_env):
 
     run(cog.group_join.callback(cog, ctx, group_name="Alpha"))
     assert len(ctx.sent) == 1
-    assert ctx.sent[0].kwargs["embed"].title == "Not Allowed on Mother Server"
+    assert ctx.sent[0].kwargs["embed"].title == "Not Allowed on Management Server"
     assert scdb.get_pending_request_for_pair(PRIVATE_GUILD_ID, 100) is None
 
 

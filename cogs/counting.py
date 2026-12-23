@@ -109,7 +109,7 @@ class Counting(commands.Cog):
             embed = discord.Embed(
                 title="Permission Denied",
                 description=(
-                    f"{ctx.author.mention} You do not have permission to use this admin command."
+                    f"{ctx.author.mention}, you do not have permission to use this admin command."
                 ),
                 color=discord.Color.red(),
             )
@@ -126,12 +126,22 @@ class Counting(commands.Cog):
             try:
                 server_id = int(args[0])
             except ValueError:
-                await ctx.send("`server_id` must be a numeric Discord server ID.")
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Invalid Server ID",
+                        description="The server ID must be a valid numeric Discord server ID.",
+                        color=discord.Color.red(),
+                    )
+                )
                 return
             channel_name, action = args[1], args[2].lower()
         else:
             await ctx.send(
-                "Usage: `-counting <channel_name> <enable|disable>`"
+                embed=discord.Embed(
+                    title="Invalid Usage",
+                    description="Usage: `-counting <channel_name> <enable|disable>`",
+                    color=discord.Color.red(),
+                )
             )
             return
 
@@ -140,12 +150,24 @@ class Counting(commands.Cog):
             return
 
         if action not in ["enable", "disable"]:
-            await ctx.send("Action must be `enable` or `disable`.")
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Invalid Action",
+                    description="The action must be either `enable` or `disable`.",
+                    color=discord.Color.red(),
+                )
+            )
             return
 
         guild = self.bot.get_guild(server_id)
         if not guild:
-            await ctx.send(f"Server with ID {server_id} not found.")
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Server Not Found",
+                    description=f"No server with ID `{server_id}` was found.",
+                    color=discord.Color.red(),
+                )
+            )
             return
 
         self.ensure_guild_state_loaded(guild.id)
@@ -161,7 +183,13 @@ class Counting(commands.Cog):
                 lambda c: c.name == clean_name, guild.text_channels
             )
         if not channel:
-            await ctx.send(f"Channel `{channel_name}` not found in that server.")
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Channel Not Found",
+                    description=f"No channel named `{channel_name}` was found in that server.",
+                    color=discord.Color.red(),
+                )
+            )
             return
 
         if action == "enable":
@@ -170,17 +198,23 @@ class Counting(commands.Cog):
             embed = discord.Embed(
                 title="Counting Game Started",
                 description=(
-                    "Start counting from **1**!\n\n"
+                    "Start counting from **1**.\n\n"
                     "**Rules:**\n"
-                    "- Each person counts **one number**\n"
-                    "- Wrong number -> **restart from 1**\n"
-                    "- **No consecutive counts by the same person**\n"
-                    "- **One count per person per day**"
+                    "- Each person counts **one number**.\n"
+                    "- A wrong number restarts the count from **1**.\n"
+                    "- **No consecutive counts by the same person.**\n"
+                    "- **One count per person per day.**"
                 ),
                 color=discord.Color.green(),
             )
             await channel.send(embed=embed)
-            await ctx.send(f"Counting game enabled in {channel.mention}.")
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Counting Game Enabled",
+                    description=f"The counting game has been enabled in {channel.mention}.",
+                    color=discord.Color.green(),
+                )
+            )
 
         else:  # disable
             if channel.id in self.counting_channels:
@@ -188,7 +222,13 @@ class Counting(commands.Cog):
             self.remove_channel_state(guild.id, channel.id)
             reset_counting_stats(guild.id, channel.id)
             self.clear_all_cooldowns(guild.id)
-            await ctx.send(f"Counting game disabled in {channel.mention}.")
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Counting Game Disabled",
+                    description=f"The counting game has been disabled in {channel.mention}.",
+                    color=discord.Color.orange(),
+                )
+            )
 
     def get_remaining_cooldown(self, guild_id: int, user_id: int) -> timedelta:
         """Return the remaining cooldown duration for a user, or None if not on cooldown."""
@@ -306,7 +346,7 @@ class Counting(commands.Cog):
             cooldown_str = self.format_cooldown_time(remaining)
             embed = discord.Embed(
                 title="On Cooldown",
-                description=f"{message.author.mention} You can count again in **{cooldown_str}**.",
+                description=f"{message.author.mention}, you may count again in **{cooldown_str}**.",
                 color=discord.Color.orange(),
             )
             await message.reply(embed=embed, delete_after=30)
@@ -320,7 +360,7 @@ class Counting(commands.Cog):
         if last_user == message.author.id:
             await message.add_reaction(NO_EMOJI)
             reason_lines = [
-                f"{message.author.mention} **cannot count twice in a row**!",
+                f"{message.author.mention}, you **cannot count twice in a row**.",
                 "Restarting from **1**.",
             ]
             embed = self._build_reset_embed(reason_lines, guild_id, message.channel.id)

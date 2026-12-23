@@ -21,6 +21,7 @@ from utils import (
 )
 
 from utils.lb_archive import parse_leaderboard_lines, read_leaderboard_rows
+from utils.messages import unexpected_error_embed
 
 from .helpers import build_leaderboard_embed
 
@@ -164,7 +165,12 @@ class MyRankBtn(discord.ui.Button):
         # Only the user who ran the command can use this button.
         if interaction.user.id != self._view.invoker_id:
             await interaction.response.send_message(
-                "You cannot perform this action.", ephemeral=True
+                embed=discord.Embed(
+                    title="Not Your Menu",
+                    description="Only the user who ran this command may use **My Rank**.",
+                    color=discord.Color.red(),
+                ),
+                ephemeral=True,
             )
             return
         self._view.jump_to_target = True
@@ -242,7 +248,7 @@ class PlayerSearchModal(discord.ui.Modal, title="Search Player Stats"):
                 await interaction.response.send_message(
                     embed=discord.Embed(
                         title="Player Not Found",
-                        description=f"No player found with name containing `{search_name}`.",
+                        description=f"No player was found matching `{search_name}`.",
                         color=discord.Color.red(),
                     ),
                     ephemeral=True,
@@ -357,13 +363,9 @@ class PlayerSearchModal(discord.ui.Modal, title="Search Player Stats"):
             embed.set_footer(text=f"From {self.view.season} / {self.view.month}")
             await interaction.response.send_message(embed=embed, ephemeral=True)
 
-        except Exception as e:
+        except Exception:
             await interaction.response.send_message(
-                embed=discord.Embed(
-                    title="Error",
-                    description=f"An error occurred: {str(e)}",
-                    color=discord.Color.red(),
-                ),
+                embed=unexpected_error_embed("searching for that player"),
                 ephemeral=True,
             )
 
@@ -460,11 +462,12 @@ class LBView(discord.ui.View):
             cursor.execute("SELECT id FROM players WHERE name = ?", (name,))
             row = cursor.fetchone()
             games = get_opponent_games(cursor, player_id, name)
+            game_word = "game" if games == 1 else "games"
             if row:
                 mention = await self._safe_fetch_mention(int(row[0]))
-                parts.append(f"**{name}** - {games} games ({mention})")
+                parts.append(f"**{name}** ({mention}) - {games} {game_word}")
             else:
-                parts.append(f"**{name}** - {games} games")
+                parts.append(f"**{name}** - {games} {game_word}")
         return "; ".join(parts)
 
     def get_file_path(self, category: str) -> str:
@@ -492,7 +495,7 @@ class LBView(discord.ui.View):
                 await interaction.response.edit_message(
                     embed=discord.Embed(
                         title="No Data Available",
-                        description="No data available, press back and select another option.",
+                        description="No data is available for this category. Please press **Back** and select another option.",
                         color=discord.Color.orange(),
                     ),
                     view=NoDataView(self),
@@ -510,7 +513,7 @@ class LBView(discord.ui.View):
                 await interaction.response.edit_message(
                     embed=discord.Embed(
                         title="No Data Available",
-                        description="No data available, press back and select another option.",
+                        description="No data is available for this category. Please press **Back** and select another option.",
                         color=discord.Color.orange(),
                     ),
                     view=NoDataView(self),
@@ -528,7 +531,7 @@ class LBView(discord.ui.View):
                 await interaction.response.edit_message(
                     embed=discord.Embed(
                         title="No Data Available",
-                        description="No data available, press back and select another option.",
+                        description="No data is available for this category. Please press **Back** and select another option.",
                         color=discord.Color.orange(),
                     ),
                     view=NoDataView(self),
@@ -660,13 +663,9 @@ class LBView(discord.ui.View):
             # the buttons in place, matching LeaderboardView's behaviour.
             self.message = interaction.message
 
-        except Exception as e:
+        except Exception:
             if not interaction.response.is_done():
                 await interaction.response.send_message(
-                    embed=discord.Embed(
-                        title="Error",
-                        description=f"An error occurred: {str(e)}",
-                        color=discord.Color.red(),
-                    ),
+                    embed=unexpected_error_embed("loading this leaderboard"),
                     ephemeral=True,
                 )

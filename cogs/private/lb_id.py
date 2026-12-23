@@ -4,6 +4,7 @@ from discord.ext import commands
 from db.elo_db import db_exists, get_db_path
 from utils import PRIVATE_GUILD_ID
 from utils.logger import bot_log
+from utils.private_guard import send_not_available
 
 LB_ID_ALLOWED_GUILD_ID = PRIVATE_GUILD_ID
 
@@ -16,23 +17,14 @@ class PrivateLbIdCog(commands.Cog, name="PrivateLbId"):
     async def lb_id(self, ctx: commands.Context, server_id: int):
         """View leaderboard for another server by guild ID (private guild only)."""
         if ctx.guild is None or ctx.guild.id != LB_ID_ALLOWED_GUILD_ID:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Not Available",
-                    description="This command is not available in this server.",
-                    color=discord.Color.red(),
-                )
-            )
+            await send_not_available(ctx)
             return
 
         if not db_exists(server_id):
-            db_path = get_db_path(server_id).replace("\\", "/")
             await ctx.send(
                 embed=discord.Embed(
                     title="Database Not Found",
-                    description=(
-                        f"No database found for server ID **{server_id}** (`{db_path}`)."
-                    ),
+                    description=f"No database was found for server `{server_id}`.",
                     color=discord.Color.red(),
                 )
             )
@@ -42,8 +34,8 @@ class PrivateLbIdCog(commands.Cog, name="PrivateLbId"):
         if lb_cog is None:
             await ctx.send(
                 embed=discord.Embed(
-                    title="Error",
-                    description="LeaderboardCog is not loaded.",
+                    title="Leaderboard Unavailable",
+                    description="The leaderboard module is not currently loaded.",
                     color=discord.Color.red(),
                 )
             )

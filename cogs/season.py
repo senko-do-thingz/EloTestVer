@@ -66,9 +66,9 @@ class SeasonCog(commands.Cog):
         embed = discord.Embed(
             title="Months Updated",
             description=(
-                f"This server's seasons now hold **{total_months}** month"
-                f"{'s' if total_months != 1 else ''} "
-                f"(month 1 to month {total_months})."
+                f"Seasons on this server now have **{total_months}** "
+                f"{'month' if total_months == 1 else 'months'} "
+                f"(Month 1 to Month {total_months})."
             ),
             color=discord.Color.green(),
         )
@@ -127,7 +127,7 @@ class SeasonCog(commands.Cog):
         set_season_month(interaction.guild_id, season, month)
         embed = discord.Embed(
             title="Season Updated",
-            description=f"This server is now set to **Season: {season}, Month: {month}**.",
+            description=f"This server is now set to **Season {season}, Month {month}**.",
             color=discord.Color.green(),
         )
         await interaction.response.send_message(embed=embed)

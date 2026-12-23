@@ -143,7 +143,7 @@ def test_start_and_shutdown_commands_and_no_phantom_db(isolated_env, monkeypatch
     info_embed = info_ctx.sent[0][1]["embed"]
     fields = {f.name: f.value for f in info_embed.fields}
     assert fields["Bot Status"] == "Shut down"
-    assert fields["Season"] == "Not initialized yet"
+    assert fields["Season"] == "Not initialised yet"
 
     bs_ctx = _make_ctx(guild, is_manager=True, cmd_name="botstate")
     run(sc_cog.botstate.callback(sc_cog, bs_ctx))
@@ -387,7 +387,7 @@ def test_round6_prefix_help_in_dm_and_botstate_edge_cases(isolated_env):
     bot = SimpleNamespace(get_guild=lambda gid: {100: prim_guild, 200: sec_guild}.get(gid))
     embed = ServerControlCog(bot).build_botstate_embed(sec_guild)
     fields = {f.name: f.value for f in embed.fields}
-    assert "Unknown" in fields["Bot Permissions"]
+    assert "Unavailable" in fields["Bot Permissions"]
     assert "falls back to Primary" not in fields["League Announce Channel(s)"]
 
 
@@ -401,7 +401,7 @@ def test_round7_shutdown_rejected_on_mother_server(isolated_env):
 
     run(cog.shutdown.callback(cog, ctx))
     assert len(ctx.sent) == 1
-    assert ctx.sent[0][1]["embed"].title == "Cannot Shut Down Mother Server"
+    assert ctx.sent[0][1]["embed"].title == "Cannot Shut Down Management Server"
     assert scdb.get_server_state(PRIVATE_GUILD_ID) is None
     assert scdb.is_server_active(PRIVATE_GUILD_ID) is True
 
@@ -517,7 +517,7 @@ def test_round9_autocomplete_bypasses_tree_gate_and_start_repairs_active_guild(i
 
     async def _run_repair():
         await sc_cog2.start.callback(sc_cog2, s_ctx)
-        assert "Reconciling linked group league roles" in s_ctx.sent[0][1]["embed"].description
+        assert "Synchronising linked group league roles" in s_ctx.sent[0][1]["embed"].description
         await cancel_secondary_sync_task(s_id)
         assert s_id not in _secondary_sync_tasks
 

@@ -500,7 +500,7 @@ class TestWinStreakCategory:
             entries = render_spy[-1]["entries"]
             assert [e[1] for e in entries] == ["Bob", "Carl"]
             assert (
-                layout_capture["note"] == "Win at least one game in a row to be ranked"
+                layout_capture["note"] == "Win at least one game to start a streak and be ranked."
             )
 
         run(_body())
@@ -623,8 +623,9 @@ class TestMyRankButtonPermission:
             await button.callback(interaction)
 
             assert interaction.response.sent_ephemeral is True
-            assert interaction.response.sent_embed is None  # plain content message
-            assert interaction.response.sent_content == "You cannot perform this action."
+            assert interaction.response.sent_embed is not None
+            assert interaction.response.sent_embed.title == "Not Your Menu"
+            assert "My Rank" in interaction.response.sent_embed.description
             assert view.jump_to_target is False  # never set
 
         run(_body())

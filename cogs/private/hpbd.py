@@ -21,7 +21,7 @@ class PrivateHpbdCog(commands.Cog, name="PrivateHpbd"):
             await ctx.send(
                 embed=discord.Embed(
                     title="Server Not Found",
-                    description=f"No server found with ID {server_id}.",
+                    description=f"No server was found with ID `{server_id}`.",
                     color=discord.Color.red(),
                 )
             )
@@ -37,7 +37,7 @@ class PrivateHpbdCog(commands.Cog, name="PrivateHpbd"):
             await ctx.send(
                 embed=discord.Embed(
                     title="Channel Not Found",
-                    description="No #general channel exists in the target server.",
+                    description="No `#general` channel was found in that server.",
                     color=discord.Color.red(),
                 )
             )
@@ -62,7 +62,7 @@ class PrivateHpbdCog(commands.Cog, name="PrivateHpbd"):
             await ctx.send(
                 embed=discord.Embed(
                     title="Failed to Send",
-                    description="The bot could not send a message to the #general channel of the specified server.",
+                    description="EloBot could not send a message to `#general` in that server.",
                     color=discord.Color.red(),
                 )
             )

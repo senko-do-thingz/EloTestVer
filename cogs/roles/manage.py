@@ -20,6 +20,7 @@ from utils import (
     remove_league_announce_channel_id,
     set_leagues,
 )
+from utils.messages import plural, timeout_embed
 
 from .base import RolesBaseCog
 
@@ -113,10 +114,8 @@ class RolesManageCog(RolesBaseCog):
                 reply: discord.Message = message_task.result()
             except Exception:
                 await ctx.send(
-                    embed=discord.Embed(
-                        title="Timeout",
-                        description="Timed out. Please run `-ladd` again.",
-                        color=discord.Color.red(),
+                    embed=timeout_embed(
+                        detail="This request timed out. Please run `-ladd` again."
                     )
                 )
                 return
@@ -149,7 +148,7 @@ class RolesManageCog(RolesBaseCog):
                     embed=discord.Embed(
                         title="Invalid Lines",
                         description=(
-                            f"Expected exactly **{number}** line(s), "
+                            f"Expected exactly **{plural(number, 'line')}**, "
                             f"but received **{len(raw_lines)}**."
                         ),
                         color=discord.Color.red(),
@@ -264,7 +263,7 @@ class RolesManageCog(RolesBaseCog):
                 assigned_count = 0
 
             missing_all = sorted(set(missing_roles + missing_from_db))
-            desc = f"Saved **{len(leagues_to_store)}** league(s).\n\n{apply_details}"
+            desc = f"Saved **{plural(len(leagues_to_store), 'league')}**.\n\n{apply_details}"
             if missing_all:
                 desc += "\n\nLeague roles not found (skipped):\n" + "\n".join(
                     f"- `{x}`" for x in missing_all
@@ -370,7 +369,7 @@ class RolesManageCog(RolesBaseCog):
                 await ctx.send(
                     embed=discord.Embed(
                         title="No Leagues",
-                        description="No leagues are configured. Nothing to clear.",
+                        description="There are no configured leagues to clear.",
                         color=discord.Color.red(),
                     )
                 )
@@ -380,7 +379,7 @@ class RolesManageCog(RolesBaseCog):
                 title="Clear Leagues Confirmation",
                 description=(
                     f"**This will remove all league roles from players and clear "
-                    f"{len(leagues)} league(s).** "
+                    f"{plural(len(leagues), 'league')}.** "
                     f"Are you sure? React with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel "
                     f"within 5 minutes."
                 ),
@@ -413,7 +412,7 @@ class RolesManageCog(RolesBaseCog):
                     await message.edit(
                         embed=discord.Embed(
                             title="Canceled",
-                            description="League task has been canceled.",
+                            description="The league task has been canceled.",
                             color=discord.Color.red(),
                         )
                     )
@@ -422,10 +421,8 @@ class RolesManageCog(RolesBaseCog):
             except asyncio.TimeoutError:
                 await self._remove_bot_reactions(message)
                 await message.edit(
-                    embed=discord.Embed(
-                        title="Timeout",
-                        description="League clear confirmation timed out. Please try again.",
-                        color=discord.Color.red(),
+                    embed=timeout_embed(
+                        detail="League clear confirmation timed out. Please try again."
                     )
                 )
                 return
@@ -524,7 +521,7 @@ class RolesManageCog(RolesBaseCog):
                 await ctx.send(
                     embed=discord.Embed(
                         title="Canceled",
-                        description="League task has been canceled.",
+                        description="The league task has been canceled.",
                         color=discord.Color.red(),
                     )
                 )
@@ -537,8 +534,8 @@ class RolesManageCog(RolesBaseCog):
             await propagate_primary_league_changes(self.bot, primary_guild, clear_all=True)
 
             deferred_note = (
-                "\n*(Primary server is currently shut down; its league roles will be "
-                "stripped automatically when Primary runs `/start`.)*"
+                "\n*(The primary server is currently shut down; its league roles will be "
+                "removed automatically when an admin runs `/start` there.)*"
                 if deferred_primary
                 else ""
             )
@@ -546,8 +543,10 @@ class RolesManageCog(RolesBaseCog):
                 embed=discord.Embed(
                     title="Leagues Cleared",
                     description=(
-                        f"Removed league roles from **{removed_from_players}** player(s).\n"
-                        f"Cleared **{len(leagues)}** league(s) from the bot data."
+                        f"Removed league roles from **{removed_from_players}** "
+                        f"{'player' if removed_from_players == 1 else 'players'}.\n"
+                        f"Deleted **{len(leagues)}** "
+                        f"{'league' if len(leagues) == 1 else 'leagues'}."
                         f"{deferred_note}"
                     ),
                     color=discord.Color.green(),
@@ -596,8 +595,8 @@ class RolesManageCog(RolesBaseCog):
             embed=discord.Embed(
                 title="Announcement Channel Added",
                 description=(
-                    f"{channel.mention} will receive league promotion/demotion messages "
-                    "(alongside any other channels already configured).\n\n"
+                    f"{channel.mention} will now receive league promotion and demotion "
+                    "announcements.\n\n"
                     "**Current announcement channels:**\n" + "\n".join(lines)
                 ),
                 color=discord.Color.green(),
@@ -607,8 +606,8 @@ class RolesManageCog(RolesBaseCog):
     @commands.command(
         name="lrannounce",
         help=(
-            "Remove a text channel from league announcement destinations. "
-            "Usage: same channel formats as `-lannounce`."
+            "Remove a text channel from league announcements. "
+            "Usage: -lrannounce <channel>"
         ),
     )
     @commands.check(is_local_admin)

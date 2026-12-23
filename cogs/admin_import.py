@@ -15,6 +15,7 @@ from utils import (
     sync_discord_ids_to_lb_archives,
     get_lb_root,
 )
+from utils.messages import plural
 from utils.private_guard import can_target_guild, send_cross_server_denied
 
 
@@ -43,7 +44,13 @@ class AdminImportCog(commands.Cog):
     async def get_lb(self, ctx: commands.Context):
         categories = build_leaderboard_categories(ctx.guild.id)
         if not categories:
-            await ctx.send("No players have registered yet.")
+            await ctx.send(
+                embed=discord.Embed(
+                    title="No Players Registered",
+                    description="No players have registered on this server yet.",
+                    color=discord.Color.orange(),
+                )
+            )
             return
 
         buf = build_zip_bytes(categories)
@@ -68,7 +75,7 @@ class AdminImportCog(commands.Cog):
                 await ctx.send(
                     embed=discord.Embed(
                         title="Invalid Server ID",
-                        description="Please provide a valid numeric server (guild) ID.",
+                        description="Please provide a valid numeric server ID.",
                         color=discord.Color.red(),
                     )
                 )
@@ -84,10 +91,8 @@ class AdminImportCog(commands.Cog):
         if not os.path.isdir(lb_root):
             await ctx.send(
                 embed=discord.Embed(
-                    title="Error",
-                    description=(
-                        f"Leaderboard directory does not exist: `lb/{target_id}/`"
-                    ),
+                    title="Archive Not Found",
+                    description="No leaderboard archive directory was found for this server.",
                     color=discord.Color.red(),
                 )
             )
@@ -114,14 +119,14 @@ class AdminImportCog(commands.Cog):
 
         if lines_updated == 0:
             description = (
-                f"No matching entries found in `lb/` for the **{len(rows)}** registered "
-                "player(s), or all IDs are already up to date."
+                f"No matching entries found in `lb/` for the **{plural(len(rows), 'registered player')}**, "
+                "or all IDs are already up to date."
             )
             color = discord.Color.orange()
         else:
             description = (
-                f"Updated **{lines_updated}** line(s) across **{files_updated}** file(s) "
-                f"for **{players_updated}** player(s) "
+                f"Updated **{plural(lines_updated, 'line')}** across **{plural(files_updated, 'file')}** "
+                f"for **{plural(players_updated, 'player')}** "
                 f"(**{len(rows)}** registered in database)."
             )
             color = discord.Color.green()
@@ -153,7 +158,7 @@ class AdminImportCog(commands.Cog):
                 await ctx.send(
                     embed=discord.Embed(
                         title="Invalid Server ID",
-                        description="Please provide a valid numeric server (guild) ID.",
+                        description="Please provide a valid numeric server ID.",
                         color=discord.Color.red(),
                     )
                 )
@@ -170,7 +175,7 @@ class AdminImportCog(commands.Cog):
                 embed=discord.Embed(
                     title="Invalid Season Format",
                     description=(
-                        "Please provide a season number (e.g., 'S2', 's2', 'Season 2', '2')"
+                        "Please provide a valid season number (for example, `S2`, `Season 2`, or `2`)."
                     ),
                     color=discord.Color.red(),
                 )
@@ -182,11 +187,8 @@ class AdminImportCog(commands.Cog):
         if not os.path.isdir(base):
             await ctx.send(
                 embed=discord.Embed(
-                    title="Error",
-                    description=(
-                        f"No leaderboard archive found for server **{target_id}** "
-                        f"(`lb/{target_id}/`)."
-                    ),
+                    title="Archive Not Found",
+                    description=f"No leaderboard archive was found for server `{target_id}`.",
                     color=discord.Color.red(),
                 )
             )
@@ -204,7 +206,7 @@ class AdminImportCog(commands.Cog):
             await ctx.send(
                 embed=discord.Embed(
                     title="Season Not Found",
-                    description=f"Season {season_num} does not exist in server **{target_id}**.",
+                    description=f"No archive was found for Season {season_num} on server `{target_id}`.",
                     color=discord.Color.red(),
                 )
             )

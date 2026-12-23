@@ -45,16 +45,16 @@ _THREAD_AUTO_ARCHIVE_MINUTES = 10080  # 7 days
 # minutes. Once it lapses, the receipt stops accepting replies and the user
 # has to run /msg again to open a new session.
 _SESSION_TIMEOUT_SECONDS = 30 * 60
-_SESSION_EXPIRED_TEXT = (
-    "**Conversation Session Ended**\n"
-    "Your current conversation with Senko has ended. "
-    "Please use `/msg` again to continue."
+_SESSION_EXPIRED_TITLE = "Conversation Ended"
+_SESSION_EXPIRED_DESC = (
+    "Your current conversation with Senko has timed out. "
+    "Please use `/msg` again to start a new one."
 )
-_SESSION_ACTIVE_TEXT = (
-    "**Conversation Already Active**\n"
-    "You already have an open conversation with Senko. Reply to the previous "
-    "message to keep talking, or wait for the current session to end before "
-    "running `/msg` again."
+_SESSION_ACTIVE_TITLE = "Conversation Already Active"
+_SESSION_ACTIVE_DESC = (
+    "You already have an open conversation with Senko. Please reply to the "
+    "previous message to continue, or wait for the current session to end "
+    "before running `/msg` again."
 )
 
 _CONTINUE_HINT = "*Reply to this message to keep the conversation going.*"
@@ -254,7 +254,13 @@ class MsgCog(commands.Cog):
         self._session_tasks.pop(user_id, None)
         self._staff_greeted.discard(user_id)
         try:
-            await channel.send(_SESSION_EXPIRED_TEXT)
+            await channel.send(
+                embed=discord.Embed(
+                    title=_SESSION_EXPIRED_TITLE,
+                    description=_SESSION_EXPIRED_DESC,
+                    color=discord.Color.orange(),
+                )
+            )
         except Exception:
             pass
 
@@ -319,20 +325,37 @@ class MsgCog(commands.Cog):
         ban_reason = get_msg_ban_reason(PRIVATE_GUILD_ID, interaction.user.id)
         if ban_reason is not None:
             await interaction.response.send_message(
-                f"**You Are Banned**\nYou are currently banned from using this command.\n"
-                f"Reason: {ban_reason}",
+                embed=discord.Embed(
+                    title="You Are Banned",
+                    description=(
+                        "You are currently banned from using `/msg`.\n"
+                        f"Reason: {ban_reason}"
+                    ),
+                    color=discord.Color.red(),
+                ),
                 ephemeral=True,
             )
             return
 
         if self._has_active_session(interaction.user.id):
-            await interaction.response.send_message(_SESSION_ACTIVE_TEXT, ephemeral=True)
+            await interaction.response.send_message(
+                embed=discord.Embed(
+                    title=_SESSION_ACTIVE_TITLE,
+                    description=_SESSION_ACTIVE_DESC,
+                    color=discord.Color.orange(),
+                ),
+                ephemeral=True,
+            )
             return
 
         channel = await self._get_support_channel()
         if channel is None:
             await interaction.response.send_message(
-                "**Support Not Available**\nThe support system has not been set up yet.",
+                embed=discord.Embed(
+                    title="Support Not Available",
+                    description="The support system has not been set up yet.",
+                    color=discord.Color.red(),
+                ),
                 ephemeral=True,
             )
             return
@@ -340,8 +363,14 @@ class MsgCog(commands.Cog):
         thread = await self._get_or_create_thread(channel, interaction.user)
         if thread is None:
             await interaction.response.send_message(
-                "**Message Not Sent**\nCould not create or reach your support thread. "
-                "Please try again later.",
+                embed=discord.Embed(
+                    title="Message Not Sent",
+                    description=(
+                        "Could not create or reach your support thread. "
+                        "Please try again later."
+                    ),
+                    color=discord.Color.red(),
+                ),
                 ephemeral=True,
             )
             return
@@ -349,8 +378,14 @@ class MsgCog(commands.Cog):
         relayed = await self._relay_to_thread(thread, interaction.user, content)
         if not relayed:
             await interaction.response.send_message(
-                "**Message Not Sent**\nSomething went wrong while relaying your message. "
-                "Please try again later.",
+                embed=discord.Embed(
+                    title="Message Not Sent",
+                    description=(
+                        "Something went wrong whilst sending your message. "
+                        "Please try again later."
+                    ),
+                    color=discord.Color.red(),
+                ),
                 ephemeral=True,
             )
             return
@@ -408,23 +443,39 @@ class MsgCog(commands.Cog):
         ban_reason = get_msg_ban_reason(PRIVATE_GUILD_ID, message.author.id)
         if ban_reason is not None:
             await message.channel.send(
-                f"**You Are Banned**\nYou are currently banned from using this command.\n"
-                f"Reason: {ban_reason}"
+                embed=discord.Embed(
+                    title="You Are Banned",
+                    description=(
+                        "You are currently banned from using `/msg`.\n"
+                        f"Reason: {ban_reason}"
+                    ),
+                    color=discord.Color.red(),
+                )
             )
             return
 
         channel = await self._get_support_channel()
         if channel is None:
             await message.channel.send(
-                "**Message Not Sent**\nThe support system has not been set up yet."
+                embed=discord.Embed(
+                    title="Message Not Sent",
+                    description="The support system has not been set up yet.",
+                    color=discord.Color.red(),
+                )
             )
             return
 
         thread = await self._get_or_create_thread(channel, message.author)
         if thread is None:
             await message.channel.send(
-                "**Message Not Sent**\nCould not reach your support thread. "
-                "Please try again later."
+                embed=discord.Embed(
+                    title="Message Not Sent",
+                    description=(
+                        "Could not reach your support thread. "
+                        "Please try again later."
+                    ),
+                    color=discord.Color.red(),
+                )
             )
             return
 
@@ -433,8 +484,14 @@ class MsgCog(commands.Cog):
         )
         if not relayed:
             await message.channel.send(
-                "**Message Not Sent**\nSomething went wrong while relaying your message. "
-                "Please try again later."
+                embed=discord.Embed(
+                    title="Message Not Sent",
+                    description=(
+                        "Something went wrong whilst sending your message. "
+                        "Please try again later."
+                    ),
+                    color=discord.Color.red(),
+                )
             )
             return
 

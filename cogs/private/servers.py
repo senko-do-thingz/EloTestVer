@@ -17,13 +17,14 @@ def _format_guild_lines(guilds: list[discord.Guild]) -> list[str]:
     lines: list[str] = []
     for idx, guild in enumerate(sorted_guilds, start=1):
         members = guild.member_count if guild.member_count is not None else "?"
-        lines.append(f"`{idx}.` **{guild.name}** (`{guild.id}`) - {members} members")
+        member_word = "member" if members == 1 else "members"
+        lines.append(f"`{idx}.` **{guild.name}** (`{guild.id}`) - {members} {member_word}")
     return lines
 
 
 def _chunk_lines(lines: list[str], max_len: int = _MAX_DESC_LEN) -> list[str]:
     if not lines:
-        return ["Bot is not in any servers."]
+        return ["EloBot is not in any servers."]
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0

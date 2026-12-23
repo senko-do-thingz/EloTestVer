@@ -95,7 +95,7 @@ def test_final_month_exports_before_clear_and_rolls_over(gid, monkeypatch):
     assert count(gid) == 0
     assert db.get_season_month(gid) == (5, 1)
     description = decay.post_decay_log.await_args.args[2].description
-    assert "2 registered player(s)" in description
+    assert "2 registered players" in description
     assert "Month saved" in description
     assert "Overall saved" in description
 
@@ -214,7 +214,7 @@ def test_c_reg_removes_league_roles_in_leaderboard_order(gid, monkeypatch):
 @pytest.mark.parametrize("choice, remaining, title", [
     ("confirm", 0, "All Registrations Cleared"),
     ("cancel", 1, "Clear Canceled"),
-    ("timeout", 1, "Timeout"),
+    ("timeout", 1, "Timed Out"),
 ])
 def test_manual_confirmation_cancel_timeout(gid, choice, remaining, title):
     add_player(gid, 101, "Dark Knight")

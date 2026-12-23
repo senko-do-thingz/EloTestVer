@@ -9,6 +9,13 @@ from discord.ext import commands
 from db.elo_db import db_connection
 from utils import is_valid_name, is_admin, update_lb_name, sync_against_names, NAME_RULE_TEXT
 from utils.guards import NAME_MIN_LENGTH, NAME_MAX_LENGTH, is_special_check_error, parse_user_id
+from utils.messages import (
+    canceled_embed,
+    not_registered_embed,
+    permission_denied_embed,
+    plural,
+    timeout_embed,
+)
 from utils.lb_cache import invalidate as lb_cache_invalidate, schedule_rebuild as lb_cache_rebuild
 from config import YES_EMOJI, NO_EMOJI
 
@@ -40,16 +47,16 @@ def _name_error_embed(reason: str, title: str = "Registration Failed") -> discor
             "Please choose a different name."
         )
     elif reason.startswith("too_short:"):
-        actual_len = reason.split(":", 1)[1]
+        actual_len = int(reason.split(":", 1)[1])
         desc = (
-            f"Your name is only **{actual_len}** character(s) long - "
+            f"Your name is only **{plural(actual_len, 'character')}** long; "
             f"the minimum is **{NAME_MIN_LENGTH}**.\n"
             "Please choose a longer name."
         )
     elif reason.startswith("too_long:"):
-        actual_len = reason.split(":", 1)[1]
+        actual_len = int(reason.split(":", 1)[1])
         desc = (
-            f"Your name is **{actual_len}** characters long - "
+            f"Your name is **{plural(actual_len, 'character')}** long; "
             f"the maximum is **{NAME_MAX_LENGTH}**.\n"
             "Please choose a shorter name."
         )
@@ -65,11 +72,12 @@ def _name_error_embed(reason: str, title: str = "Registration Failed") -> discor
         char_list = list(bad_chars)
         displayed = [f"`{ch}`" for ch in char_list[:10]]
         suffix = f" ... and {len(char_list) - 10} more" if len(char_list) > 10 else ""
+        char_label = "an invalid character" if len(char_list) == 1 else "invalid characters"
         desc = (
-            f"Your name contains invalid character(s): "
+            f"Your name contains {char_label}: "
             f"{', '.join(displayed)}{suffix}\n\n"
-            "Only English & accented Latin letters (including Vietnamese), "
-            "numbers, spaces, `.` and `_` are allowed."
+            "Only English and accented Latin letters (including Vietnamese), "
+            "numbers, spaces, `.`, and `_` are allowed."
         )
     else:
         # Unknown / future reason code - safe fallback.
@@ -118,11 +126,7 @@ class RegistrationCog(commands.Cog):
                     "message", timeout=300.0, check=check
                 )
             except asyncio.TimeoutError:
-                await prompt.edit(embed=discord.Embed(
-                    title="Timeout",
-                    description="Timed out. Please try again.",
-                    color=discord.Color.red(),
-                ))
+                await prompt.edit(embed=timeout_embed(detail="Registration timed out. Please try again."))
                 return
 
             name = (reply.content or "").strip()
@@ -156,7 +160,7 @@ class RegistrationCog(commands.Cog):
             if cursor.fetchone():
                 await _finish(discord.Embed(
                     title="Registration Failed",
-                    description="You are already registered!",
+                    description="You are already registered.",
                     color=discord.Color.red(),
                 ))
                 return
@@ -175,7 +179,7 @@ class RegistrationCog(commands.Cog):
 
         await _finish(discord.Embed(
             title="Player Registered",
-            description=f"**{name}** has been registered with an Elo of 500!",
+            description=f"**{name}** has been registered with an initial Elo of 500.",
             color=discord.Color.green(),
         ))
 
@@ -226,7 +230,7 @@ class RegistrationCog(commands.Cog):
             if existing:
                 await ctx.send(embed=discord.Embed(
                     title="Already Registered",
-                    description=f"Player `{existing[0]}` is already registered!",
+                    description=f"Player `{existing[0]}` is already registered.",
                     color=discord.Color.orange(),
                 ))
                 return
@@ -245,7 +249,7 @@ class RegistrationCog(commands.Cog):
 
         await ctx.send(embed=discord.Embed(
             title="Player Registered",
-            description=f"Player `{name}` has been registered with an Elo of 500!",
+            description=f"Player `{name}` has been registered with an initial Elo of 500.",
             color=discord.Color.green(),
         ))
 
@@ -254,11 +258,7 @@ class RegistrationCog(commands.Cog):
         if is_special_check_error(error):
             return
         if isinstance(error, commands.CheckFailure):
-            await ctx.send(embed=discord.Embed(
-                title="Permission Denied",
-                description="You do not have permission to use this command.",
-                color=discord.Color.red(),
-            ))
+            await ctx.send(embed=permission_denied_embed(admin=True))
 
     # ------------------------------------------------------------------
     # Rename helpers
@@ -302,11 +302,15 @@ class RegistrationCog(commands.Cog):
             ))
             return
 
-        cooldown_note = "" if is_admin_user else "You can only change your name once every 7 days. "
+        is_self = member_mention == "your"
+        possessive_lower = "your" if is_self else f"{member_mention}'s"
+        possessive_cap = "Your" if is_self else f"{member_mention}'s"
+
+        cooldown_note = "" if is_admin_user else "You may only change your name once every 7 days. "
         embed = discord.Embed(
             title="Confirm Rename",
             description=(
-                f"{cooldown_note}Are you sure you want to change {member_mention}'s name to `{new_name}`? "
+                f"{cooldown_note}Are you sure you wish to change {possessive_lower} name to `{new_name}`? "
                 f"Please react with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel within 5 minutes."
             ),
             color=discord.Color.orange(),
@@ -326,20 +330,12 @@ class RegistrationCog(commands.Cog):
             reaction, _ = await ctx.bot.wait_for("reaction_add", timeout=300.0, check=check)
         except asyncio.TimeoutError:
             await self._remove_bot_reactions(message)
-            await message.edit(embed=discord.Embed(
-                title="Timeout",
-                description="Rename confirmation timed out. Please try again.",
-                color=discord.Color.red(),
-            ))
+            await message.edit(embed=timeout_embed("Rename"))
             return
 
         if str(reaction.emoji) != YES_EMOJI:
             await self._remove_bot_reactions(message)
-            await message.edit(embed=discord.Embed(
-                title="Rename Canceled",
-                description="Rename operation has been canceled.",
-                color=discord.Color.red(),
-            ))
+            await message.edit(embed=canceled_embed("Rename", detail="The rename has been canceled."))
             return
 
         with db_connection(ctx.guild.id) as (conn, cursor):
@@ -366,7 +362,7 @@ class RegistrationCog(commands.Cog):
         await self._remove_bot_reactions(message)
         await message.edit(embed=discord.Embed(
             title="Rename Successful",
-            description=f"{member_mention}'s name has been changed to `{new_name}`.",
+            description=f"{possessive_cap} name has been changed to `{new_name}`.",
             color=discord.Color.green(),
         ))
 
@@ -401,11 +397,7 @@ class RegistrationCog(commands.Cog):
             row = cursor.fetchone()
 
         if not row:
-            await ctx.send(embed=discord.Embed(
-                title="Rename Failed",
-                description="You are not registered. Use `-register <name>` to register.",
-                color=discord.Color.red(),
-            ))
+            await ctx.send(embed=not_registered_embed(is_self=True))
             return
 
         current_name, last_rename = row[0], row[1] or 0
@@ -511,11 +503,7 @@ class RegistrationCog(commands.Cog):
         if is_special_check_error(error):
             return
         if isinstance(error, commands.CheckFailure):
-            await ctx.send(embed=discord.Embed(
-                title="Permission Denied",
-                description="You do not have permission to use this command.",
-                color=discord.Color.red(),
-            ))
+            await ctx.send(embed=permission_denied_embed(admin=True))
 
 
 async def setup(bot: commands.Bot):

@@ -56,11 +56,10 @@ NAME_MAX_LENGTH = 20
 # Human-readable description of is_valid_name()'s rules, shared by the
 # registration error messages and the -help / /help text for register/rename.
 NAME_RULE_TEXT = (
-    f"Name must be {NAME_MIN_LENGTH}-{NAME_MAX_LENGTH} characters and only contain English letters, "
-    "accented letters (e.g. a\u0300, u\u0308 - including Vietnamese and other Latin "
-    "script variants), numbers, spaces, '.' and '_'. "
-    "Names containing \"elobot\" are not "
-    "allowed."
+    f"Names must be {NAME_MIN_LENGTH}-{NAME_MAX_LENGTH} characters long and may only contain "
+    "Latin letters (including accented letters such as a\u0300, u\u0308, and Vietnamese), "
+    "numbers, spaces, full stops (`.`), and underscores (`_`). "
+    'Names containing "elobot" are not allowed.'
 )
 
 
@@ -318,7 +317,7 @@ def build_special_check_error_embed(error: BaseException) -> discord.Embed | Non
                 "EloBot is currently **shut down** on this server.\n"
                 "An admin with the `Elo Bot Manager` role must run `/start` or `-start` "
                 "to activate the bot.\n\n"
-                "You can still use `-info`, `-help`, `-botstate`, and `-group_join` while shut down."
+                "Whilst the bot is shut down, you may still use `-info`, `-help`, `-botstate`, and `-group_join`."
             ),
             color=discord.Color.orange(),
         )
