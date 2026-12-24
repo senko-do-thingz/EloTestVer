@@ -1,3 +1,4 @@
+import asyncio
 import io
 from datetime import datetime, timezone
 
@@ -7,7 +8,12 @@ from discord.ext import commands
 
 from db.elo_db import db_connection, db_exists, get_db_path
 from utils import calculate_win_rate, render_leaderboard_image
-from utils.lb_cache import get as cache_get, LB_TITLE_PREFIX
+from utils.lb_cache import (
+    CATEGORY_STAT_HEADERS,
+    CATEGORY_TITLES,
+    LB_TITLE_PREFIX,
+    get as cache_get,
+)
 import logging
 
 logger = logging.getLogger(__name__)
@@ -85,6 +91,7 @@ class LeaderboardDropdown(discord.ui.Select):
         self.custom_view = custom_view
 
     async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         self.custom_view.category = self.values[0]
         self.custom_view.page = 0
         await self.custom_view.update_leaderboard(interaction)
@@ -96,6 +103,7 @@ class PreviousPageButton(discord.ui.Button):
         self.custom_view = custom_view
 
     async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         self.custom_view.page -= 1
         await self.custom_view.update_leaderboard(interaction)
 
@@ -106,6 +114,7 @@ class NextPageButton(discord.ui.Button):
         self.custom_view = custom_view
 
     async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         self.custom_view.page += 1
         await self.custom_view.update_leaderboard(interaction)
 
@@ -127,6 +136,7 @@ class LeaderboardMyRankButton(discord.ui.Button):
                 ephemeral=True,
             )
             return
+        await interaction.response.defer()
         self.custom_view.jump_to_target = True
         await self.custom_view.update_leaderboard(interaction)
 
@@ -137,6 +147,7 @@ class LeaderboardRefreshButton(discord.ui.Button):
         self.custom_view = custom_view
 
     async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         self.custom_view.last_updated = datetime.now(timezone.utc)
         await self.custom_view.update_leaderboard(interaction)
 
@@ -209,10 +220,17 @@ class LeaderboardView(discord.ui.LayoutView):
             return f"{note_text}\n{dev}" if note_text else dev
         return note_text
 
+    def _sync_dropdown_selection(self) -> None:
+        """Mark the active category as default on the dropdown so Discord
+        displays the currently selected leaderboard instead of the placeholder."""
+        for option in self.dropdown.options:
+            option.default = option.value == self.category
+
     def _rebuild_layout(self, filename: str, note: str | None) -> None:
         """Rebuild the whole layout: Container (leaderboard image + Refresh
         inside the frame) + dropdown action row + Prev/Next action row."""
         self.clear_items()
+        self._sync_dropdown_selection()
 
         container = discord.ui.Container(accent_color=ACCENT_COLOR)
         container.add_item(
@@ -238,7 +256,10 @@ class LeaderboardView(discord.ui.LayoutView):
 
     async def _send_or_edit(self, interaction_or_ctx, file: discord.File) -> None:
         if isinstance(interaction_or_ctx, discord.Interaction):
-            await interaction_or_ctx.response.edit_message(view=self, attachments=[file])
+            if interaction_or_ctx.response.is_done():
+                await interaction_or_ctx.edit_original_response(view=self, attachments=[file])
+            else:
+                await interaction_or_ctx.response.edit_message(view=self, attachments=[file])
             if interaction_or_ctx.message:
                 self.message = interaction_or_ctx.message
             else:
@@ -248,6 +269,15 @@ class LeaderboardView(discord.ui.LayoutView):
                     pass
         else:
             self.message = await interaction_or_ctx.send(view=self, file=file)
+
+    async def _send_ephemeral_or_ctx(self, interaction_or_ctx, embed: discord.Embed) -> None:
+        if isinstance(interaction_or_ctx, discord.Interaction):
+            if interaction_or_ctx.response.is_done():
+                await interaction_or_ctx.followup.send(embed=embed, ephemeral=True)
+            else:
+                await interaction_or_ctx.response.send_message(embed=embed, ephemeral=True)
+        else:
+            await interaction_or_ctx.send(embed=embed)
 
     async def _render_leaderboard(self, interaction_or_ctx, cursor) -> None:
         cursor.execute(
@@ -387,10 +417,7 @@ class LeaderboardView(discord.ui.LayoutView):
                 description="No one has qualified for this ranking yet. Be the first to do so.",
                 color=discord.Color.red(),
             )
-            if isinstance(interaction_or_ctx, discord.Interaction):
-                await interaction_or_ctx.response.send_message(embed=embed, ephemeral=True)
-            else:
-                await interaction_or_ctx.send(embed=embed)
+            await self._send_ephemeral_or_ctx(interaction_or_ctx, embed)
             return
 
         if self.jump_to_target:
@@ -409,10 +436,7 @@ class LeaderboardView(discord.ui.LayoutView):
                     description="You are not currently ranked in this leaderboard category.",
                     color=discord.Color.red(),
                 )
-                if isinstance(interaction_or_ctx, discord.Interaction):
-                    await interaction_or_ctx.response.send_message(embed=embed, ephemeral=True)
-                else:
-                    await interaction_or_ctx.send(embed=embed)
+                await self._send_ephemeral_or_ctx(interaction_or_ctx, embed)
                 return
             self.page = target_index // self.per_page
 
@@ -470,14 +494,21 @@ class LeaderboardView(discord.ui.LayoutView):
         entries = []
         for i, (pid, name, stat) in enumerate(page_players):
             rank = start + i + 1
-            stat_str = f"{stat:.2f}" if self.category == "win_rate" else str(stat)
+            if self.category == "win_rate":
+                stat_str = f"{stat:.2f}%"
+            elif self.category == "daily_streak":
+                stat_str = f"{stat}d"
+            else:
+                stat_str = str(stat)
             entries.append((rank, name, stat_str, str(pid) == self.target_user_id))
 
-        buf = render_leaderboard_image(
+        buf = await asyncio.to_thread(
+            render_leaderboard_image,
             entries,
-            title=f"{self._title_prefix()}{title}",
+            title=f"{self._title_prefix()}{CATEGORY_TITLES.get(self.category, title)}",
             page=self.page + 1,
             total_pages=self.total_pages,
+            stat_header=CATEGORY_STAT_HEADERS.get(self.category),
         )
         file = discord.File(buf, filename=filename)
         self._rebuild_layout(filename, self._dev_note(note_text))
