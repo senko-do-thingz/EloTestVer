@@ -21,6 +21,7 @@ from db.server_control_db import (
     ensure_server_state_row,
     get_group_for_guild,
     get_linked_guild_ids,
+    get_local_decay_log_channel_id,
     get_pending_primary_strip_roles,
     get_server_league_roles,
     is_group_primary,
@@ -424,23 +425,36 @@ class ServerControlCog(commands.Cog):
                 "Configure a league announcement channel with `-lannounce <#channel>`."
             )
 
-        # 6. Monthly Decay Log Channel (-decay_setup)
-        if linked:
-            decay_val = f"Managed by Primary (**{discord.utils.escape_markdown(primary_name)}**)"
-        else:
-            decay_cid = get_decay_log_channel_id(canonical_id) if has_db else None
-            decay_ch = (
-                guild.get_channel(decay_cid)
-                or (self.bot.get_channel(decay_cid) if self.bot else None)
-            ) if decay_cid else None
-            if decay_ch is not None:
-                decay_val = decay_ch.mention
-            elif decay_cid is not None:
-                decay_val = f"Unknown channel (`{decay_cid}`)"
-                required_missing.append("Reconfigure the decay log channel with `-decay_setup <#channel>`.")
+        # 6. Monthly Decay Log Channel (-decay_setup, per physical server)
+        decay_cid = get_local_decay_log_channel_id(physical_id)
+        decay_ch = (
+            guild.get_channel(decay_cid)
+            or (self.bot.get_channel(decay_cid) if self.bot else None)
+        ) if decay_cid else None
+        if decay_ch is not None:
+            decay_val = decay_ch.mention
+        elif decay_cid is not None:
+            decay_val = f"Unknown channel (`{decay_cid}`)"
+            required_missing.append(
+                "Reconfigure the decay log channel with `-decay_setup <#channel>`."
+            )
+        elif linked:
+            primary_decay_cid = get_local_decay_log_channel_id(canonical_id)
+            primary_decay_ch = (
+                self.bot.get_channel(primary_decay_cid)
+                if (primary_decay_cid and self.bot)
+                else None
+            )
+            if is_server_active(canonical_id) and primary_decay_ch is not None:
+                decay_val = "Not set locally *(Primary receives logs)*"
             else:
-                decay_val = "Not set"
-                required_missing.append("Set a decay log channel with `-decay_setup <#channel>`.")
+                decay_val = "Not set *(optional)*"
+                optional_notes.append(
+                    "Set a local decay log channel with `-decay_setup <#channel>`."
+                )
+        else:
+            decay_val = "Not set"
+            required_missing.append("Set a decay log channel with `-decay_setup <#channel>`.")
 
         # 7. Server Nickname (-nickname, optional)
         if linked:

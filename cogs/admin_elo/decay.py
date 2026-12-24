@@ -24,8 +24,14 @@ from db.elo_db import (
     get_season_month,
     set_decay_log_channel_id,
 )
-from db.server_control_db import get_server_state, resolve_canonical_guild_id
+from db.server_control_db import (
+    get_local_decay_log_channel_id,
+    get_server_state,
+    resolve_canonical_guild_id,
+    set_local_decay_log_channel_id,
+)
 from utils import (
+    is_local_admin,
     is_primary_admin,
     sync_league_roles_for_group,
     write_decay_league_changes_file,
@@ -121,23 +127,23 @@ class AdminEloDecayCog(AdminEloBaseCog):
             "change log is posted (admin only)."
         )
     )
-    @commands.check(is_primary_admin)
+    @commands.check(is_local_admin)
     async def decay_setup(
         self, ctx: commands.Context, *, channel: discord.TextChannel | None = None
     ) -> None:
         """
         Usage:
-          -decay_setup <channel>   - set the automatic decay log channel
-          -decay_setup off         - clear / disable it
+          -decay_setup <channel>   - set the automatic decay log channel for this server
+          -decay_setup off         - clear / disable it for this server
         """
         raw = ctx.message.content.strip()
         parts = raw.split(None, 1)
         if len(parts) > 1 and parts[1].strip().lower() == "off":
-            set_decay_log_channel_id(ctx.guild.id, None)
+            set_local_decay_log_channel_id(ctx.guild.id, None)
             await ctx.send(
                 embed=discord.Embed(
                     title="Decay Log Channel Cleared",
-                    description="Automatic monthly -decay logging has been disabled.",
+                    description="Automatic monthly -decay logging has been disabled for this server.",
                     color=discord.Color.orange(),
                 )
             )
@@ -154,7 +160,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
             return
 
         if channel is None:
-            current_id = get_decay_log_channel_id(ctx.guild.id)
+            current_id = get_local_decay_log_channel_id(ctx.guild.id)
             if current_id:
                 ch = ctx.guild.get_channel(current_id) or (
                     ctx.bot.get_channel(current_id) if ctx.bot else None
@@ -162,7 +168,7 @@ class AdminEloDecayCog(AdminEloBaseCog):
                 desc = f"Current decay log channel: {ch.mention if ch else str(current_id)}"
             else:
                 desc = (
-                    "No decay log channel is currently set.\n"
+                    "No decay log channel is currently set for this server.\n"
                     "Usage: `-decay_setup <channel>` or `-decay_setup off`."
                 )
             await ctx.send(
@@ -174,22 +180,21 @@ class AdminEloDecayCog(AdminEloBaseCog):
             )
             return
 
-        canonical_id = resolve_canonical_guild_id(ctx.guild.id)
-        if ctx.guild.id != PRIVATE_GUILD_ID and channel.guild.id != canonical_id:
+        if ctx.guild.id != PRIVATE_GUILD_ID and channel.guild.id != ctx.guild.id:
             await ctx.send(
                 embed=discord.Embed(
                     title="Invalid Channel",
                     description=(
-                        "The decay log channel must belong to the group's primary server. "
+                        "The decay log channel must belong to this server. "
                         "Use `-decay_setup off` to disable it, or run `-decay_setup` with a "
-                        "channel in the primary server."
+                        "channel in this server."
                     ),
                     color=discord.Color.red(),
                 )
             )
             return
 
-        set_decay_log_channel_id(canonical_id, channel.id)
+        set_local_decay_log_channel_id(ctx.guild.id, channel.id)
         await ctx.send(
             embed=discord.Embed(
                 title="Decay Log Channel Set",
@@ -445,11 +450,18 @@ class AdminEloDecayCog(AdminEloBaseCog):
         )
         embed.color = discord.Color.blue()
 
-        # Also post this change log to the channel configured for THIS
-        # guild via -decay_setup, if any - previously only the automatic
-        # monthly task did this, so a manual -decay silently never reached
-        # the configured channel no matter which guild it was set up in.
-        await post_decay_log(self.bot, ctx.guild.id, embed)
+        secondary_embed = discord.Embed(
+            title="Season Complete - Elo Decay Skipped",
+            description=(
+                f"{season_end_notice(old_season, auto_clear_registrations=True)}\n\n"
+                f"**Season/Month transition:** Season {old_season}, Month {old_month} "
+                f"-> Season {new_season}, Month {new_month}"
+            ),
+            color=discord.Color.blue(),
+        )
+        await post_decay_log(
+            self.bot, ctx.guild.id, embed, secondary_embed=secondary_embed
+        )
 
     async def _run_regular_decay(
         self,
@@ -524,11 +536,20 @@ class AdminEloDecayCog(AdminEloBaseCog):
         )
         embed.color = discord.Color.green()
 
-        # Also post this change log to the channel configured for THIS
-        # guild via -decay_setup, if any - previously only the automatic
-        # monthly task did this, so a manual -decay silently never reached
-        # the configured channel no matter which guild it was set up in.
-        await post_decay_log(self.bot, ctx.guild.id, embed)
+        secondary_embed = discord.Embed(
+            title="Elo Decay Applied",
+            description=(
+                "Elo decay has been applied and monthly statistics "
+                "have been reset.\n\n"
+                f"**Season/Month transition:** Season {old_season}, Month "
+                f"{old_month} -> Season {new_season}, Month {new_month}\n\n"
+                f"{summary_chunks[0]}"
+            ),
+            color=discord.Color.green(),
+        )
+        await post_decay_log(
+            self.bot, ctx.guild.id, embed, secondary_embed=secondary_embed
+        )
 
         # If the per-player summary didn't fit in one embed, send the
         # rest as follow-up messages instead of truncating it.

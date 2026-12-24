@@ -8,6 +8,7 @@ identical decay math and produce identically formatted change logs.
 from __future__ import annotations
 
 import datetime as dt
+import io
 import math
 import os
 
@@ -60,27 +61,44 @@ def next_scheduled_decay_run(now: dt.datetime | None = None) -> dt.datetime:
     return candidate
 
 
-async def post_decay_log(bot: commands.Bot, guild_id: int, embed: discord.Embed) -> None:
-    """Post a decay change-log embed to the channel configured via
-    -decay_setup for this guild, if any. Shared by both the manual -decay
-    command (cogs/admin_elo/decay.py) and the automatic monthly task
-    (cogs/admin_elo/decay_auto.py) so both paths honor the same
-    per-guild setting instead of only the automatic task doing so."""
-    channel_id = get_decay_log_channel_id(guild_id)
-    if channel_id is None:
-        return
+async def post_decay_log(
+    bot: commands.Bot,
+    guild_id: int,
+    embed: discord.Embed,
+    *,
+    secondary_embed: discord.Embed | None = None,
+) -> None:
+    """Post a decay change-log embed to every configured -decay_setup
+    channel across active servers in this guild's group (primary and linked
+    secondaries).
 
-    channel = bot.get_channel(channel_id)
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(channel_id)
-        except Exception:
+    When ``secondary_embed`` is provided, linked secondary servers receive
+    ``secondary_embed`` (player-facing changes only, without internal file
+    export logs) while the primary server receives the full ``embed``.
+    """
+    from db.server_control_db import get_group_decay_log_targets
+
+    targets = get_group_decay_log_targets(guild_id)
+    if not targets:
+        fallback_cid = get_decay_log_channel_id(guild_id)
+        if fallback_cid is not None:
+            targets = [(int(guild_id), fallback_cid, True)]
+        else:
             return
 
-    try:
-        await channel.send(embed=embed)
-    except Exception:
-        pass
+    for _gid, channel_id, is_primary in targets:
+        channel = bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(channel_id)
+            except Exception:
+                continue
+
+        payload = embed if (is_primary or secondary_embed is None) else secondary_embed
+        try:
+            await channel.send(embed=payload)
+        except Exception:
+            pass
 
 
 def season_end_notice(season: int, *, auto_clear_registrations: bool = False) -> str:
@@ -508,7 +526,28 @@ async def purge_old_match_history(
             ),
         )
         buf = workbook_to_file_bytes(workbook)
-        channel_id = get_decay_log_channel_id(guild_id)
+        raw_bytes = buf.getvalue()
+        from db.server_control_db import (
+            get_local_decay_log_channel_id,
+            get_server_state,
+            resolve_canonical_guild_id,
+        )
+
+        # Archive files are uploaded only to the primary server's decay log
+        # channel; linked secondary servers only receive player change logs.
+        canonical_id = resolve_canonical_guild_id(guild_id)
+        pri_state = get_server_state(canonical_id)
+        primary_active = (
+            canonical_id == PRIVATE_GUILD_ID
+            or pri_state is None
+            or bool(pri_state["is_active"])
+        )
+        channel_id = (
+            get_local_decay_log_channel_id(canonical_id) if primary_active else None
+        )
+        if channel_id is None and primary_active:
+            channel_id = get_decay_log_channel_id(canonical_id)
+
         if channel_id is not None:
             channel = bot.get_channel(channel_id)
             if channel is None:
@@ -524,7 +563,7 @@ async def purge_old_match_history(
                         f"{target_month} history before deletion "
                         f"({len(rows)} row(s))."
                     ),
-                    file=discord.File(buf, filename=filename),
+                    file=discord.File(io.BytesIO(raw_bytes), filename=filename),
                 )
     except Exception:
         # A failed archive upload must not block the purge from running -

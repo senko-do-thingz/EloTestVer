@@ -348,18 +348,31 @@ def test_round6_mother_primary_foreign_three_tier_hierarchy(group_perm_env):
     assert is_admin in grp_cog.group_info.checks
 
 
-def test_round6_decay_setup_rejects_secondary_channel(group_perm_env):
-    """High #2.2 regression: -decay_setup on linked secondary rejects a Secondary-owned channel."""
+def test_decay_setup_sets_local_channel_and_rejects_cross_server_channel(group_perm_env):
+    """-decay_setup configures the local server's own decay log channel without
+    touching Primary's channel, and rejects channels from a different server."""
     primary_id, linked_id, _ = group_perm_env
     cog = AdminEloDecayCog(SimpleNamespace())
-    ctx = _ctx(linked_id, is_manager=False, primary_manager=True)
+
+    # Secondary sets its own channel -> stored locally, Primary untouched.
+    ctx = _ctx(linked_id, is_manager=True, primary_manager=False)
+    ctx.author.mention = "<@1>"
     ctx.message = SimpleNamespace(content="-decay_setup #sec-decay")
     sec_channel = SimpleNamespace(id=9999, guild=SimpleNamespace(id=linked_id), mention="<#9999>")
-
     run(cog.decay_setup.callback(cog, ctx, channel=sec_channel))
     assert len(ctx.sent) == 1
-    assert ctx.sent[0][1]["embed"].title == "Invalid Channel"
+    assert ctx.sent[0][1]["embed"].title == "Decay Log Channel Set"
+    assert scdb.get_local_decay_log_channel_id(linked_id) == 9999
     assert elo_db.get_decay_log_channel_id(primary_id) is None
+
+    # Cross-server channel (Primary channel passed from Secondary) -> rejected.
+    ctx_bad = _ctx(linked_id, is_manager=True, primary_manager=False)
+    ctx_bad.message = SimpleNamespace(content="-decay_setup #pri-decay")
+    pri_channel = SimpleNamespace(id=8888, guild=SimpleNamespace(id=primary_id), mention="<#8888>")
+    run(cog.decay_setup.callback(cog, ctx_bad, channel=pri_channel))
+    assert len(ctx_bad.sent) == 1
+    assert ctx_bad.sent[0][1]["embed"].title == "Invalid Channel"
+    assert scdb.get_local_decay_log_channel_id(linked_id) == 9999
 
 
 def test_round6_apply_leagues_skips_shutdown_primary_and_avoids_deleted_role(group_perm_env):
@@ -466,7 +479,6 @@ def test_primary_only_and_allowed_command_decorations(group_perm_env):
     bot = SimpleNamespace()
     primary_only_prefix_cmds = [
         AdminEloDecayCog(bot).decay,
-        AdminEloDecayCog(bot).decay_setup,
         AdminEloDecayCog(bot).reset_e,
         AdminEloRegistrationCog(bot).c_reg,
         AdminEloNicknameCog(bot).nickname,
@@ -487,7 +499,9 @@ def test_primary_only_and_allowed_command_decorations(group_perm_env):
     assert is_primary_admin_interaction in season_cog.months.checks
     assert is_primary_admin_interaction in season_cog.season.checks
 
-    # Allowed on Linked servers
+    # Allowed on Linked servers (per-server local config / view commands)
+    assert is_primary_admin not in AdminEloDecayCog(bot).decay_setup.checks
+    assert is_local_admin in AdminEloDecayCog(bot).decay_setup.checks
     assert is_primary_admin not in RolesManageCog(bot).lannounce.checks
     assert is_primary_admin not in RolesManageCog(bot).lrannounce.checks
     assert is_primary_admin not in RolesViewCog(bot).ladmin.checks
