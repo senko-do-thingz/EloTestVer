@@ -450,11 +450,18 @@ class AdminEloDecayCog(AdminEloBaseCog):
         )
         embed.color = discord.Color.blue()
 
-        # Also post this change log to the channel configured for THIS
-        # guild via -decay_setup, if any - previously only the automatic
-        # monthly task did this, so a manual -decay silently never reached
-        # the configured channel no matter which guild it was set up in.
-        await post_decay_log(self.bot, ctx.guild.id, embed)
+        secondary_embed = discord.Embed(
+            title="Season Complete - Elo Decay Skipped",
+            description=(
+                f"{season_end_notice(old_season, auto_clear_registrations=True)}\n\n"
+                f"**Season/Month transition:** Season {old_season}, Month {old_month} "
+                f"-> Season {new_season}, Month {new_month}"
+            ),
+            color=discord.Color.blue(),
+        )
+        await post_decay_log(
+            self.bot, ctx.guild.id, embed, secondary_embed=secondary_embed
+        )
 
     async def _run_regular_decay(
         self,
@@ -529,11 +536,20 @@ class AdminEloDecayCog(AdminEloBaseCog):
         )
         embed.color = discord.Color.green()
 
-        # Also post this change log to the channel configured for THIS
-        # guild via -decay_setup, if any - previously only the automatic
-        # monthly task did this, so a manual -decay silently never reached
-        # the configured channel no matter which guild it was set up in.
-        await post_decay_log(self.bot, ctx.guild.id, embed)
+        secondary_embed = discord.Embed(
+            title="Elo Decay Applied",
+            description=(
+                "Elo decay has been applied and monthly statistics "
+                "have been reset.\n\n"
+                f"**Season/Month transition:** Season {old_season}, Month "
+                f"{old_month} -> Season {new_season}, Month {new_month}\n\n"
+                f"{summary_chunks[0]}"
+            ),
+            color=discord.Color.green(),
+        )
+        await post_decay_log(
+            self.bot, ctx.guild.id, embed, secondary_embed=secondary_embed
+        )
 
         # If the per-player summary didn't fit in one embed, send the
         # rest as follow-up messages instead of truncating it.

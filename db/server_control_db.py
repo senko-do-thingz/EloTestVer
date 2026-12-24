@@ -1554,11 +1554,13 @@ def set_local_decay_log_channel_id(guild_id: int, channel_id: int | None) -> Non
         _elo_db.set_decay_log_channel_id(gid, int(channel_id))
 
 
-def get_group_decay_log_channel_ids(guild_id: int) -> list[int]:
-    """Return all configured decay log channel IDs across active servers in
-    the guild's group (primary first, then linked secondaries), deduplicated."""
+def get_group_decay_log_targets(guild_id: int) -> list[tuple[int, int, bool]]:
+    """Return (guild_id, channel_id, is_primary) for every active server in
+    the guild's group that has a decay log channel configured (primary first,
+    then linked secondaries), deduplicated by channel_id."""
+    canonical_id = resolve_canonical_guild_id(int(guild_id))
     seen: set[int] = set()
-    channel_ids: list[int] = []
+    targets: list[tuple[int, int, bool]] = []
     for gid in get_group_guild_ids(guild_id):
         state = get_server_state(gid)
         if gid != PRIVATE_GUILD_ID and state is not None and not state["is_active"]:
@@ -1566,8 +1568,14 @@ def get_group_decay_log_channel_ids(guild_id: int) -> list[int]:
         cid = get_local_decay_log_channel_id(gid)
         if cid is not None and cid not in seen:
             seen.add(cid)
-            channel_ids.append(cid)
-    return channel_ids
+            targets.append((gid, cid, gid == canonical_id))
+    return targets
+
+
+def get_group_decay_log_channel_ids(guild_id: int) -> list[int]:
+    """Return all configured decay log channel IDs across active servers in
+    the guild's group (primary first, then linked secondaries), deduplicated."""
+    return [cid for _gid, cid, _is_pri in get_group_decay_log_targets(guild_id)]
 
 
 # ---------------------------------------------------------------------------

@@ -252,12 +252,61 @@ def test_post_decay_log_broadcasts_to_all_active_group_servers_including_prelink
     bot = SimpleNamespace(
         get_channel=lambda cid: {9101: ch_pri, 9202: ch_sec, 9303: ch_off}.get(cid)
     )
-    embed = discord.Embed(title="Monthly Decay Complete")
+    primary_embed = discord.Embed(
+        title="Elo Decay Applied",
+        description="Transition\n\n**File export log:**\n- lb/file\n\nAlice: 600 -> 580",
+    )
+    secondary_embed = discord.Embed(
+        title="Elo Decay Applied",
+        description="Transition\n\nAlice: 600 -> 580",
+    )
 
-    run(post_decay_log(bot, primary_id, embed))
-    ch_pri.send.assert_awaited_once_with(embed=embed)
-    ch_sec.send.assert_awaited_once_with(embed=embed)
+    run(post_decay_log(bot, primary_id, primary_embed, secondary_embed=secondary_embed))
+    ch_pri.send.assert_awaited_once_with(embed=primary_embed)
+    ch_sec.send.assert_awaited_once_with(embed=secondary_embed)
     ch_off.send.assert_not_awaited()
+
+
+def test_purge_old_match_history_sends_archive_file_only_to_primary(isolated_env):
+    from db.match_history_db import add_match_history_row
+    from utils.elo_decay import purge_old_match_history
+
+    primary_id, linked_id = 6101, 6202
+    elo_db.set_decay_log_channel_id(primary_id, 9611)
+    scdb.create_group(primary_id, "ArchiveGroup", 9600)
+    scdb.link_guild_to_group(linked_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(linked_id, True)
+    scdb.set_local_decay_log_channel_id(linked_id, 9622)
+
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute("INSERT INTO players (id, name, elo) VALUES ('1', 'Alice', 600)")
+        add_match_history_row(
+            cursor,
+            match_id=1001,
+            player_id="1",
+            opponent_name="Bob",
+            wins=3,
+            losses=1,
+            elo_init=580,
+            elo_final=600,
+            played_at=1_700_000_000,
+            season=1,
+            month=1,
+        )
+        conn.commit()
+
+    ch_pri = SimpleNamespace(id=9611, send=AsyncMock())
+    ch_sec = SimpleNamespace(id=9622, send=AsyncMock())
+    bot = SimpleNamespace(
+        get_channel=lambda cid: {9611: ch_pri, 9622: ch_sec}.get(cid)
+    )
+
+    # New cursor is Season 1, Month 3 -> 2 months behind is Season 1, Month 1.
+    run(purge_old_match_history(bot, primary_id, 1, 3))
+    ch_pri.send.assert_awaited_once()
+    assert ch_pri.send.await_args.kwargs.get("file") is not None
+    ch_sec.send.assert_not_awaited()
 
 
 def test_counting_listener_ignores_messages_when_shut_down(isolated_env):
