@@ -128,6 +128,20 @@ class TestRenderLeaderboardImage:
         data = buf.read()
         assert data[:4] == b"\x89PNG"
 
+    def test_custom_stat_header_and_triple_digit_ranks(self):
+        from utils.rendering import render_leaderboard_image
+        entries = [
+            (99, "Player99", "61.50%", False),
+            (100, "Player100", "58.20%", True),
+            (101, "Player101", "55.00%", False),
+        ]
+        buf = render_leaderboard_image(
+            entries, title="Leaderboard - Win Rate", page=11, total_pages=15, stat_header="WIN RATE"
+        )
+        img = _open_buf(buf)
+        assert img.format == "PNG"
+        assert img.size[0] == 1160
+
 
 # ---------------------------------------------------------------------------
 # render_leaderboard_image_async

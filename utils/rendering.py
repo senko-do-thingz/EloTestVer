@@ -11,7 +11,9 @@ from PIL import Image, ImageDraw, ImageFont
 logger = logging.getLogger(__name__)
 
 _LB_BG = (49, 51, 56)
+_LB_ROW_ALT = (54, 56, 62)
 _LB_ROW_HIGHLIGHT = (59, 66, 114)
+_LB_HIGHLIGHT_ACCENT = (114, 137, 218)
 _LB_TEXT = (219, 222, 225)
 _LB_TEXT_MUTED = (148, 155, 164)
 _LB_RANK_COLORS = {1: (255, 215, 0), 2: (192, 192, 192), 3: (205, 127, 50)}
@@ -286,18 +288,26 @@ def render_leaderboard_image(
     page: int | None = None,
     total_pages: int | None = None,
     width: int = 580,
+    stat_header: str | None = None,
 ) -> io.BytesIO:
     """Render leaderboard rows to PNG. Each entry is (rank, name, stat[, highlight])."""
-    row_height = 50 * SCALE
+    row_height = 48 * SCALE
     pad_x = 20 * SCALE
-    header_h = 58 * SCALE
+    header_h = 52 * SCALE
+    col_header_h = 28 * SCALE
+    top_h = header_h + col_header_h
     pad_bottom = 12 * SCALE
-    rank_col_w = 44 * SCALE
+    accent_w = 4 * SCALE
+    accent_gap = 8 * SCALE
+    rank_col_w = 50 * SCALE
+    name_gap = 12 * SCALE
     stat_col_w = 110 * SCALE
     width_px = width * SCALE
-    name_max_w = width_px - pad_x * 2 - rank_col_w - stat_col_w - 16 * SCALE
+    rank_x_right = pad_x + accent_w + accent_gap + rank_col_w
+    name_x = rank_x_right + name_gap
+    name_max_w = max(40 * SCALE, width_px - pad_x - stat_col_w - name_x - 8 * SCALE)
 
-    height_px = header_h + len(entries) * row_height + pad_bottom
+    height_px = top_h + len(entries) * row_height + pad_bottom
 
     # Reuse cached background template (copy before mutating)
     img = _get_lb_template(width_px, height_px).copy()
@@ -305,9 +315,10 @@ def render_leaderboard_image(
 
     # Pre-load all fonts once per call (already cached by lru_cache)
     title_font = _load_lb_font(23 * SCALE, bold=True, for_text=title)
-    page_font  = _load_lb_font(18 * SCALE, for_text=title)
-    font       = _load_latin_font(21 * SCALE)
-    font_bold  = _load_latin_font(21 * SCALE, bold=True)
+    page_font = _load_lb_font(17 * SCALE, for_text=title)
+    col_header_font = _load_latin_font(13 * SCALE, bold=True)
+    font = _load_latin_font(20 * SCALE)
+    font_bold = _load_latin_font(20 * SCALE, bold=True)
 
     # Header
     page_text = (
@@ -327,28 +338,82 @@ def render_leaderboard_image(
             font=page_font,
         )
 
+    # Column headers + separator line (matches render_history_image)
+    col_header_y = header_h + 2 * SCALE
+    rank_hdr = "#"
+    rank_hdr_w = _lb_text_width(draw, rank_hdr, col_header_font)
+    draw.text(
+        (rank_x_right - rank_hdr_w, col_header_y),
+        rank_hdr,
+        fill=_LB_TEXT_MUTED,
+        font=col_header_font,
+    )
+    draw.text((name_x, col_header_y), "PLAYER", fill=_LB_TEXT_MUTED, font=col_header_font)
+    stat_hdr = (stat_header or "SCORE").upper()
+    stat_hdr_w = _lb_text_width(draw, stat_hdr, col_header_font)
+    draw.text(
+        (width_px - pad_x - stat_hdr_w, col_header_y),
+        stat_hdr,
+        fill=_LB_TEXT_MUTED,
+        font=col_header_font,
+    )
+
+    sep_y = top_h - 4 * SCALE
+    draw.line(
+        (pad_x, sep_y, width_px - pad_x, sep_y),
+        fill=_HIST_SEPARATOR,
+        width=max(1, SCALE // 2),
+    )
+
     # Rows
     for idx, entry in enumerate(entries):
         rank, name, stat = entry[0], entry[1], entry[2]
         highlight = entry[3] if len(entry) > 3 else False
-        y0 = header_h + idx * row_height
-        y1 = y0 + row_height - 4 * SCALE
+        y0 = top_h + idx * row_height + 2 * SCALE
+        y1 = y0 + row_height - 6 * SCALE
+        row_x0 = pad_x - 8 * SCALE
+        row_x1 = width_px - pad_x + 8 * SCALE
 
         if highlight:
             draw.rounded_rectangle(
-                (pad_x - 8 * SCALE, y0, width_px - pad_x + 8 * SCALE, y1),
+                (row_x0, y0, row_x1, y1),
                 radius=6 * SCALE,
                 fill=_LB_ROW_HIGHLIGHT,
             )
+        elif idx % 2 == 1:
+            draw.rounded_rectangle(
+                (row_x0, y0, row_x1, y1),
+                radius=6 * SCALE,
+                fill=_LB_ROW_ALT,
+            )
 
-        rank_color = _LB_RANK_COLORS.get(rank, _LB_TEXT_MUTED)
-        rank_font = font_bold if rank <= 3 else font
-        draw.text((pad_x, y0 + 10 * SCALE), f"{rank}.", fill=rank_color, font=rank_font)
+        # Left vertical accent bar for Top 3 (gold/silver/bronze) or highlighted user
+        accent_color = _LB_RANK_COLORS.get(rank)
+        if accent_color is None and highlight:
+            accent_color = _LB_HIGHLIGHT_ACCENT
+        if accent_color is not None:
+            draw.rounded_rectangle(
+                (pad_x, y0 + 4 * SCALE, pad_x + accent_w, y1 - 4 * SCALE),
+                radius=2 * SCALE,
+                fill=accent_color,
+            )
 
-        name_font = _load_lb_font(21 * SCALE, bold=highlight, for_text=name)
+        text_y = y0 + 9 * SCALE
+        if rank in _LB_RANK_COLORS:
+            rank_color = _LB_RANK_COLORS[rank]
+        elif highlight:
+            rank_color = _LB_TEXT
+        else:
+            rank_color = _LB_TEXT_MUTED
+        rank_font = font_bold if (rank <= 3 or highlight) else font
+        rank_text = f"{rank}."
+        rank_w = _lb_text_width(draw, rank_text, rank_font)
+        draw.text((rank_x_right - rank_w, text_y), rank_text, fill=rank_color, font=rank_font)
+
+        name_font = _load_lb_font(20 * SCALE, bold=highlight, for_text=name)
         display_name = _lb_truncate_text(draw, name, name_font, name_max_w)
         draw.text(
-            (pad_x + rank_col_w, y0 + 10 * SCALE),
+            (name_x, text_y),
             display_name,
             fill=_LB_TEXT,
             font=name_font,
@@ -356,7 +421,7 @@ def render_leaderboard_image(
 
         stat_w = _lb_text_width(draw, stat, font_bold)
         stat_x = width_px - pad_x - stat_w
-        draw.text((stat_x, y0 + 10 * SCALE), stat, fill=_LB_TEXT, font=font_bold)
+        draw.text((stat_x, text_y), stat, fill=_LB_TEXT, font=font_bold)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -376,6 +441,7 @@ async def render_leaderboard_image_async(
     page: int | None = None,
     total_pages: int | None = None,
     width: int = 580,
+    stat_header: str | None = None,
 ) -> io.BytesIO:
     """
     Async version of render_leaderboard_image.
@@ -394,6 +460,7 @@ async def render_leaderboard_image_async(
         page=page,
         total_pages=total_pages,
         width=width,
+        stat_header=stat_header,
     )
 
 
