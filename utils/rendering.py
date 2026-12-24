@@ -11,7 +11,9 @@ from PIL import Image, ImageDraw, ImageFont
 logger = logging.getLogger(__name__)
 
 _LB_BG = (49, 51, 56)
+_LB_ROW_ALT = (54, 56, 62)
 _LB_ROW_HIGHLIGHT = (59, 66, 114)
+_LB_HIGHLIGHT_ACCENT = (114, 137, 218)
 _LB_TEXT = (219, 222, 225)
 _LB_TEXT_MUTED = (148, 155, 164)
 _LB_RANK_COLORS = {1: (255, 215, 0), 2: (192, 192, 192), 3: (205, 127, 50)}
@@ -286,18 +288,26 @@ def render_leaderboard_image(
     page: int | None = None,
     total_pages: int | None = None,
     width: int = 580,
+    stat_header: str | None = None,
 ) -> io.BytesIO:
     """Render leaderboard rows to PNG. Each entry is (rank, name, stat[, highlight])."""
-    row_height = 50 * SCALE
+    row_height = 48 * SCALE
     pad_x = 20 * SCALE
-    header_h = 58 * SCALE
+    header_h = 52 * SCALE
+    col_header_h = 28 * SCALE
+    top_h = header_h + col_header_h
     pad_bottom = 12 * SCALE
-    rank_col_w = 44 * SCALE
+    accent_w = 4 * SCALE
+    accent_gap = 8 * SCALE
+    rank_col_w = 50 * SCALE
+    name_gap = 12 * SCALE
     stat_col_w = 110 * SCALE
     width_px = width * SCALE
-    name_max_w = width_px - pad_x * 2 - rank_col_w - stat_col_w - 16 * SCALE
+    rank_x_right = pad_x + accent_w + accent_gap + rank_col_w
+    name_x = rank_x_right + name_gap
+    name_max_w = max(40 * SCALE, width_px - pad_x - stat_col_w - name_x - 8 * SCALE)
 
-    height_px = header_h + len(entries) * row_height + pad_bottom
+    height_px = top_h + len(entries) * row_height + pad_bottom
 
     # Reuse cached background template (copy before mutating)
     img = _get_lb_template(width_px, height_px).copy()
@@ -305,9 +315,10 @@ def render_leaderboard_image(
 
     # Pre-load all fonts once per call (already cached by lru_cache)
     title_font = _load_lb_font(23 * SCALE, bold=True, for_text=title)
-    page_font  = _load_lb_font(18 * SCALE, for_text=title)
-    font       = _load_latin_font(21 * SCALE)
-    font_bold  = _load_latin_font(21 * SCALE, bold=True)
+    page_font = _load_lb_font(17 * SCALE, for_text=title)
+    col_header_font = _load_latin_font(13 * SCALE, bold=True)
+    font = _load_latin_font(20 * SCALE)
+    font_bold = _load_latin_font(20 * SCALE, bold=True)
 
     # Header
     page_text = (
@@ -327,28 +338,82 @@ def render_leaderboard_image(
             font=page_font,
         )
 
+    # Column headers + separator line (matches render_history_image)
+    col_header_y = header_h + 2 * SCALE
+    rank_hdr = "#"
+    rank_hdr_w = _lb_text_width(draw, rank_hdr, col_header_font)
+    draw.text(
+        (rank_x_right - rank_hdr_w, col_header_y),
+        rank_hdr,
+        fill=_LB_TEXT_MUTED,
+        font=col_header_font,
+    )
+    draw.text((name_x, col_header_y), "PLAYER", fill=_LB_TEXT_MUTED, font=col_header_font)
+    stat_hdr = (stat_header or "SCORE").upper()
+    stat_hdr_w = _lb_text_width(draw, stat_hdr, col_header_font)
+    draw.text(
+        (width_px - pad_x - stat_hdr_w, col_header_y),
+        stat_hdr,
+        fill=_LB_TEXT_MUTED,
+        font=col_header_font,
+    )
+
+    sep_y = top_h - 4 * SCALE
+    draw.line(
+        (pad_x, sep_y, width_px - pad_x, sep_y),
+        fill=_HIST_SEPARATOR,
+        width=max(1, SCALE // 2),
+    )
+
     # Rows
     for idx, entry in enumerate(entries):
         rank, name, stat = entry[0], entry[1], entry[2]
         highlight = entry[3] if len(entry) > 3 else False
-        y0 = header_h + idx * row_height
-        y1 = y0 + row_height - 4 * SCALE
+        y0 = top_h + idx * row_height + 2 * SCALE
+        y1 = y0 + row_height - 6 * SCALE
+        row_x0 = pad_x - 8 * SCALE
+        row_x1 = width_px - pad_x + 8 * SCALE
 
         if highlight:
             draw.rounded_rectangle(
-                (pad_x - 8 * SCALE, y0, width_px - pad_x + 8 * SCALE, y1),
+                (row_x0, y0, row_x1, y1),
                 radius=6 * SCALE,
                 fill=_LB_ROW_HIGHLIGHT,
             )
+        elif idx % 2 == 1:
+            draw.rounded_rectangle(
+                (row_x0, y0, row_x1, y1),
+                radius=6 * SCALE,
+                fill=_LB_ROW_ALT,
+            )
 
-        rank_color = _LB_RANK_COLORS.get(rank, _LB_TEXT_MUTED)
-        rank_font = font_bold if rank <= 3 else font
-        draw.text((pad_x, y0 + 10 * SCALE), f"{rank}.", fill=rank_color, font=rank_font)
+        # Left vertical accent bar for Top 3 (gold/silver/bronze) or highlighted user
+        accent_color = _LB_RANK_COLORS.get(rank)
+        if accent_color is None and highlight:
+            accent_color = _LB_HIGHLIGHT_ACCENT
+        if accent_color is not None:
+            draw.rounded_rectangle(
+                (pad_x, y0 + 4 * SCALE, pad_x + accent_w, y1 - 4 * SCALE),
+                radius=2 * SCALE,
+                fill=accent_color,
+            )
 
-        name_font = _load_lb_font(21 * SCALE, bold=highlight, for_text=name)
+        text_y = y0 + 9 * SCALE
+        if rank in _LB_RANK_COLORS:
+            rank_color = _LB_RANK_COLORS[rank]
+        elif highlight:
+            rank_color = _LB_TEXT
+        else:
+            rank_color = _LB_TEXT_MUTED
+        rank_font = font_bold if (rank <= 3 or highlight) else font
+        rank_text = f"{rank}."
+        rank_w = _lb_text_width(draw, rank_text, rank_font)
+        draw.text((rank_x_right - rank_w, text_y), rank_text, fill=rank_color, font=rank_font)
+
+        name_font = _load_lb_font(20 * SCALE, bold=highlight, for_text=name)
         display_name = _lb_truncate_text(draw, name, name_font, name_max_w)
         draw.text(
-            (pad_x + rank_col_w, y0 + 10 * SCALE),
+            (name_x, text_y),
             display_name,
             fill=_LB_TEXT,
             font=name_font,
@@ -356,7 +421,7 @@ def render_leaderboard_image(
 
         stat_w = _lb_text_width(draw, stat, font_bold)
         stat_x = width_px - pad_x - stat_w
-        draw.text((stat_x, y0 + 10 * SCALE), stat, fill=_LB_TEXT, font=font_bold)
+        draw.text((stat_x, text_y), stat, fill=_LB_TEXT, font=font_bold)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -376,6 +441,7 @@ async def render_leaderboard_image_async(
     page: int | None = None,
     total_pages: int | None = None,
     width: int = 580,
+    stat_header: str | None = None,
 ) -> io.BytesIO:
     """
     Async version of render_leaderboard_image.
@@ -394,6 +460,7 @@ async def render_leaderboard_image_async(
         page=page,
         total_pages=total_pages,
         width=width,
+        stat_header=stat_header,
     )
 
 
@@ -700,6 +767,8 @@ _GRAPH_GRID = _HIST_SEPARATOR
 _GRAPH_BOX_BG = _LB_ROW_HIGHLIGHT
 _GRAPH_REST_GAP_FILL = (79, 142, 247, 40)  # translucent blue band fill (rest period)
 _GRAPH_REST_GAP_BORDER = (79, 142, 247, 160)  # dashed blue band border (rest period)
+_GRAPH_COMPARE_PEAK_FADED = (87, 242, 135, 115)  # translucent green (prev month peak)
+_GRAPH_COMPARE_BOTTOM_FADED = (237, 66, 69, 115)  # translucent red (prev month bottom)
 
 # (x_fraction_start, x_fraction_end) - one entry per multi-day inactivity
 # span on the same 0..1 calendar axis as GraphCalendarPoint/GraphAxisTick.
@@ -1031,6 +1100,128 @@ def _draw_smooth_dashed_line(
             _draw_round_segment(draw, curve[j], curve[j + 1], color, width)
 
 
+def _box_intersects(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> bool:
+    """Return True if two axis-aligned boxes (x0, y0, x1, y1) overlap."""
+    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+
+def _place_marker_label(
+    x: float,
+    y: float,
+    text_w: int,
+    text_h: int,
+    *,
+    prefer_above: bool,
+    chart_x0: float,
+    chart_x1: float,
+    chart_top: float,
+    chart_bottom: float,
+    pad_x: float,
+    gap_y: float,
+    curve_points: list[tuple[float, float]] | None = None,
+    avoid_boxes: list[tuple[float, float, float, float]] | None = None,
+    margin: float = 0.0,
+) -> tuple[float, float]:
+    """Compute (label_x, label_y) for a peak/bottom marker so the text
+    stays inside the chart bounds and avoids sitting on top of any plotted
+    curve or previously placed label.
+
+    Candidates are evaluated in preference order (preferred side first,
+    then opposite side, then horizontal shifts and slightly wider offsets).
+    The first candidate with zero collisions is chosen; otherwise the
+    candidate with the lowest collision score wins.
+    """
+    min_x = chart_x0 + pad_x
+    max_x = max(min_x, chart_x1 - pad_x - text_w)
+    max_y = max(chart_top, chart_bottom - text_h)
+
+    def _clamp_x(val: float) -> float:
+        return max(min_x, min(val, max_x))
+
+    cx = _clamp_x(x - text_w / 2)
+    right_x = _clamp_x(x + gap_y)
+    left_x = _clamp_x(x - gap_y - text_w)
+    far_right_x = _clamp_x(x + gap_y * 2)
+    far_left_x = _clamp_x(x - gap_y * 2 - text_w)
+
+    above_y = y - gap_y - text_h
+    below_y = y + gap_y
+    far_above_y = y - gap_y * 2 - text_h
+    far_below_y = y + gap_y * 2
+    mid_y = y - text_h / 2
+
+    if prefer_above:
+        raw_candidates = [
+            (cx, above_y),
+            (cx, below_y),
+            (right_x, above_y),
+            (left_x, above_y),
+            (right_x, mid_y),
+            (left_x, mid_y),
+            (right_x, below_y),
+            (left_x, below_y),
+            (far_right_x, mid_y),
+            (far_left_x, mid_y),
+            (cx, far_above_y),
+            (cx, far_below_y),
+        ]
+    else:
+        raw_candidates = [
+            (cx, below_y),
+            (cx, above_y),
+            (right_x, below_y),
+            (left_x, below_y),
+            (right_x, mid_y),
+            (left_x, mid_y),
+            (right_x, above_y),
+            (left_x, above_y),
+            (far_right_x, mid_y),
+            (far_left_x, mid_y),
+            (cx, far_below_y),
+            (cx, far_above_y),
+        ]
+
+    curves = curve_points or []
+    occupied = avoid_boxes or []
+
+    best_pos = (cx, max(chart_top, min(above_y if prefer_above else below_y, max_y)))
+    best_score: tuple[int, int, int] | None = None
+
+    for idx, (cand_x, cand_y) in enumerate(raw_candidates):
+        # Reject candidates that overflow vertically outside the chart body.
+        in_bounds = (cand_y >= chart_top - pad_x) and (cand_y + text_h <= chart_bottom)
+        oob_penalty = 0 if in_bounds else 1000
+
+        clamped_y = max(chart_top, min(cand_y, max_y))
+        bx0 = cand_x - margin
+        by0 = clamped_y - margin
+        bx1 = cand_x + text_w + margin
+        by1 = clamped_y + text_h + margin
+        box = (bx0, by0, bx1, by1)
+
+        curve_hits = 0
+        for px, py in curves:
+            if bx0 <= px <= bx1 and by0 <= py <= by1:
+                curve_hits += 1
+
+        label_hits = 0
+        for other in occupied:
+            if _box_intersects(box, other):
+                label_hits += 1
+
+        score = (oob_penalty + label_hits * 100 + curve_hits, oob_penalty, idx)
+        if score[0] == 0:
+            return cand_x, clamped_y
+        if best_score is None or score < best_score:
+            best_score = score
+            best_pos = (cand_x, clamped_y)
+
+    return best_pos
+
+
 def render_elo_graph_image(
     series: list[GraphCalendarPoint],
     *,
@@ -1124,7 +1315,7 @@ def render_elo_graph_image(
     season_h = 20 * GSCALE if season_month_text else 0
     stat_box_h = 64 * GSCALE
     stat_gap = 10 * GSCALE
-    chart_top_pad = 8 * GSCALE
+    chart_top_pad = 14 * GSCALE
     chart_h = 220 * GSCALE
     x_label_h = 40 * GSCALE
     pad_bottom = 14 * GSCALE
@@ -1363,14 +1554,20 @@ def render_elo_graph_image(
     def _ss_pts(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
         return [(x * LINE_SS, y * LINE_SS) for x, y in pts]
 
-    # ── "vs last month" dashed comparison line, drawn BEHIND the main
-    # line so the current month's trend stays visually on top ─────────
+    # Collect sampled curve points in canvas coordinates so peak/bottom
+    # marker labels can avoid sitting on top of either plotted line.
+    all_curve_points: list[tuple[float, float]] = []
+
+    # "vs last month" dashed comparison line, drawn BEHIND the main
+    # line so the current month's trend stays visually on top
     if compare_series:
         compare_xs = _xs_for(len(compare_series))
         compare_ys = [_y_for(elo) for _, elo in compare_series]
+        compare_pts = list(zip(compare_xs, compare_ys))
+        all_curve_points.extend(_sample_monotone_curve(compare_pts, samples_per_segment=10))
         _draw_smooth_dashed_line(
             line_draw,
-            _ss_pts(list(zip(compare_xs, compare_ys))),
+            _ss_pts(compare_pts),
             color=_GRAPH_COMPARE,
             width=max(2, 2 * GSCALE) * LINE_SS,
         )
@@ -1378,6 +1575,8 @@ def render_elo_graph_image(
     if series:
         xs = [_x_for(frac) for frac, _ in series]
         ys = [_y_for(elo) for _, elo in series]
+        main_pts = list(zip(xs, ys))
+        all_curve_points.extend(_sample_monotone_curve(main_pts, samples_per_segment=10))
 
         # ClashPerk-style smooth curve instead of sharp straight
         # segments - no per-day dots, since a dot every single calendar
@@ -1389,7 +1588,7 @@ def render_elo_graph_image(
         # peak/valley instead of on an unrelated data vertex.
         _draw_smooth_line(
             line_draw,
-            _ss_pts(list(zip(xs, ys))),
+            _ss_pts(main_pts),
             color_rising=_HIST_WIN,
             color_falling=_HIST_LOSS,
             width=max(3, 3 * GSCALE) * LINE_SS,
@@ -1404,70 +1603,118 @@ def render_elo_graph_image(
     line_layer = line_layer.resize((width_px, height_px), Image.LANCZOS)
     img.paste(line_layer, (0, 0), line_layer)
 
-    if compare_series:
-        compare_peak_val = max(elo for _, elo in compare_series)
-        compare_bottom_val = min(elo for _, elo in compare_series)
+    # Track marker dots and placed label boxes so peak/bottom labels never
+    # collide with each other or with any marker dot. Main-series labels are
+    # laid out first so they get first choice of clean space.
+    avoid_boxes: list[tuple[float, float, float, float]] = []
+    label_margin = 6 * GSCALE
 
-        if compare_peak_val > compare_bottom_val:
-            compare_peak_idx = [i for i, (_, elo) in enumerate(compare_series) if elo == compare_peak_val][-1]
-            compare_bottom_idx = [i for i, (_, elo) in enumerate(compare_series) if elo == compare_bottom_val][-1]
-
-            compare_xs = _xs_for(len(compare_series))
-            compare_ys = [_y_for(elo) for _, elo in compare_series]
-
-            c_peak_x = compare_xs[compare_peak_idx]
-            c_peak_y = compare_ys[compare_peak_idx]
-            c_bottom_x = compare_xs[compare_bottom_idx]
-            c_bottom_y = compare_ys[compare_bottom_idx]
-
-            r = 3 * GSCALE
-            marker_font = _load_latin_font(10 * GSCALE, bold=True)
-            
-            _FADED_WIN = (87, 242, 135, 70)
-            _FADED_LOSS = (237, 66, 69, 70)
-            
-            # Draw peak (faded green)
-            draw.ellipse((c_peak_x - r, c_peak_y - r, c_peak_x + r, c_peak_y + r), fill=_FADED_WIN)
-            c_peak_text = str(compare_peak_val)
-            c_peak_w = _lb_text_width(draw, c_peak_text, marker_font)
-            draw.text((c_peak_x - c_peak_w // 2, c_peak_y - 18 * GSCALE), c_peak_text, fill=_FADED_WIN, font=marker_font)
-
-            # Draw bottom (faded red)
-            draw.ellipse((c_bottom_x - r, c_bottom_y - r, c_bottom_x + r, c_bottom_y + r), fill=_FADED_LOSS)
-            c_bottom_text = str(compare_bottom_val)
-            c_bottom_w = _lb_text_width(draw, c_bottom_text, marker_font)
-            draw.text((c_bottom_x - c_bottom_w // 2, c_bottom_y + 6 * GSCALE), c_bottom_text, fill=_FADED_LOSS, font=marker_font)
-
+    main_markers: list[tuple[float, float, str, bool, tuple[int, int, int]]] = []
     if series:
-        # Draw Peak and Bottom markers (green for peak, red for bottom)
         peak_val = max(elo for _, elo in series)
         bottom_val = min(elo for _, elo in series)
-
         if peak_val > bottom_val:
             peak_frac = [f for f, elo in series if elo == peak_val][-1]
             bottom_frac = [f for f, elo in series if elo == bottom_val][-1]
+            r_main = 4 * GSCALE
+            peak_x, peak_y = _x_for(peak_frac), _y_for(peak_val)
+            bottom_x, bottom_y = _x_for(bottom_frac), _y_for(bottom_val)
+            avoid_boxes.append((peak_x - r_main, peak_y - r_main, peak_x + r_main, peak_y + r_main))
+            avoid_boxes.append((bottom_x - r_main, bottom_y - r_main, bottom_x + r_main, bottom_y + r_main))
+            main_markers.append((peak_x, peak_y, str(peak_val), True, _HIST_WIN))
+            main_markers.append((bottom_x, bottom_y, str(bottom_val), False, _HIST_LOSS))
 
-            peak_x = _x_for(peak_frac)
-            peak_y = _y_for(peak_val)
-            bottom_x = _x_for(bottom_frac)
-            bottom_y = _y_for(bottom_val)
+    compare_markers: list[tuple[float, float, str, bool, tuple[int, int, int, int]]] = []
+    if compare_series:
+        compare_peak_val = max(elo for _, elo in compare_series)
+        compare_bottom_val = min(elo for _, elo in compare_series)
+        if compare_peak_val > compare_bottom_val:
+            compare_peak_idx = [i for i, (_, elo) in enumerate(compare_series) if elo == compare_peak_val][-1]
+            compare_bottom_idx = [i for i, (_, elo) in enumerate(compare_series) if elo == compare_bottom_val][-1]
+            compare_xs = _xs_for(len(compare_series))
+            compare_ys = [_y_for(elo) for _, elo in compare_series]
+            r_cmp = 3 * GSCALE
+            c_peak_x, c_peak_y = compare_xs[compare_peak_idx], compare_ys[compare_peak_idx]
+            c_bottom_x, c_bottom_y = compare_xs[compare_bottom_idx], compare_ys[compare_bottom_idx]
+            avoid_boxes.append((c_peak_x - r_cmp, c_peak_y - r_cmp, c_peak_x + r_cmp, c_peak_y + r_cmp))
+            avoid_boxes.append((c_bottom_x - r_cmp, c_bottom_y - r_cmp, c_bottom_x + r_cmp, c_bottom_y + r_cmp))
+            compare_markers.append((c_peak_x, c_peak_y, str(compare_peak_val), True, _GRAPH_COMPARE_PEAK_FADED))
+            compare_markers.append((c_bottom_x, c_bottom_y, str(compare_bottom_val), False, _GRAPH_COMPARE_BOTTOM_FADED))
 
-            r = 4 * GSCALE
-            marker_font = _load_latin_font(12 * GSCALE, bold=True)
-            
-            # Draw peak (green)
-            draw.ellipse((peak_x - r, peak_y - r, peak_x + r, peak_y + r), fill=_HIST_WIN)
-            peak_text = str(peak_val)
-            peak_w = _lb_text_width(draw, peak_text, marker_font)
-            # Offset the text slightly above the marker
-            draw.text((peak_x - peak_w // 2, peak_y - 20 * GSCALE), peak_text, fill=_HIST_WIN, font=marker_font)
+    # Reserve main-series label positions first (highest visual priority).
+    main_marker_font = _load_latin_font(12 * GSCALE, bold=True)
+    main_label_placements: list[tuple[float, float, str, tuple[int, int, int], tuple[int, int, int, int]]] = []
+    for mx, my, mtext, prefer_above, mcolor in main_markers:
+        bbox = draw.textbbox((0, 0), mtext, font=main_marker_font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        lx, ly = _place_marker_label(
+            mx,
+            my,
+            tw,
+            th,
+            prefer_above=prefer_above,
+            chart_x0=chart_x0,
+            chart_x1=chart_x1,
+            chart_top=chart_top,
+            chart_bottom=chart_bottom,
+            pad_x=4 * GSCALE,
+            gap_y=4 * GSCALE + 4 * GSCALE,
+            curve_points=all_curve_points,
+            avoid_boxes=avoid_boxes,
+            margin=label_margin,
+        )
+        avoid_boxes.append((lx - label_margin, ly - label_margin, lx + tw + label_margin, ly + th + label_margin))
+        main_label_placements.append((lx, ly, mtext, mcolor, bbox))
 
-            # Draw bottom (red)
-            draw.ellipse((bottom_x - r, bottom_y - r, bottom_x + r, bottom_y + r), fill=_HIST_LOSS)
-            bottom_text = str(bottom_val)
-            bottom_w = _lb_text_width(draw, bottom_text, marker_font)
-            # Offset the text slightly below the marker
-            draw.text((bottom_x - bottom_w // 2, bottom_y + 8 * GSCALE), bottom_text, fill=_HIST_LOSS, font=marker_font)
+    # Draw faded previous-month markers on an RGBA overlay layer so
+    # alpha transparency blends onto the opaque RGB canvas, underneath
+    # the main-series markers.
+    if compare_markers:
+        compare_layer = Image.new("RGBA", (width_px, height_px), (0, 0, 0, 0))
+        compare_draw = ImageDraw.Draw(compare_layer)
+        r_cmp = 3 * GSCALE
+        cmp_marker_font = _load_latin_font(10 * GSCALE, bold=True)
+        for mx, my, mtext, prefer_above, mcolor in compare_markers:
+            compare_draw.ellipse((mx - r_cmp, my - r_cmp, mx + r_cmp, my + r_cmp), fill=mcolor)
+            bbox = compare_draw.textbbox((0, 0), mtext, font=cmp_marker_font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            lx, ly = _place_marker_label(
+                mx,
+                my,
+                tw,
+                th,
+                prefer_above=prefer_above,
+                chart_x0=chart_x0,
+                chart_x1=chart_x1,
+                chart_top=chart_top,
+                chart_bottom=chart_bottom,
+                pad_x=4 * GSCALE,
+                gap_y=r_cmp + 3 * GSCALE,
+                curve_points=all_curve_points,
+                avoid_boxes=avoid_boxes,
+                margin=label_margin,
+            )
+            avoid_boxes.append((lx - label_margin, ly - label_margin, lx + tw + label_margin, ly + th + label_margin))
+            compare_draw.text((lx - bbox[0], ly - bbox[1]), mtext, fill=mcolor, font=cmp_marker_font)
+        img.paste(compare_layer, (0, 0), compare_layer)
+
+    # Draw main-series peak/bottom dots and labels on top.
+    if main_markers:
+        r_main = 4 * GSCALE
+        outline_w = max(1, GSCALE // 2)
+        for mx, my, _mtext, _prefer_above, mcolor in main_markers:
+            draw.ellipse(
+                (mx - r_main, my - r_main, mx + r_main, my + r_main),
+                fill=mcolor,
+                outline=_LB_BG,
+                width=outline_w,
+            )
+        for lx, ly, mtext, mcolor, bbox in main_label_placements:
+            draw.text((lx - bbox[0], ly - bbox[1]), mtext, fill=mcolor, font=main_marker_font)
+
+    if series:
 
         # x-axis day labels come from axis_ticks (pre-generated for every
         # calendar day of the month, whether or not it has a match yet -

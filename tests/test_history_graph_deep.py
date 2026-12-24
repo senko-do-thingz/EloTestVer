@@ -1022,3 +1022,20 @@ class TestGraphModeState:
             assert view.page == 0
 
         run(_body())
+
+
+class TestYearTextDerivation:
+    def test_uses_latest_match_year_instead_of_wall_clock(self):
+        from cogs.history import _year_text_for_rows
+
+        rows = [
+            _row(1, 2, 0, 500, 520, _ts_for_day(date(2024, 12, 28))),
+            _row(2, 2, 1, 520, 535, _ts_for_day(date(2025, 1, 3))),
+        ]
+        assert _year_text_for_rows(rows) == "Year: 2025"
+
+    def test_empty_rows_falls_back_to_current_utc_year(self):
+        from cogs.history import _year_text_for_rows
+
+        expected = f"Year: {datetime.now(timezone.utc).year}"
+        assert _year_text_for_rows([]) == expected

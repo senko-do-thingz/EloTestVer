@@ -48,6 +48,26 @@ PER_PAGE = 10
 # cache-served page is visually indistinguishable from a freshly rendered one.
 LB_TITLE_PREFIX = "Leaderboard - "
 
+CATEGORY_TITLES: dict[str, str] = {
+    "elo": "Elo",
+    "wins": "Wins",
+    "losses": "Losses",
+    "win_rate": "Win Rate",
+    "games_played_this_month": "Monthly Games Played",
+    "daily_streak": "Daily Streak",
+    "win_streak": "Win Streak",
+}
+
+CATEGORY_STAT_HEADERS: dict[str, str] = {
+    "elo": "ELO",
+    "wins": "WINS",
+    "losses": "LOSSES",
+    "win_rate": "WIN RATE",
+    "games_played_this_month": "GAMES",
+    "daily_streak": "STREAK",
+    "win_streak": "STREAK",
+}
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -191,6 +211,7 @@ async def _rebuild_guild(bot: "discord.ext.commands.Bot", guild_id: int) -> None
                         title=f"{LB_TITLE_PREFIX}{title}",
                         page=page + 1,
                         total_pages=total_pages,
+                        stat_header=CATEGORY_STAT_HEADERS.get(category),
                     )
                     if not _still_valid():
                         logger.debug(
@@ -251,7 +272,7 @@ def _fetch_entries(guild_id: int, category: str) -> list[tuple[str, str]]:
                 if won + lost >= 10
             ]
             eligible.sort(key=lambda x: x[1], reverse=True)
-            return [(name, f"{wr:.2f}") for name, wr in eligible]
+            return [(name, f"{wr:.2f}%") for name, wr in eligible]
 
         elif category == "games_played_this_month":
             cursor.execute(
@@ -268,10 +289,4 @@ def _fetch_entries(guild_id: int, category: str) -> list[tuple[str, str]]:
 
 
 def _category_title(category: str) -> str:
-    return {
-        "elo": "Top Elo",
-        "wins": "Top Wins",
-        "losses": "Top Losses",
-        "win_rate": "Top Win Rate",
-        "games_played_this_month": "Top Monthly Games Played",
-    }.get(category, category)
+    return CATEGORY_TITLES.get(category, category)

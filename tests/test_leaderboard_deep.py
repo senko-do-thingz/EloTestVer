@@ -90,13 +90,16 @@ def render_spy(monkeypatch):
     bytes, so cache-hit-vs-miss and entry contents can be asserted."""
     calls = []
 
-    def _fake_render(entries, *, title, page=None, total_pages=None, width=580):
+    def _fake_render(
+        entries, *, title, page=None, total_pages=None, width=580, stat_header=None
+    ):
         calls.append(
             {
                 "entries": entries,
                 "title": title,
                 "page": page,
                 "total_pages": total_pages,
+                "stat_header": stat_header,
             }
         )
         return io.BytesIO(f"FRESH-RENDER-{len(calls)}".encode())
@@ -411,7 +414,8 @@ class TestWinRateCategory:
 
             entries = render_spy[-1]["entries"]
             assert [e[1] for e in entries] == ["Carl", "Dan"]
-            assert entries[0][2] == "90.00"
+            assert entries[0][2] == "90.00%"
+            assert render_spy[-1]["stat_header"] == "WIN RATE"
 
         run(_body())
 
@@ -772,5 +776,38 @@ class TestDevModeNote:
             note = layout_capture["note"]
             assert note.startswith("Play at least one set to be ranked\n")
             assert note.endswith("Dev Mode - Leaderboards from Server 140")
+
+        run(_body())
+
+
+class TestCacheAndUiConsistency:
+    def test_cached_and_live_titles_match_for_all_cached_categories(self, render_spy):
+        async def _body():
+            ctx = FakeCtx(guild_id=150, author_id=999)
+            with elo_db.db_connection(150) as (conn, cursor):
+                _add_player(cursor, 1, "Alice", elo=600, won=10, lost=2, games_month=5)
+                conn.commit()
+
+            for cat in lb_cache.CATEGORIES:
+                view = LeaderboardView(ctx, category=cat)
+                await view.update_leaderboard(ctx)
+                expected_title = f"{lb_cache.LB_TITLE_PREFIX}{lb_cache._category_title(cat)}"
+                assert render_spy[-1]["title"] == expected_title
+                assert render_spy[-1]["stat_header"] == lb_cache.CATEGORY_STAT_HEADERS[cat]
+
+        run(_body())
+
+    def test_dropdown_syncs_default_option_to_active_category(self):
+        async def _body():
+            ctx = FakeCtx(guild_id=151, author_id=999)
+            view = LeaderboardView(ctx, category="win_rate")
+            view._sync_dropdown_selection()
+            defaults = [opt.value for opt in view.dropdown.options if opt.default]
+            assert defaults == ["win_rate"]
+
+            view.category = "daily_streak"
+            view._sync_dropdown_selection()
+            defaults = [opt.value for opt in view.dropdown.options if opt.default]
+            assert defaults == ["daily_streak"]
 
         run(_body())

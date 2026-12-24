@@ -142,6 +142,19 @@ def _footer_text(last_updated: datetime) -> str:
     return f"Last updated: <t:{int(last_updated.timestamp())}:R>"
 
 
+def _year_text_for_rows(rows: list) -> str:
+    """Derive the 'Year: YYYY' header from the recorded matches' latest
+    timestamp (UTC) instead of the current wall-clock year, so viewing a
+    previous year's season shows the year those matches were actually
+    played."""
+    if rows:
+        latest_ts = max(r.played_at for r in rows)
+        year = datetime.fromtimestamp(latest_ts, tz=timezone.utc).year
+    else:
+        year = datetime.now(timezone.utc).year
+    return f"Year: {year}"
+
+
 class HistoryPreviousPageButton(discord.ui.Button):
     def __init__(self, custom_view: "HistoryView"):
         super().__init__(style=discord.ButtonStyle.secondary, label="Prev", disabled=True)
@@ -453,7 +466,7 @@ class HistoryView(discord.ui.LayoutView):
             highest_streak=highest_streak,
             avatar_bytes=avatar_bytes,
             season_month_text=f"Season: {self.season}, Month: {self.month}",
-            year_text=f"Year: {datetime.now(timezone.utc).year}",
+            year_text=_year_text_for_rows(full_month_rows),
             streak_labels=page_streak_labels,
         )
         filename = "history.png"
@@ -615,7 +628,7 @@ class HistoryView(discord.ui.LayoutView):
             title=f"{truncate_cjk_name(player_name)}'s Elo Graph",
             avatar_bytes=avatar_bytes,
             season_month_text=f"Season: {self.season}, Month: {self.month}",
-            year_text=f"Year: {datetime.now(timezone.utc).year}",
+            year_text=_year_text_for_rows(rows_chronological),
             avg_win=averages.avg_win,
             avg_loss=averages.avg_loss,
             avg_gain=averages.avg_gain,
