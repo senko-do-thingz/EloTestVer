@@ -141,6 +141,14 @@ def _run_migrations(conn: sqlite3.Connection, cursor: sqlite3.Cursor) -> None:
         )
         """
     )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS server_decay_log_channels (
+            guild_id INTEGER PRIMARY KEY,
+            channel_id INTEGER NOT NULL
+        )
+        """
+    )
     conn.commit()
 
 
@@ -1455,6 +1463,111 @@ def clear_local_announce_channels(guild_id: int) -> int:
         deleted = cursor.rowcount
         conn.commit()
         return deleted
+
+
+# ---------------------------------------------------------------------------
+# Per-server monthly decay log channel (-decay_setup)
+# ---------------------------------------------------------------------------
+
+def _read_physical_db_decay_log_channel_id(guild_id: int) -> int | None:
+    """Read settings.decay_log_channel_id directly from the physical guild's
+    own SQLite file (without canonical primary redirection). This preserves
+    decay channels configured on a standalone or pre-link secondary server."""
+    gid = int(guild_id)
+    db_path = os.path.join(_elo_db.DB_FOLDER, f"{gid}.db")
+    if not os.path.isfile(db_path):
+        return None
+    conn = sqlite3.connect(db_path)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT decay_log_channel_id FROM settings WHERE guild_id=?",
+            (gid,),
+        )
+        row = cursor.fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _clear_physical_db_decay_log_channel_id(guild_id: int) -> None:
+    """Clear settings.decay_log_channel_id in the physical guild's own DB
+    file if it exists, so a cleared channel is not resurrected by fallback."""
+    gid = int(guild_id)
+    db_path = os.path.join(_elo_db.DB_FOLDER, f"{gid}.db")
+    if not os.path.isfile(db_path):
+        return
+    conn = sqlite3.connect(db_path)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE settings SET decay_log_channel_id = NULL WHERE guild_id=?",
+            (gid,),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+
+
+def get_local_decay_log_channel_id(guild_id: int) -> int | None:
+    """Return the monthly decay log channel configured for this physical
+    guild, falling back to its legacy per-guild Elo DB setting if present."""
+    gid = int(guild_id)
+    with server_control_connection() as (_conn, cursor):
+        cursor.execute(
+            "SELECT channel_id FROM server_decay_log_channels WHERE guild_id=?",
+            (gid,),
+        )
+        row = cursor.fetchone()
+    if row is not None and row[0] is not None:
+        return int(row[0])
+    return _read_physical_db_decay_log_channel_id(gid)
+
+
+def set_local_decay_log_channel_id(guild_id: int, channel_id: int | None) -> None:
+    """Set or clear the monthly decay log channel for this physical guild."""
+    gid = int(guild_id)
+    with server_control_connection() as (conn, cursor):
+        if channel_id is None:
+            cursor.execute(
+                "DELETE FROM server_decay_log_channels WHERE guild_id=?",
+                (gid,),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO server_decay_log_channels (guild_id, channel_id)
+                VALUES (?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id
+                """,
+                (gid, int(channel_id)),
+            )
+        conn.commit()
+
+    if channel_id is None:
+        _clear_physical_db_decay_log_channel_id(gid)
+    elif gid == resolve_canonical_guild_id(gid):
+        _elo_db.set_decay_log_channel_id(gid, int(channel_id))
+
+
+def get_group_decay_log_channel_ids(guild_id: int) -> list[int]:
+    """Return all configured decay log channel IDs across active servers in
+    the guild's group (primary first, then linked secondaries), deduplicated."""
+    seen: set[int] = set()
+    channel_ids: list[int] = []
+    for gid in get_group_guild_ids(guild_id):
+        state = get_server_state(gid)
+        if gid != PRIVATE_GUILD_ID and state is not None and not state["is_active"]:
+            continue
+        cid = get_local_decay_log_channel_id(gid)
+        if cid is not None and cid not in seen:
+            seen.add(cid)
+            channel_ids.append(cid)
+    return channel_ids
 
 
 # ---------------------------------------------------------------------------

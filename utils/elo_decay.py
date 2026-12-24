@@ -8,6 +8,7 @@ identical decay math and produce identically formatted change logs.
 from __future__ import annotations
 
 import datetime as dt
+import io
 import math
 import os
 
@@ -61,26 +62,32 @@ def next_scheduled_decay_run(now: dt.datetime | None = None) -> dt.datetime:
 
 
 async def post_decay_log(bot: commands.Bot, guild_id: int, embed: discord.Embed) -> None:
-    """Post a decay change-log embed to the channel configured via
-    -decay_setup for this guild, if any. Shared by both the manual -decay
-    command (cogs/admin_elo/decay.py) and the automatic monthly task
-    (cogs/admin_elo/decay_auto.py) so both paths honor the same
-    per-guild setting instead of only the automatic task doing so."""
-    channel_id = get_decay_log_channel_id(guild_id)
-    if channel_id is None:
-        return
+    """Post a decay change-log embed to every configured -decay_setup
+    channel across active servers in this guild's group (primary and linked
+    secondaries). Shared by both the manual -decay command and the automatic
+    monthly task."""
+    from db.server_control_db import get_group_decay_log_channel_ids
 
-    channel = bot.get_channel(channel_id)
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(channel_id)
-        except Exception:
+    channel_ids = get_group_decay_log_channel_ids(guild_id)
+    if not channel_ids:
+        fallback_cid = get_decay_log_channel_id(guild_id)
+        if fallback_cid is not None:
+            channel_ids = [fallback_cid]
+        else:
             return
 
-    try:
-        await channel.send(embed=embed)
-    except Exception:
-        pass
+    for channel_id in channel_ids:
+        channel = bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(channel_id)
+            except Exception:
+                continue
+
+        try:
+            await channel.send(embed=embed)
+        except Exception:
+            pass
 
 
 def season_end_notice(season: int, *, auto_clear_registrations: bool = False) -> str:
@@ -508,8 +515,22 @@ async def purge_old_match_history(
             ),
         )
         buf = workbook_to_file_bytes(workbook)
-        channel_id = get_decay_log_channel_id(guild_id)
-        if channel_id is not None:
+        raw_bytes = buf.getvalue()
+        from db.server_control_db import get_group_decay_log_channel_ids
+
+        channel_ids = get_group_decay_log_channel_ids(guild_id)
+        if not channel_ids:
+            fallback_cid = get_decay_log_channel_id(guild_id)
+            if fallback_cid is not None:
+                channel_ids = [fallback_cid]
+
+        filename = f"S{target_season}M{target_month}_archive.xlsx"
+        content = (
+            f"Archiving Season {target_season}, Month "
+            f"{target_month} history before deletion "
+            f"({len(rows)} row(s))."
+        )
+        for channel_id in channel_ids:
             channel = bot.get_channel(channel_id)
             if channel is None:
                 try:
@@ -517,15 +538,13 @@ async def purge_old_match_history(
                 except Exception:
                     channel = None
             if channel is not None:
-                filename = f"S{target_season}M{target_month}_archive.xlsx"
-                await channel.send(
-                    content=(
-                        f"Archiving Season {target_season}, Month "
-                        f"{target_month} history before deletion "
-                        f"({len(rows)} row(s))."
-                    ),
-                    file=discord.File(buf, filename=filename),
-                )
+                try:
+                    await channel.send(
+                        content=content,
+                        file=discord.File(io.BytesIO(raw_bytes), filename=filename),
+                    )
+                except Exception:
+                    pass
     except Exception:
         # A failed archive upload must not block the purge from running -
         # the change log line below still records exactly what happened.
