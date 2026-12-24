@@ -700,6 +700,8 @@ _GRAPH_GRID = _HIST_SEPARATOR
 _GRAPH_BOX_BG = _LB_ROW_HIGHLIGHT
 _GRAPH_REST_GAP_FILL = (79, 142, 247, 40)  # translucent blue band fill (rest period)
 _GRAPH_REST_GAP_BORDER = (79, 142, 247, 160)  # dashed blue band border (rest period)
+_GRAPH_COMPARE_PEAK_FADED = (87, 242, 135, 115)  # translucent green (prev month peak)
+_GRAPH_COMPARE_BOTTOM_FADED = (237, 66, 69, 115)  # translucent red (prev month bottom)
 
 # (x_fraction_start, x_fraction_end) - one entry per multi-day inactivity
 # span on the same 0..1 calendar axis as GraphCalendarPoint/GraphAxisTick.
@@ -1031,6 +1033,40 @@ def _draw_smooth_dashed_line(
             _draw_round_segment(draw, curve[j], curve[j + 1], color, width)
 
 
+def _place_marker_label(
+    x: float,
+    y: float,
+    text_w: int,
+    text_h: int,
+    *,
+    prefer_above: bool,
+    chart_x0: float,
+    chart_x1: float,
+    chart_top: float,
+    chart_bottom: float,
+    pad_x: float,
+    gap_y: float,
+) -> tuple[float, float]:
+    """Compute (label_x, label_y) for a peak/bottom marker so the text
+    stays horizontally inside [chart_x0 + pad_x, chart_x1 - pad_x] (never
+    overlapping the Y-axis tick numbers) and flips above/below the dot
+    when placing it on the preferred side would collide with the stat
+    boxes above or the slanted X-axis dates below."""
+    min_x = chart_x0 + pad_x
+    max_x = max(min_x, chart_x1 - pad_x - text_w)
+    label_x = max(min_x, min(x - text_w / 2, max_x))
+
+    above_y = y - gap_y - text_h
+    below_y = y + gap_y
+
+    if prefer_above:
+        label_y = above_y if above_y >= chart_top - pad_x else below_y
+    else:
+        label_y = below_y if (below_y + text_h) <= chart_bottom else above_y
+
+    return label_x, label_y
+
+
 def render_elo_graph_image(
     series: list[GraphCalendarPoint],
     *,
@@ -1124,7 +1160,7 @@ def render_elo_graph_image(
     season_h = 20 * GSCALE if season_month_text else 0
     stat_box_h = 64 * GSCALE
     stat_gap = 10 * GSCALE
-    chart_top_pad = 8 * GSCALE
+    chart_top_pad = 14 * GSCALE
     chart_h = 220 * GSCALE
     x_label_h = 40 * GSCALE
     pad_bottom = 14 * GSCALE
@@ -1420,23 +1456,75 @@ def render_elo_graph_image(
             c_bottom_x = compare_xs[compare_bottom_idx]
             c_bottom_y = compare_ys[compare_bottom_idx]
 
+            # Draw faded previous-month markers on an RGBA overlay layer so
+            # alpha transparency actually blends onto the opaque RGB canvas.
+            compare_layer = Image.new("RGBA", (width_px, height_px), (0, 0, 0, 0))
+            compare_draw = ImageDraw.Draw(compare_layer)
+
             r = 3 * GSCALE
             marker_font = _load_latin_font(10 * GSCALE, bold=True)
-            
-            _FADED_WIN = (87, 242, 135, 70)
-            _FADED_LOSS = (237, 66, 69, 70)
-            
+            label_pad_x = 4 * GSCALE
+            label_gap_y = r + 3 * GSCALE
+
             # Draw peak (faded green)
-            draw.ellipse((c_peak_x - r, c_peak_y - r, c_peak_x + r, c_peak_y + r), fill=_FADED_WIN)
+            compare_draw.ellipse(
+                (c_peak_x - r, c_peak_y - r, c_peak_x + r, c_peak_y + r),
+                fill=_GRAPH_COMPARE_PEAK_FADED,
+            )
             c_peak_text = str(compare_peak_val)
-            c_peak_w = _lb_text_width(draw, c_peak_text, marker_font)
-            draw.text((c_peak_x - c_peak_w // 2, c_peak_y - 18 * GSCALE), c_peak_text, fill=_FADED_WIN, font=marker_font)
+            c_peak_bbox = compare_draw.textbbox((0, 0), c_peak_text, font=marker_font)
+            c_peak_w = c_peak_bbox[2] - c_peak_bbox[0]
+            c_peak_h = c_peak_bbox[3] - c_peak_bbox[1]
+            c_peak_lx, c_peak_ly = _place_marker_label(
+                c_peak_x,
+                c_peak_y,
+                c_peak_w,
+                c_peak_h,
+                prefer_above=True,
+                chart_x0=chart_x0,
+                chart_x1=chart_x1,
+                chart_top=chart_top,
+                chart_bottom=chart_bottom,
+                pad_x=label_pad_x,
+                gap_y=label_gap_y,
+            )
+            compare_draw.text(
+                (c_peak_lx - c_peak_bbox[0], c_peak_ly - c_peak_bbox[1]),
+                c_peak_text,
+                fill=_GRAPH_COMPARE_PEAK_FADED,
+                font=marker_font,
+            )
 
             # Draw bottom (faded red)
-            draw.ellipse((c_bottom_x - r, c_bottom_y - r, c_bottom_x + r, c_bottom_y + r), fill=_FADED_LOSS)
+            compare_draw.ellipse(
+                (c_bottom_x - r, c_bottom_y - r, c_bottom_x + r, c_bottom_y + r),
+                fill=_GRAPH_COMPARE_BOTTOM_FADED,
+            )
             c_bottom_text = str(compare_bottom_val)
-            c_bottom_w = _lb_text_width(draw, c_bottom_text, marker_font)
-            draw.text((c_bottom_x - c_bottom_w // 2, c_bottom_y + 6 * GSCALE), c_bottom_text, fill=_FADED_LOSS, font=marker_font)
+            c_bottom_bbox = compare_draw.textbbox((0, 0), c_bottom_text, font=marker_font)
+            c_bottom_w = c_bottom_bbox[2] - c_bottom_bbox[0]
+            c_bottom_h = c_bottom_bbox[3] - c_bottom_bbox[1]
+            c_bottom_lx, c_bottom_ly = _place_marker_label(
+                c_bottom_x,
+                c_bottom_y,
+                c_bottom_w,
+                c_bottom_h,
+                prefer_above=False,
+                chart_x0=chart_x0,
+                chart_x1=chart_x1,
+                chart_top=chart_top,
+                chart_bottom=chart_bottom,
+                pad_x=label_pad_x,
+                gap_y=label_gap_y,
+            )
+            compare_draw.text(
+                (c_bottom_lx - c_bottom_bbox[0], c_bottom_ly - c_bottom_bbox[1]),
+                c_bottom_text,
+                fill=_GRAPH_COMPARE_BOTTOM_FADED,
+                font=marker_font,
+            )
+
+            img.paste(compare_layer, (0, 0), compare_layer)
 
     if series:
         # Draw Peak and Bottom markers (green for peak, red for bottom)
@@ -1453,21 +1541,72 @@ def render_elo_graph_image(
             bottom_y = _y_for(bottom_val)
 
             r = 4 * GSCALE
+            outline_w = max(1, GSCALE // 2)
             marker_font = _load_latin_font(12 * GSCALE, bold=True)
-            
-            # Draw peak (green)
-            draw.ellipse((peak_x - r, peak_y - r, peak_x + r, peak_y + r), fill=_HIST_WIN)
+            label_pad_x = 4 * GSCALE
+            label_gap_y = r + 4 * GSCALE
+
+            # Draw peak (green) with subtle dark outline so it stands out on the line
+            draw.ellipse(
+                (peak_x - r, peak_y - r, peak_x + r, peak_y + r),
+                fill=_HIST_WIN,
+                outline=_LB_BG,
+                width=outline_w,
+            )
             peak_text = str(peak_val)
-            peak_w = _lb_text_width(draw, peak_text, marker_font)
-            # Offset the text slightly above the marker
-            draw.text((peak_x - peak_w // 2, peak_y - 20 * GSCALE), peak_text, fill=_HIST_WIN, font=marker_font)
+            peak_bbox = draw.textbbox((0, 0), peak_text, font=marker_font)
+            peak_w = peak_bbox[2] - peak_bbox[0]
+            peak_h = peak_bbox[3] - peak_bbox[1]
+            peak_lx, peak_ly = _place_marker_label(
+                peak_x,
+                peak_y,
+                peak_w,
+                peak_h,
+                prefer_above=True,
+                chart_x0=chart_x0,
+                chart_x1=chart_x1,
+                chart_top=chart_top,
+                chart_bottom=chart_bottom,
+                pad_x=label_pad_x,
+                gap_y=label_gap_y,
+            )
+            draw.text(
+                (peak_lx - peak_bbox[0], peak_ly - peak_bbox[1]),
+                peak_text,
+                fill=_HIST_WIN,
+                font=marker_font,
+            )
 
             # Draw bottom (red)
-            draw.ellipse((bottom_x - r, bottom_y - r, bottom_x + r, bottom_y + r), fill=_HIST_LOSS)
+            draw.ellipse(
+                (bottom_x - r, bottom_y - r, bottom_x + r, bottom_y + r),
+                fill=_HIST_LOSS,
+                outline=_LB_BG,
+                width=outline_w,
+            )
             bottom_text = str(bottom_val)
-            bottom_w = _lb_text_width(draw, bottom_text, marker_font)
-            # Offset the text slightly below the marker
-            draw.text((bottom_x - bottom_w // 2, bottom_y + 8 * GSCALE), bottom_text, fill=_HIST_LOSS, font=marker_font)
+            bottom_bbox = draw.textbbox((0, 0), bottom_text, font=marker_font)
+            bottom_w = bottom_bbox[2] - bottom_bbox[0]
+            bottom_h = bottom_bbox[3] - bottom_bbox[1]
+            bottom_lx, bottom_ly = _place_marker_label(
+                bottom_x,
+                bottom_y,
+                bottom_w,
+                bottom_h,
+                prefer_above=False,
+                chart_x0=chart_x0,
+                chart_x1=chart_x1,
+                chart_top=chart_top,
+                chart_bottom=chart_bottom,
+                pad_x=label_pad_x,
+                gap_y=label_gap_y,
+            )
+            draw.text(
+                (bottom_lx - bottom_bbox[0], bottom_ly - bottom_bbox[1]),
+                bottom_text,
+                fill=_HIST_LOSS,
+                font=marker_font,
+            )
 
         # x-axis day labels come from axis_ticks (pre-generated for every
         # calendar day of the month, whether or not it has a match yet -

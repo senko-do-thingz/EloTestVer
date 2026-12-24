@@ -339,6 +339,54 @@ class TestRenderEloGraphImage:
         )
         assert _open_buf(buf).format == "PNG"
 
+    def test_marker_label_clamps_horizontally_and_flips_vertically(self):
+        from utils.rendering import _place_marker_label
+
+        # Left-edge marker should clamp x inside chart_x0 + pad_x
+        lx, _ = _place_marker_label(
+            100.0, 200.0, 60, 20,
+            prefer_above=True,
+            chart_x0=100.0, chart_x1=500.0, chart_top=50.0, chart_bottom=350.0,
+            pad_x=8.0, gap_y=12.0,
+        )
+        assert lx == 108.0
+
+        # Peak right at chart_top should flip below the dot instead of overflowing upward
+        _, ly_top = _place_marker_label(
+            300.0, 50.0, 60, 20,
+            prefer_above=True,
+            chart_x0=100.0, chart_x1=500.0, chart_top=50.0, chart_bottom=350.0,
+            pad_x=8.0, gap_y=12.0,
+        )
+        assert ly_top > 50.0
+
+        # Bottom right at chart_bottom should flip above the dot instead of overflowing downward
+        _, ly_bot = _place_marker_label(
+            300.0, 350.0, 60, 20,
+            prefer_above=False,
+            chart_x0=100.0, chart_x1=500.0, chart_top=50.0, chart_bottom=350.0,
+            pad_x=8.0, gap_y=12.0,
+        )
+        assert ly_bot + 20 < 350.0
+
+    def test_compare_markers_use_translucent_alpha_blending(self):
+        from utils.rendering import render_elo_graph_image, _HIST_WIN, _LB_BG
+
+        # Only compare_series (no main series) so the chart body has no
+        # main-series green pixels; the faded compare peak must blend with
+        # the background instead of painting 100%-opaque _HIST_WIN.
+        compare = [("06-01", 400), ("06-15", 800), ("06-30", 500)]
+        buf = render_elo_graph_image(
+            [], title="Compare Alpha", compare_series=compare,
+            axis_min=300, axis_max=1000,
+        )
+        img = _open_buf(buf)
+        # Crop strictly to the chart area (below the stat boxes where AVG. WIN uses _HIST_WIN).
+        chart_crop = img.crop((0, int(img.height * 0.35), img.width, img.height))
+        colors = {color for _count, color in chart_crop.getcolors(maxcolors=chart_crop.width * chart_crop.height)}
+        assert _HIST_WIN not in colors
+        assert _LB_BG in colors
+
 
 class TestRenderEloGraphImageAsync:
     def test_async_returns_same_result(self):
