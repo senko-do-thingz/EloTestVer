@@ -636,17 +636,18 @@ _register_many(
     _cmd(
         "decay_setup",
         description=(
-            "Set or clear the channel the automatic monthly -decay change "
-            "log is posted to (admin only)."
+            "Set or clear the channel on this server where the automatic monthly "
+            "-decay change log is posted (admin only). Stored per server so linked "
+            "servers in a group can each receive decay logs in their own channel."
         ),
         syntax="-decay_setup <channel>  |  -decay_setup off",
         slash_syntax="Not available as a slash command.",
-        permission="Elo Bot Manager (Primary server)",
+        permission="Elo Bot Manager (this server)",
         examples=("-decay_setup #decay-log", "-decay_setup off"),
         admin=True,
         is_slash=False,
         category="season",
-        scope="primary",
+        scope="local",
         summary="Set or clear the monthly decay log channel",
     ),
     _cmd(

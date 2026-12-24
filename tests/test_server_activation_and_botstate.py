@@ -201,10 +201,63 @@ def test_botstate_linked_server_does_not_demand_primary_only_settings(isolated_e
     embed = cog.build_botstate_embed(linked_guild)
     fields = {f.name: f.value for f in embed.fields}
 
-    assert "Managed by Primary" in fields["Monthly Decay Log Channel"]
+    assert "Not set" in fields["Monthly Decay Log Channel"]
+    assert "Managed by Primary" not in fields["Monthly Decay Log Channel"]
     assert "Managed by Primary" in fields["Server Nickname"]
     assert "1/1 league role(s) mapped" in fields["Leagues & Roles"]
     assert "All Set" in fields["Verdict"]
+
+    # When the linked server has its own decay log channel configured (either
+    # via -decay_setup or preserved from its pre-link DB), botstate shows it.
+    scdb.set_local_decay_log_channel_id(linked_id, 777)
+    decay_ch = SimpleNamespace(id=777, mention="<#777>")
+    linked_guild_with_decay = _make_guild(
+        linked_id, "Secondary Guild", roles=[gold_role], channels=[announce_ch, decay_ch]
+    )
+    bot_with_decay = SimpleNamespace(
+        get_guild=lambda gid: {primary_id: primary_guild, linked_id: linked_guild_with_decay}.get(gid),
+        get_channel=lambda cid: {777: decay_ch}.get(cid),
+    )
+    cog2 = ServerControlCog(bot_with_decay)
+    embed2 = cog2.build_botstate_embed(linked_guild_with_decay)
+    fields2 = {f.name: f.value for f in embed2.fields}
+    assert fields2["Monthly Decay Log Channel"] == "<#777>"
+    assert "All Set" in fields2["Verdict"]
+
+
+def test_post_decay_log_broadcasts_to_all_active_group_servers_including_prelink_db(isolated_env):
+    from utils.elo_decay import post_decay_log
+
+    primary_id, linked_active_id, linked_off_id = 5101, 5202, 5303
+
+    # Pre-link secondary already configured its decay channel in its own DB.
+    elo_db.set_decay_log_channel_id(linked_active_id, 9202)
+    elo_db.set_decay_log_channel_id(primary_id, 9101)
+
+    scdb.create_group(primary_id, "BroadcastGroup", 9000)
+    scdb.link_guild_to_group(linked_active_id, primary_id)
+    scdb.link_guild_to_group(linked_off_id, primary_id)
+    scdb.set_server_active(primary_id, True)
+    scdb.set_server_active(linked_active_id, True)
+    scdb.set_server_active(linked_off_id, False)
+    scdb.set_local_decay_log_channel_id(linked_off_id, 9303)
+
+    # Pre-link secondary channel is automatically discovered without re-running -decay_setup.
+    assert scdb.get_local_decay_log_channel_id(linked_active_id) == 9202
+    assert scdb.get_group_decay_log_channel_ids(primary_id) == [9101, 9202]
+
+    ch_pri = SimpleNamespace(id=9101, send=AsyncMock())
+    ch_sec = SimpleNamespace(id=9202, send=AsyncMock())
+    ch_off = SimpleNamespace(id=9303, send=AsyncMock())
+    bot = SimpleNamespace(
+        get_channel=lambda cid: {9101: ch_pri, 9202: ch_sec, 9303: ch_off}.get(cid)
+    )
+    embed = discord.Embed(title="Monthly Decay Complete")
+
+    run(post_decay_log(bot, primary_id, embed))
+    ch_pri.send.assert_awaited_once_with(embed=embed)
+    ch_sec.send.assert_awaited_once_with(embed=embed)
+    ch_off.send.assert_not_awaited()
 
 
 def test_counting_listener_ignores_messages_when_shut_down(isolated_env):
