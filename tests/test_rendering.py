@@ -383,6 +383,34 @@ class TestRenderEloGraphImage:
         )
         assert ly_bot + 20 < 350.0
 
+    def test_marker_label_avoids_curve_and_existing_labels(self):
+        from utils.rendering import _place_marker_label
+
+        # A curve passing right below (200, 200) should push a prefer_above=False
+        # label above the dot instead of drawing on top of the line.
+        curve_below = [(float(x), 222.0) for x in range(150, 260, 4)]
+        _, ly = _place_marker_label(
+            200.0, 200.0, 50, 20,
+            prefer_above=False,
+            chart_x0=100.0, chart_x1=500.0, chart_top=50.0, chart_bottom=350.0,
+            pad_x=8.0, gap_y=12.0,
+            curve_points=curve_below,
+            margin=4.0,
+        )
+        assert ly + 20 <= 200.0
+
+        # If the preferred spot above is occupied by another label, move away.
+        occupied = [(170.0, 160.0, 230.0, 192.0)]
+        lx2, ly2 = _place_marker_label(
+            200.0, 200.0, 50, 20,
+            prefer_above=True,
+            chart_x0=100.0, chart_x1=500.0, chart_top=50.0, chart_bottom=350.0,
+            pad_x=8.0, gap_y=12.0,
+            avoid_boxes=occupied,
+            margin=4.0,
+        )
+        assert not (lx2 < 230.0 and lx2 + 50 > 170.0 and ly2 < 192.0 and ly2 + 20 > 160.0)
+
     def test_compare_markers_use_translucent_alpha_blending(self):
         from utils.rendering import render_elo_graph_image, _HIST_WIN, _LB_BG
 

@@ -1100,6 +1100,14 @@ def _draw_smooth_dashed_line(
             _draw_round_segment(draw, curve[j], curve[j + 1], color, width)
 
 
+def _box_intersects(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> bool:
+    """Return True if two axis-aligned boxes (x0, y0, x1, y1) overlap."""
+    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+
 def _place_marker_label(
     x: float,
     y: float,
@@ -1113,25 +1121,105 @@ def _place_marker_label(
     chart_bottom: float,
     pad_x: float,
     gap_y: float,
+    curve_points: list[tuple[float, float]] | None = None,
+    avoid_boxes: list[tuple[float, float, float, float]] | None = None,
+    margin: float = 0.0,
 ) -> tuple[float, float]:
     """Compute (label_x, label_y) for a peak/bottom marker so the text
-    stays horizontally inside [chart_x0 + pad_x, chart_x1 - pad_x] (never
-    overlapping the Y-axis tick numbers) and flips above/below the dot
-    when placing it on the preferred side would collide with the stat
-    boxes above or the slanted X-axis dates below."""
+    stays inside the chart bounds and avoids sitting on top of any plotted
+    curve or previously placed label.
+
+    Candidates are evaluated in preference order (preferred side first,
+    then opposite side, then horizontal shifts and slightly wider offsets).
+    The first candidate with zero collisions is chosen; otherwise the
+    candidate with the lowest collision score wins.
+    """
     min_x = chart_x0 + pad_x
     max_x = max(min_x, chart_x1 - pad_x - text_w)
-    label_x = max(min_x, min(x - text_w / 2, max_x))
+    max_y = max(chart_top, chart_bottom - text_h)
+
+    def _clamp_x(val: float) -> float:
+        return max(min_x, min(val, max_x))
+
+    cx = _clamp_x(x - text_w / 2)
+    right_x = _clamp_x(x + gap_y)
+    left_x = _clamp_x(x - gap_y - text_w)
+    far_right_x = _clamp_x(x + gap_y * 2)
+    far_left_x = _clamp_x(x - gap_y * 2 - text_w)
 
     above_y = y - gap_y - text_h
     below_y = y + gap_y
+    far_above_y = y - gap_y * 2 - text_h
+    far_below_y = y + gap_y * 2
+    mid_y = y - text_h / 2
 
     if prefer_above:
-        label_y = above_y if above_y >= chart_top - pad_x else below_y
+        raw_candidates = [
+            (cx, above_y),
+            (cx, below_y),
+            (right_x, above_y),
+            (left_x, above_y),
+            (right_x, mid_y),
+            (left_x, mid_y),
+            (right_x, below_y),
+            (left_x, below_y),
+            (far_right_x, mid_y),
+            (far_left_x, mid_y),
+            (cx, far_above_y),
+            (cx, far_below_y),
+        ]
     else:
-        label_y = below_y if (below_y + text_h) <= chart_bottom else above_y
+        raw_candidates = [
+            (cx, below_y),
+            (cx, above_y),
+            (right_x, below_y),
+            (left_x, below_y),
+            (right_x, mid_y),
+            (left_x, mid_y),
+            (right_x, above_y),
+            (left_x, above_y),
+            (far_right_x, mid_y),
+            (far_left_x, mid_y),
+            (cx, far_below_y),
+            (cx, far_above_y),
+        ]
 
-    return label_x, label_y
+    curves = curve_points or []
+    occupied = avoid_boxes or []
+
+    best_pos = (cx, max(chart_top, min(above_y if prefer_above else below_y, max_y)))
+    best_score: tuple[int, int, int] | None = None
+
+    for idx, (cand_x, cand_y) in enumerate(raw_candidates):
+        # Reject candidates that overflow vertically outside the chart body.
+        in_bounds = (cand_y >= chart_top - pad_x) and (cand_y + text_h <= chart_bottom)
+        oob_penalty = 0 if in_bounds else 1000
+
+        clamped_y = max(chart_top, min(cand_y, max_y))
+        bx0 = cand_x - margin
+        by0 = clamped_y - margin
+        bx1 = cand_x + text_w + margin
+        by1 = clamped_y + text_h + margin
+        box = (bx0, by0, bx1, by1)
+
+        curve_hits = 0
+        for px, py in curves:
+            if bx0 <= px <= bx1 and by0 <= py <= by1:
+                curve_hits += 1
+
+        label_hits = 0
+        for other in occupied:
+            if _box_intersects(box, other):
+                label_hits += 1
+
+        score = (oob_penalty + label_hits * 100 + curve_hits, oob_penalty, idx)
+        if score[0] == 0:
+            return cand_x, clamped_y
+        if best_score is None or score < best_score:
+            best_score = score
+            best_pos = (cand_x, clamped_y)
+
+    return best_pos
 
 
 def render_elo_graph_image(
@@ -1466,14 +1554,20 @@ def render_elo_graph_image(
     def _ss_pts(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
         return [(x * LINE_SS, y * LINE_SS) for x, y in pts]
 
-    # ── "vs last month" dashed comparison line, drawn BEHIND the main
-    # line so the current month's trend stays visually on top ─────────
+    # Collect sampled curve points in canvas coordinates so peak/bottom
+    # marker labels can avoid sitting on top of either plotted line.
+    all_curve_points: list[tuple[float, float]] = []
+
+    # "vs last month" dashed comparison line, drawn BEHIND the main
+    # line so the current month's trend stays visually on top
     if compare_series:
         compare_xs = _xs_for(len(compare_series))
         compare_ys = [_y_for(elo) for _, elo in compare_series]
+        compare_pts = list(zip(compare_xs, compare_ys))
+        all_curve_points.extend(_sample_monotone_curve(compare_pts, samples_per_segment=10))
         _draw_smooth_dashed_line(
             line_draw,
-            _ss_pts(list(zip(compare_xs, compare_ys))),
+            _ss_pts(compare_pts),
             color=_GRAPH_COMPARE,
             width=max(2, 2 * GSCALE) * LINE_SS,
         )
@@ -1481,6 +1575,8 @@ def render_elo_graph_image(
     if series:
         xs = [_x_for(frac) for frac, _ in series]
         ys = [_y_for(elo) for _, elo in series]
+        main_pts = list(zip(xs, ys))
+        all_curve_points.extend(_sample_monotone_curve(main_pts, samples_per_segment=10))
 
         # ClashPerk-style smooth curve instead of sharp straight
         # segments - no per-day dots, since a dot every single calendar
@@ -1492,7 +1588,7 @@ def render_elo_graph_image(
         # peak/valley instead of on an unrelated data vertex.
         _draw_smooth_line(
             line_draw,
-            _ss_pts(list(zip(xs, ys))),
+            _ss_pts(main_pts),
             color_rising=_HIST_WIN,
             color_falling=_HIST_LOSS,
             width=max(3, 3 * GSCALE) * LINE_SS,
@@ -1507,173 +1603,118 @@ def render_elo_graph_image(
     line_layer = line_layer.resize((width_px, height_px), Image.LANCZOS)
     img.paste(line_layer, (0, 0), line_layer)
 
-    if compare_series:
-        compare_peak_val = max(elo for _, elo in compare_series)
-        compare_bottom_val = min(elo for _, elo in compare_series)
+    # Track marker dots and placed label boxes so peak/bottom labels never
+    # collide with each other or with any marker dot. Main-series labels are
+    # laid out first so they get first choice of clean space.
+    avoid_boxes: list[tuple[float, float, float, float]] = []
+    label_margin = 6 * GSCALE
 
-        if compare_peak_val > compare_bottom_val:
-            compare_peak_idx = [i for i, (_, elo) in enumerate(compare_series) if elo == compare_peak_val][-1]
-            compare_bottom_idx = [i for i, (_, elo) in enumerate(compare_series) if elo == compare_bottom_val][-1]
-
-            compare_xs = _xs_for(len(compare_series))
-            compare_ys = [_y_for(elo) for _, elo in compare_series]
-
-            c_peak_x = compare_xs[compare_peak_idx]
-            c_peak_y = compare_ys[compare_peak_idx]
-            c_bottom_x = compare_xs[compare_bottom_idx]
-            c_bottom_y = compare_ys[compare_bottom_idx]
-
-            # Draw faded previous-month markers on an RGBA overlay layer so
-            # alpha transparency actually blends onto the opaque RGB canvas.
-            compare_layer = Image.new("RGBA", (width_px, height_px), (0, 0, 0, 0))
-            compare_draw = ImageDraw.Draw(compare_layer)
-
-            r = 3 * GSCALE
-            marker_font = _load_latin_font(10 * GSCALE, bold=True)
-            label_pad_x = 4 * GSCALE
-            label_gap_y = r + 3 * GSCALE
-
-            # Draw peak (faded green)
-            compare_draw.ellipse(
-                (c_peak_x - r, c_peak_y - r, c_peak_x + r, c_peak_y + r),
-                fill=_GRAPH_COMPARE_PEAK_FADED,
-            )
-            c_peak_text = str(compare_peak_val)
-            c_peak_bbox = compare_draw.textbbox((0, 0), c_peak_text, font=marker_font)
-            c_peak_w = c_peak_bbox[2] - c_peak_bbox[0]
-            c_peak_h = c_peak_bbox[3] - c_peak_bbox[1]
-            c_peak_lx, c_peak_ly = _place_marker_label(
-                c_peak_x,
-                c_peak_y,
-                c_peak_w,
-                c_peak_h,
-                prefer_above=True,
-                chart_x0=chart_x0,
-                chart_x1=chart_x1,
-                chart_top=chart_top,
-                chart_bottom=chart_bottom,
-                pad_x=label_pad_x,
-                gap_y=label_gap_y,
-            )
-            compare_draw.text(
-                (c_peak_lx - c_peak_bbox[0], c_peak_ly - c_peak_bbox[1]),
-                c_peak_text,
-                fill=_GRAPH_COMPARE_PEAK_FADED,
-                font=marker_font,
-            )
-
-            # Draw bottom (faded red)
-            compare_draw.ellipse(
-                (c_bottom_x - r, c_bottom_y - r, c_bottom_x + r, c_bottom_y + r),
-                fill=_GRAPH_COMPARE_BOTTOM_FADED,
-            )
-            c_bottom_text = str(compare_bottom_val)
-            c_bottom_bbox = compare_draw.textbbox((0, 0), c_bottom_text, font=marker_font)
-            c_bottom_w = c_bottom_bbox[2] - c_bottom_bbox[0]
-            c_bottom_h = c_bottom_bbox[3] - c_bottom_bbox[1]
-            c_bottom_lx, c_bottom_ly = _place_marker_label(
-                c_bottom_x,
-                c_bottom_y,
-                c_bottom_w,
-                c_bottom_h,
-                prefer_above=False,
-                chart_x0=chart_x0,
-                chart_x1=chart_x1,
-                chart_top=chart_top,
-                chart_bottom=chart_bottom,
-                pad_x=label_pad_x,
-                gap_y=label_gap_y,
-            )
-            compare_draw.text(
-                (c_bottom_lx - c_bottom_bbox[0], c_bottom_ly - c_bottom_bbox[1]),
-                c_bottom_text,
-                fill=_GRAPH_COMPARE_BOTTOM_FADED,
-                font=marker_font,
-            )
-
-            img.paste(compare_layer, (0, 0), compare_layer)
-
+    main_markers: list[tuple[float, float, str, bool, tuple[int, int, int]]] = []
     if series:
-        # Draw Peak and Bottom markers (green for peak, red for bottom)
         peak_val = max(elo for _, elo in series)
         bottom_val = min(elo for _, elo in series)
-
         if peak_val > bottom_val:
             peak_frac = [f for f, elo in series if elo == peak_val][-1]
             bottom_frac = [f for f, elo in series if elo == bottom_val][-1]
+            r_main = 4 * GSCALE
+            peak_x, peak_y = _x_for(peak_frac), _y_for(peak_val)
+            bottom_x, bottom_y = _x_for(bottom_frac), _y_for(bottom_val)
+            avoid_boxes.append((peak_x - r_main, peak_y - r_main, peak_x + r_main, peak_y + r_main))
+            avoid_boxes.append((bottom_x - r_main, bottom_y - r_main, bottom_x + r_main, bottom_y + r_main))
+            main_markers.append((peak_x, peak_y, str(peak_val), True, _HIST_WIN))
+            main_markers.append((bottom_x, bottom_y, str(bottom_val), False, _HIST_LOSS))
 
-            peak_x = _x_for(peak_frac)
-            peak_y = _y_for(peak_val)
-            bottom_x = _x_for(bottom_frac)
-            bottom_y = _y_for(bottom_val)
+    compare_markers: list[tuple[float, float, str, bool, tuple[int, int, int, int]]] = []
+    if compare_series:
+        compare_peak_val = max(elo for _, elo in compare_series)
+        compare_bottom_val = min(elo for _, elo in compare_series)
+        if compare_peak_val > compare_bottom_val:
+            compare_peak_idx = [i for i, (_, elo) in enumerate(compare_series) if elo == compare_peak_val][-1]
+            compare_bottom_idx = [i for i, (_, elo) in enumerate(compare_series) if elo == compare_bottom_val][-1]
+            compare_xs = _xs_for(len(compare_series))
+            compare_ys = [_y_for(elo) for _, elo in compare_series]
+            r_cmp = 3 * GSCALE
+            c_peak_x, c_peak_y = compare_xs[compare_peak_idx], compare_ys[compare_peak_idx]
+            c_bottom_x, c_bottom_y = compare_xs[compare_bottom_idx], compare_ys[compare_bottom_idx]
+            avoid_boxes.append((c_peak_x - r_cmp, c_peak_y - r_cmp, c_peak_x + r_cmp, c_peak_y + r_cmp))
+            avoid_boxes.append((c_bottom_x - r_cmp, c_bottom_y - r_cmp, c_bottom_x + r_cmp, c_bottom_y + r_cmp))
+            compare_markers.append((c_peak_x, c_peak_y, str(compare_peak_val), True, _GRAPH_COMPARE_PEAK_FADED))
+            compare_markers.append((c_bottom_x, c_bottom_y, str(compare_bottom_val), False, _GRAPH_COMPARE_BOTTOM_FADED))
 
-            r = 4 * GSCALE
-            outline_w = max(1, GSCALE // 2)
-            marker_font = _load_latin_font(12 * GSCALE, bold=True)
-            label_pad_x = 4 * GSCALE
-            label_gap_y = r + 4 * GSCALE
+    # Reserve main-series label positions first (highest visual priority).
+    main_marker_font = _load_latin_font(12 * GSCALE, bold=True)
+    main_label_placements: list[tuple[float, float, str, tuple[int, int, int], tuple[int, int, int, int]]] = []
+    for mx, my, mtext, prefer_above, mcolor in main_markers:
+        bbox = draw.textbbox((0, 0), mtext, font=main_marker_font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        lx, ly = _place_marker_label(
+            mx,
+            my,
+            tw,
+            th,
+            prefer_above=prefer_above,
+            chart_x0=chart_x0,
+            chart_x1=chart_x1,
+            chart_top=chart_top,
+            chart_bottom=chart_bottom,
+            pad_x=4 * GSCALE,
+            gap_y=4 * GSCALE + 4 * GSCALE,
+            curve_points=all_curve_points,
+            avoid_boxes=avoid_boxes,
+            margin=label_margin,
+        )
+        avoid_boxes.append((lx - label_margin, ly - label_margin, lx + tw + label_margin, ly + th + label_margin))
+        main_label_placements.append((lx, ly, mtext, mcolor, bbox))
 
-            # Draw peak (green) with subtle dark outline so it stands out on the line
-            draw.ellipse(
-                (peak_x - r, peak_y - r, peak_x + r, peak_y + r),
-                fill=_HIST_WIN,
-                outline=_LB_BG,
-                width=outline_w,
-            )
-            peak_text = str(peak_val)
-            peak_bbox = draw.textbbox((0, 0), peak_text, font=marker_font)
-            peak_w = peak_bbox[2] - peak_bbox[0]
-            peak_h = peak_bbox[3] - peak_bbox[1]
-            peak_lx, peak_ly = _place_marker_label(
-                peak_x,
-                peak_y,
-                peak_w,
-                peak_h,
-                prefer_above=True,
+    # Draw faded previous-month markers on an RGBA overlay layer so
+    # alpha transparency blends onto the opaque RGB canvas, underneath
+    # the main-series markers.
+    if compare_markers:
+        compare_layer = Image.new("RGBA", (width_px, height_px), (0, 0, 0, 0))
+        compare_draw = ImageDraw.Draw(compare_layer)
+        r_cmp = 3 * GSCALE
+        cmp_marker_font = _load_latin_font(10 * GSCALE, bold=True)
+        for mx, my, mtext, prefer_above, mcolor in compare_markers:
+            compare_draw.ellipse((mx - r_cmp, my - r_cmp, mx + r_cmp, my + r_cmp), fill=mcolor)
+            bbox = compare_draw.textbbox((0, 0), mtext, font=cmp_marker_font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            lx, ly = _place_marker_label(
+                mx,
+                my,
+                tw,
+                th,
+                prefer_above=prefer_above,
                 chart_x0=chart_x0,
                 chart_x1=chart_x1,
                 chart_top=chart_top,
                 chart_bottom=chart_bottom,
-                pad_x=label_pad_x,
-                gap_y=label_gap_y,
+                pad_x=4 * GSCALE,
+                gap_y=r_cmp + 3 * GSCALE,
+                curve_points=all_curve_points,
+                avoid_boxes=avoid_boxes,
+                margin=label_margin,
             )
-            draw.text(
-                (peak_lx - peak_bbox[0], peak_ly - peak_bbox[1]),
-                peak_text,
-                fill=_HIST_WIN,
-                font=marker_font,
-            )
+            avoid_boxes.append((lx - label_margin, ly - label_margin, lx + tw + label_margin, ly + th + label_margin))
+            compare_draw.text((lx - bbox[0], ly - bbox[1]), mtext, fill=mcolor, font=cmp_marker_font)
+        img.paste(compare_layer, (0, 0), compare_layer)
 
-            # Draw bottom (red)
+    # Draw main-series peak/bottom dots and labels on top.
+    if main_markers:
+        r_main = 4 * GSCALE
+        outline_w = max(1, GSCALE // 2)
+        for mx, my, _mtext, _prefer_above, mcolor in main_markers:
             draw.ellipse(
-                (bottom_x - r, bottom_y - r, bottom_x + r, bottom_y + r),
-                fill=_HIST_LOSS,
+                (mx - r_main, my - r_main, mx + r_main, my + r_main),
+                fill=mcolor,
                 outline=_LB_BG,
                 width=outline_w,
             )
-            bottom_text = str(bottom_val)
-            bottom_bbox = draw.textbbox((0, 0), bottom_text, font=marker_font)
-            bottom_w = bottom_bbox[2] - bottom_bbox[0]
-            bottom_h = bottom_bbox[3] - bottom_bbox[1]
-            bottom_lx, bottom_ly = _place_marker_label(
-                bottom_x,
-                bottom_y,
-                bottom_w,
-                bottom_h,
-                prefer_above=False,
-                chart_x0=chart_x0,
-                chart_x1=chart_x1,
-                chart_top=chart_top,
-                chart_bottom=chart_bottom,
-                pad_x=label_pad_x,
-                gap_y=label_gap_y,
-            )
-            draw.text(
-                (bottom_lx - bottom_bbox[0], bottom_ly - bottom_bbox[1]),
-                bottom_text,
-                fill=_HIST_LOSS,
-                font=marker_font,
-            )
+        for lx, ly, mtext, mcolor, bbox in main_label_placements:
+            draw.text((lx - bbox[0], ly - bbox[1]), mtext, fill=mcolor, font=main_marker_font)
+
+    if series:
 
         # x-axis day labels come from axis_ticks (pre-generated for every
         # calendar day of the month, whether or not it has a match yet -
