@@ -9,6 +9,7 @@ Never mutates any database and never sends messages outside ctx.channel.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 import discord
 from discord.ext import commands
 
+from config import NO_EMOJI, YES_EMOJI
 from db.elo_db import find_physical_db_path
 from db.server_control_db import (
     get_group_decay_log_targets,
@@ -373,117 +375,6 @@ def _reconstruct_last_month_changes(
             f"Skipped {skipped_without_id} archive row(s) without Discord IDs."
         )
     return changes, player_info, warning
-
-
-class _DecayResendConfirmView(discord.ui.View):
-    """Confirmation buttons for -decay_resend (no emojis, author-restricted)."""
-
-    def __init__(
-        self,
-        *,
-        author_id: int,
-        bot: commands.Bot,
-        canonical_id: int,
-        primary_embed: discord.Embed,
-        secondary_embed: discord.Embed,
-        cont_embeds: list[discord.Embed],
-        target_summary: str,
-        transition_label: str,
-    ) -> None:
-        super().__init__(timeout=60.0)
-        self.author_id = author_id
-        self.bot = bot
-        self.canonical_id = canonical_id
-        self.primary_embed = primary_embed
-        self.secondary_embed = secondary_embed
-        self.cont_embeds = cont_embeds
-        self.target_summary = target_summary
-        self.transition_label = transition_label
-        self.completed = False
-
-    def _disable_all(self) -> None:
-        for child in self.children:
-            if isinstance(child, discord.ui.Button):
-                child.disabled = True
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message(
-                "Only the admin who ran this command can confirm or cancel.",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    @discord.ui.button(label="Confirm Send", style=discord.ButtonStyle.green)
-    async def confirm_button(
-        self, interaction: discord.Interaction, _button: discord.ui.Button
-    ) -> None:
-        if self.completed:
-            return
-        self.completed = True
-        self._disable_all()
-        await interaction.response.edit_message(
-            embed=discord.Embed(
-                title="Resending Decay Log...",
-                description="Posting reconstructed decay log embed(s) to target channel(s).",
-                color=discord.Color.blurple(),
-            ),
-            view=self,
-        )
-
-        await post_decay_log(
-            self.bot,
-            self.canonical_id,
-            self.primary_embed,
-            secondary_embed=self.secondary_embed,
-        )
-        for cont_embed in self.cont_embeds:
-            await post_decay_log(self.bot, self.canonical_id, cont_embed)
-
-        total_embeds = 1 + len(self.cont_embeds)
-        await interaction.edit_original_response(
-            embed=discord.Embed(
-                title="Decay Log Resent",
-                description=(
-                    f"Sent {total_embeds} decay log embed(s) for "
-                    f"**{self.transition_label}** (no database or Elo data was modified).\n\n"
-                    f"**Targets:**\n{self.target_summary}"
-                ),
-                color=discord.Color.green(),
-            ),
-            view=self,
-        )
-        await bot_log(
-            self.bot,
-            self.canonical_id,
-            "Command used: -decay_resend",
-            level="WARNING",
-            fields={
-                "User": f"<@{self.author_id}> ({self.author_id})",
-                "Transition": self.transition_label,
-                "Embeds sent": str(total_embeds),
-            },
-        )
-        self.stop()
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel_button(
-        self, interaction: discord.Interaction, _button: discord.ui.Button
-    ) -> None:
-        if self.completed:
-            return
-        self.completed = True
-        self._disable_all()
-        await interaction.response.edit_message(
-            embed=discord.Embed(
-                title="Decay Resend Canceled",
-                description="No messages were sent.",
-                color=discord.Color.orange(),
-            ),
-            view=self,
-        )
-        self.stop()
 
 
 class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
@@ -1079,6 +970,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             f"Season {prev_season}, Month {prev_month} -> Season {season}, Month {month}"
         )
         cont_embeds: list[discord.Embed] = []
+        preview_chunks: list[str] = []
         affected_count = 0
 
         if was_last_month:
@@ -1099,6 +991,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 ),
                 color=discord.Color.blue(),
             )
+            preview_chunks = [primary_embed.description]
         else:
             changes, player_info, warning = _reconstruct_last_month_changes(
                 month_dir, db_players
@@ -1149,6 +1042,11 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                     )
                 )
 
+            preview_lines, _league_count = _build_preview_change_lines(
+                changes, player_info, leagues
+            )
+            preview_chunks = chunk_decay_summary(preview_lines, max_len=2800)
+
         target_lines: list[str] = []
         channel_labels: list[str] = []
         for target_gid, cid, is_primary in targets:
@@ -1186,34 +1084,101 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             )
         channels_text = ", ".join(channel_labels)
 
+        # Send any overflow preview chunks first so the reactable confirmation
+        # embed remains the most recent message.
+        for idx, extra_chunk in enumerate(preview_chunks[1:], start=2):
+            await ctx.send(
+                embed=discord.Embed(
+                    title=f"Decay Resend Content Preview ({idx}/{len(preview_chunks)})",
+                    description=extra_chunk,
+                    color=discord.Color.orange(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+
         confirm_embed = discord.Embed(
             title="Confirm Decay Log Resend",
             description=(
                 f"I will send **{payload_desc}** to **{channels_text}** "
-                f"of server **{display_nickname}** (`{canonical_id}`). "
-                "Do you want to proceed?\n\n"
+                f"of server **{display_nickname}** (`{canonical_id}`).\n"
+                f"Please react with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel "
+                "within 5 minutes.\n\n"
                 f"**Transition:** {transition_label}\n"
                 f"**Target `-decay_setup` channels:**\n{target_summary}\n\n"
+                f"**Content to be sent:**\n{preview_chunks[0]}\n\n"
                 "This action is strictly read-only on the database and will NOT "
                 "modify Elo or stats."
             ),
             color=discord.Color.orange(),
         )
-        view = _DecayResendConfirmView(
-            author_id=ctx.author.id,
-            bot=self.bot,
-            canonical_id=canonical_id,
-            primary_embed=primary_embed,
-            secondary_embed=secondary_embed,
-            cont_embeds=cont_embeds,
-            target_summary=target_summary,
-            transition_label=transition_label,
-        )
-        await ctx.send(
+        message = await ctx.send(
             embed=confirm_embed,
-            view=view,
             allowed_mentions=_NO_MENTIONS,
         )
+        await message.add_reaction(YES_EMOJI)
+        await message.add_reaction(NO_EMOJI)
+
+        def check(reaction, user):
+            return (
+                user == ctx.author
+                and str(reaction.emoji) in [YES_EMOJI, NO_EMOJI]
+                and reaction.message.id == message.id
+            )
+
+        try:
+            reaction, _ = await self.bot.wait_for(
+                "reaction_add", timeout=300.0, check=check
+            )
+            if str(reaction.emoji) == YES_EMOJI:
+                await post_decay_log(
+                    self.bot,
+                    canonical_id,
+                    primary_embed,
+                    secondary_embed=secondary_embed,
+                )
+                for cont_embed in cont_embeds:
+                    await post_decay_log(self.bot, canonical_id, cont_embed)
+
+                await message.edit(
+                    embed=discord.Embed(
+                        title="Decay Log Resent",
+                        description=(
+                            f"Sent {total_embeds} decay log embed(s) for "
+                            f"**{transition_label}** to **{channels_text}** "
+                            f"of server **{display_nickname}** (`{canonical_id}`). "
+                            "No database or Elo data was modified.\n\n"
+                            f"**Targets:**\n{target_summary}"
+                        ),
+                        color=discord.Color.green(),
+                    )
+                )
+                await bot_log(
+                    self.bot,
+                    canonical_id,
+                    "Command used: -decay_resend",
+                    level="WARNING",
+                    fields={
+                        "User": f"{ctx.author.mention} ({ctx.author.id})",
+                        "Transition": transition_label,
+                        "Embeds sent": str(total_embeds),
+                    },
+                )
+            else:
+                await message.edit(
+                    embed=discord.Embed(
+                        title="Decay Resend Canceled",
+                        description="No messages were sent.",
+                        color=discord.Color.orange(),
+                    )
+                )
+        except asyncio.TimeoutError:
+            await message.edit(
+                embed=discord.Embed(
+                    title="Decay Resend Timed Out",
+                    description="Confirmation timed out after 5 minutes. No messages were sent.",
+                    color=discord.Color.orange(),
+                )
+            )
 
     @decay_resend.error
     async def decay_resend_error(

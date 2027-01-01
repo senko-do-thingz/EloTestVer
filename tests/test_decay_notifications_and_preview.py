@@ -502,42 +502,53 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
     ch_secondary = _make_fake_channel(9702, "secondary-decay")
     ch_map = {9701: ch_primary, 9702: ch_secondary}
 
+    author = SimpleNamespace(id=42, mention="<@42>")
+    sent_message = SimpleNamespace(
+        id=55555,
+        add_reaction=AsyncMock(),
+        edit=AsyncMock(),
+    )
+
+    async def _fake_wait_for(event, *, timeout, check):
+        assert event == "reaction_add"
+        assert timeout == 300.0
+        # Before reaction confirms, nothing has been sent to real channels.
+        ch_primary.send.assert_not_awaited()
+        ch_secondary.send.assert_not_awaited()
+        reaction = SimpleNamespace(
+            emoji=decay_preview.YES_EMOJI,
+            message=sent_message,
+        )
+        assert check(reaction, author) is True
+        return reaction, author
+
     bot = SimpleNamespace(
         get_channel=lambda cid: ch_map.get(cid),
         fetch_channel=AsyncMock(side_effect=RuntimeError("not found")),
         get_guild=lambda gid: SimpleNamespace(name=f"Guild-{gid}"),
+        wait_for=_fake_wait_for,
     )
     monkeypatch.setattr(decay_preview, "bot_log", AsyncMock())
 
     cog = decay_preview.PrivateDecayPreviewCog(bot)
     ctx = SimpleNamespace(
         guild=SimpleNamespace(id=PRIVATE_GUILD_ID),
-        author=SimpleNamespace(id=42),
-        send=AsyncMock(),
+        author=author,
+        send=AsyncMock(return_value=sent_message),
     )
 
-    async def _exercise():
-        await cog.decay_resend.callback(cog, ctx, secondary_id)
+    _run(cog.decay_resend.callback(cog, ctx, secondary_id))
 
-        # Before confirmation, nothing is sent to real channels.
-        ch_primary.send.assert_not_awaited()
-        ch_secondary.send.assert_not_awaited()
-
-        confirm_embed = ctx.send.await_args.kwargs["embed"]
-        assert "I will send" in confirm_embed.description
-        assert "#primary-decay (9701)" in confirm_embed.description
-        assert "#secondary-decay (9702)" in confirm_embed.description
-        assert f"of server **QS** (`{primary_id}`)" in confirm_embed.description
-
-        view = ctx.send.await_args.kwargs["view"]
-        interaction = SimpleNamespace(
-            user=SimpleNamespace(id=42),
-            response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
-            edit_original_response=AsyncMock(),
-        )
-        await view.confirm_button.callback(interaction)
-
-    _run(_exercise())
+    confirm_embed = ctx.send.await_args.kwargs["embed"]
+    assert "I will send" in confirm_embed.description
+    assert "#primary-decay (9701)" in confirm_embed.description
+    assert "#secondary-decay (9702)" in confirm_embed.description
+    assert f"of server **QS** (`{primary_id}`)" in confirm_embed.description
+    assert "within 5 minutes" in confirm_embed.description
+    assert "**Content to be sent:**" in confirm_embed.description
+    assert "Senko 600->550 (-50, 15 games); Platinum -> Gold" in confirm_embed.description
+    sent_message.add_reaction.assert_any_await(decay_preview.YES_EMOJI)
+    sent_message.add_reaction.assert_any_await(decay_preview.NO_EMOJI)
 
     ch_primary.send.assert_awaited_once()
     ch_secondary.send.assert_awaited_once()
