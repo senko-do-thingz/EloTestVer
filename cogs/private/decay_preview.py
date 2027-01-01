@@ -19,6 +19,7 @@ from discord.ext import commands
 
 from db.elo_db import find_physical_db_path
 from db.server_control_db import (
+    get_group_decay_log_targets,
     get_group_guild_ids,
     get_local_decay_log_channel_info,
     get_server_state,
@@ -28,8 +29,10 @@ from utils import PRIVATE_GUILD_ID, is_admin
 from utils.elo_decay import (
     _step_back_one_month,
     apply_elo_decay_in_transaction,
+    build_decay_summary_lines,
     calculate_decayed_elo,
     chunk_decay_summary,
+    post_decay_log,
     season_end_notice,
     two_months_before,
 )
@@ -38,6 +41,7 @@ from utils.league import (
     _league_sort_key,
     pick_league_name_for_elo,
 )
+from utils.logger import bot_log
 from utils.private_guard import is_private_allowed
 
 _NO_MENTIONS = discord.AllowedMentions.none()
@@ -369,6 +373,117 @@ def _reconstruct_last_month_changes(
             f"Skipped {skipped_without_id} archive row(s) without Discord IDs."
         )
     return changes, player_info, warning
+
+
+class _DecayResendConfirmView(discord.ui.View):
+    """Confirmation buttons for -decay_resend (no emojis, author-restricted)."""
+
+    def __init__(
+        self,
+        *,
+        author_id: int,
+        bot: commands.Bot,
+        canonical_id: int,
+        primary_embed: discord.Embed,
+        secondary_embed: discord.Embed,
+        cont_embeds: list[discord.Embed],
+        target_summary: str,
+        transition_label: str,
+    ) -> None:
+        super().__init__(timeout=60.0)
+        self.author_id = author_id
+        self.bot = bot
+        self.canonical_id = canonical_id
+        self.primary_embed = primary_embed
+        self.secondary_embed = secondary_embed
+        self.cont_embeds = cont_embeds
+        self.target_summary = target_summary
+        self.transition_label = transition_label
+        self.completed = False
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Only the admin who ran this command can confirm or cancel.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm Send", style=discord.ButtonStyle.green)
+    async def confirm_button(
+        self, interaction: discord.Interaction, _button: discord.ui.Button
+    ) -> None:
+        if self.completed:
+            return
+        self.completed = True
+        self._disable_all()
+        await interaction.response.edit_message(
+            embed=discord.Embed(
+                title="Resending Decay Log...",
+                description="Posting reconstructed decay log embed(s) to target channel(s).",
+                color=discord.Color.blurple(),
+            ),
+            view=self,
+        )
+
+        await post_decay_log(
+            self.bot,
+            self.canonical_id,
+            self.primary_embed,
+            secondary_embed=self.secondary_embed,
+        )
+        for cont_embed in self.cont_embeds:
+            await post_decay_log(self.bot, self.canonical_id, cont_embed)
+
+        total_embeds = 1 + len(self.cont_embeds)
+        await interaction.edit_original_response(
+            embed=discord.Embed(
+                title="Decay Log Resent",
+                description=(
+                    f"Sent {total_embeds} decay log embed(s) for "
+                    f"**{self.transition_label}** (no database or Elo data was modified).\n\n"
+                    f"**Targets:**\n{self.target_summary}"
+                ),
+                color=discord.Color.green(),
+            ),
+            view=self,
+        )
+        await bot_log(
+            self.bot,
+            self.canonical_id,
+            "Command used: -decay_resend",
+            level="WARNING",
+            fields={
+                "User": f"<@{self.author_id}> ({self.author_id})",
+                "Transition": self.transition_label,
+                "Embeds sent": str(total_embeds),
+            },
+        )
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_button(
+        self, interaction: discord.Interaction, _button: discord.ui.Button
+    ) -> None:
+        if self.completed:
+            return
+        self.completed = True
+        self._disable_all()
+        await interaction.response.edit_message(
+            embed=discord.Embed(
+                title="Decay Resend Canceled",
+                description="No messages were sent.",
+                color=discord.Color.orange(),
+            ),
+            view=self,
+        )
+        self.stop()
 
 
 class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
@@ -871,6 +986,233 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                     embed=cont_embed,
                     allowed_mentions=_NO_MENTIONS,
                 )
+
+    @commands.command(
+        name="decay_resend",
+        hidden=True,
+        help="Reconstruct and resend the last monthly decay log without modifying any DB/Elo data (private server only).",
+        usage="-decay_resend <server_id>",
+    )
+    @commands.check(is_admin)
+    async def decay_resend(
+        self,
+        ctx: commands.Context,
+        server_id: int,
+    ) -> None:
+        if not is_private_allowed(ctx.guild):
+            return
+
+        canonical_id = resolve_canonical_guild_id(server_id)
+        db_path = find_physical_db_path(canonical_id)
+        if not db_path or not os.path.isfile(db_path):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Database Not Found",
+                    description=(
+                        f"No database file was found for server `{server_id}` "
+                        f"(canonical Primary `{canonical_id}`)."
+                    ),
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+            return
+
+        targets = get_group_decay_log_targets(canonical_id)
+        if not targets:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="No Decay Log Channels Configured",
+                    description=(
+                        f"No active `-decay_setup` channels were found for server "
+                        f"`{server_id}` (canonical Primary `{canonical_id}`)."
+                    ),
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+            return
+
+        with _readonly_sqlite(db_path) as (_conn, cursor):
+            season, month, max_month, _nickname = _read_settings_readonly(
+                cursor, canonical_id
+            )
+            leagues = _read_leagues_readonly(cursor)
+            db_players: dict[str, tuple[str, int, int]] = {}
+            if _table_exists(cursor, "players"):
+                cursor.execute(
+                    "SELECT id, name, elo, games_won, games_lost FROM players"
+                )
+                for pid, pname, elo, gw, gl in cursor.fetchall():
+                    db_players[str(pid)] = (
+                        str(pname),
+                        int(elo),
+                        int(gw) + int(gl),
+                    )
+
+        prev = _step_back_one_month(season, month, max_month)
+        if prev is None:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Cannot Resolve Previous Month",
+                    description=(
+                        f"Current cursor is Season {season}, Month {month} "
+                        f"(max_month={max_month}). Could not step back one month."
+                    ),
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+            return
+
+        prev_season, prev_month = prev
+        lb_root = get_lb_root(canonical_id)
+        month_dir = os.path.join(
+            lb_root, f"Season {prev_season}", f"Month {prev_month}"
+        )
+        overall_dir = os.path.join(lb_root, f"Season {prev_season}", "Overall")
+        was_last_month = (
+            max_month is not None and prev_month >= max_month
+        ) or os.path.isdir(overall_dir)
+
+        transition_label = (
+            f"Season {prev_season}, Month {prev_month} -> Season {season}, Month {month}"
+        )
+        cont_embeds: list[discord.Embed] = []
+        affected_count = 0
+
+        if was_last_month:
+            primary_embed = discord.Embed(
+                title="Season Complete - Elo Decay Skipped",
+                description=(
+                    f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
+                    f"**Season/Month transition:** {transition_label}\n\n"
+                    f"**File export log:**\n- Exported `{month_dir}/` and `{overall_dir}/`"
+                ),
+                color=discord.Color.blue(),
+            )
+            secondary_embed = discord.Embed(
+                title="Season Complete - Elo Decay Skipped",
+                description=(
+                    f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
+                    f"**Season/Month transition:** {transition_label}"
+                ),
+                color=discord.Color.blue(),
+            )
+        else:
+            changes, player_info, warning = _reconstruct_last_month_changes(
+                month_dir, db_players
+            )
+            if not changes and warning:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Snapshot Not Available",
+                        description=warning,
+                        color=discord.Color.red(),
+                    ),
+                    allowed_mentions=_NO_MENTIONS,
+                )
+                return
+
+            affected_count = len(changes)
+            summary_lines = build_decay_summary_lines(
+                changes, player_info=player_info, leagues=leagues
+            )
+            summary_chunks = chunk_decay_summary(summary_lines)
+            primary_embed = discord.Embed(
+                title="Elo Decay Applied (automatic)",
+                description=(
+                    "Elo decay has been applied automatically, and monthly stats "
+                    "have been reset.\n\n"
+                    f"**Season/Month transition:** {transition_label}\n\n"
+                    f"**File export log:**\n- Archived standings in `{month_dir}/`\n\n"
+                    f"{summary_chunks[0]}"
+                ),
+                color=discord.Color.green(),
+            )
+            secondary_embed = discord.Embed(
+                title="Elo Decay Applied (automatic)",
+                description=(
+                    "Elo decay has been applied automatically, and monthly stats "
+                    "have been reset.\n\n"
+                    f"**Season/Month transition:** {transition_label}\n\n"
+                    f"{summary_chunks[0]}"
+                ),
+                color=discord.Color.green(),
+            )
+            for chunk in summary_chunks[1:]:
+                cont_embeds.append(
+                    discord.Embed(
+                        title="Elo Decay Applied (automatic, cont.)",
+                        description=chunk,
+                        color=discord.Color.green(),
+                    )
+                )
+
+        target_lines: list[str] = []
+        for target_gid, cid, is_primary in targets:
+            ch = self.bot.get_channel(cid)
+            role_tag = "Primary" if is_primary else "Secondary"
+            target_lines.append(
+                f"- {role_tag} `{target_gid}`: {_format_channel_label(ch, cid)}"
+            )
+        target_summary = "\n".join(target_lines)
+
+        confirm_embed = discord.Embed(
+            title="Confirm Decay Log Resend",
+            description=(
+                f"**Input server:** `{server_id}` -> **Canonical Primary:** `{canonical_id}`\n"
+                f"**Transition:** {transition_label}\n"
+                f"**Players in log:** {affected_count} | **Embeds:** {1 + len(cont_embeds)}\n\n"
+                f"**Target `-decay_setup` channels:**\n{target_summary}\n\n"
+                "This action is strictly read-only on the database and will NOT "
+                "modify Elo or stats. Click **Confirm Send** to post the reconstructed "
+                "decay log to the target channel(s) above."
+            ),
+            color=discord.Color.orange(),
+        )
+        view = _DecayResendConfirmView(
+            author_id=ctx.author.id,
+            bot=self.bot,
+            canonical_id=canonical_id,
+            primary_embed=primary_embed,
+            secondary_embed=secondary_embed,
+            cont_embeds=cont_embeds,
+            target_summary=target_summary,
+            transition_label=transition_label,
+        )
+        await ctx.send(
+            embed=confirm_embed,
+            view=view,
+            allowed_mentions=_NO_MENTIONS,
+        )
+
+    @decay_resend.error
+    async def decay_resend_error(
+        self, ctx: commands.Context, error: commands.CommandError
+    ) -> None:
+        if isinstance(error, commands.CheckFailure):
+            return
+        if not is_private_allowed(ctx.guild):
+            return
+        if isinstance(error, commands.MissingRequiredArgument):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Missing Argument",
+                    description="Usage: `-decay_resend <server_id>`.",
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+        elif isinstance(error, commands.BadArgument):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Bad Argument",
+                    description="Server ID must be a valid integer.",
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
 
     @decay_preview.error
     async def decay_preview_error(

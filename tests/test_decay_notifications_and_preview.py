@@ -449,3 +449,99 @@ def test_private_decay_preview_perms_and_chunk_limit(isolated_env):
     fields_last = {f.name: f.value for f in report_last.fields}
     assert "MISSING PERMS" not in fields_last["Decay Log Channels (-decay_setup)"]
     assert "MISSING PERMS: attach_files" in fields_last["DB Backup & Decay Files (-log on private server)"]
+
+
+def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isolated_env, monkeypatch):
+    tmp_path, db_root = isolated_env
+    primary_id = 600000000000000001
+    secondary_id = 600000000000000002
+    player_id = "910000000000000001"
+
+    sub_dir = db_root / f"{primary_id}_QS"
+    sub_dir.mkdir()
+    (sub_dir / f"{primary_id}.db").touch()
+
+    _setup_group(primary_id, secondary_id, primary_active=True)
+    elo_db.set_max_month(primary_id, 3)
+    elo_db.set_season_month(primary_id, 5, 2)
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost, games_played_this_month) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (player_id, "Senko", 550, 10, 5, 0),
+        )
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Gold", 500, 599, "n", "n"),
+        )
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Platinum", 600, 9999, "n", "h"),
+        )
+        conn.commit()
+
+    month_dir = tmp_path / "lb" / f"{primary_id}_QS" / "Season 5" / "Month 1"
+    month_dir.mkdir(parents=True)
+    (month_dir / "data.txt").write_text(
+        f"Elo Leaderboard\nSenko 600 {player_id}\n", encoding="utf-8"
+    )
+    (month_dir / "games.txt").write_text(
+        f"Games Leaderboard\nSenko 15 {player_id}\n", encoding="utf-8"
+    )
+    (month_dir / "w.txt").write_text(
+        f"Wins Leaderboard\nSenko 10 {player_id}\n", encoding="utf-8"
+    )
+    (month_dir / "l.txt").write_text(
+        f"Losses Leaderboard\nSenko 5 {player_id}\n", encoding="utf-8"
+    )
+
+    scdb.set_local_decay_log_channel_id(primary_id, 9701)
+    scdb.set_local_decay_log_channel_id(secondary_id, 9702)
+    ch_primary = _make_fake_channel(9701, "primary-decay")
+    ch_secondary = _make_fake_channel(9702, "secondary-decay")
+    ch_map = {9701: ch_primary, 9702: ch_secondary}
+
+    bot = SimpleNamespace(
+        get_channel=lambda cid: ch_map.get(cid),
+        fetch_channel=AsyncMock(side_effect=RuntimeError("not found")),
+        get_guild=lambda gid: SimpleNamespace(name=f"Guild-{gid}"),
+    )
+    monkeypatch.setattr(decay_preview, "bot_log", AsyncMock())
+
+    cog = decay_preview.PrivateDecayPreviewCog(bot)
+    ctx = SimpleNamespace(
+        guild=SimpleNamespace(id=PRIVATE_GUILD_ID),
+        author=SimpleNamespace(id=42),
+        send=AsyncMock(),
+    )
+
+    async def _exercise():
+        await cog.decay_resend.callback(cog, ctx, secondary_id)
+
+        # Before confirmation, nothing is sent to real channels.
+        ch_primary.send.assert_not_awaited()
+        ch_secondary.send.assert_not_awaited()
+
+        view = ctx.send.await_args.kwargs["view"]
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42),
+            response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+        await view.confirm_button.callback(interaction)
+
+    _run(_exercise())
+
+    ch_primary.send.assert_awaited_once()
+    ch_secondary.send.assert_awaited_once()
+    pri_embed = ch_primary.send.await_args.kwargs["embed"]
+    sec_embed = ch_secondary.send.await_args.kwargs["embed"]
+    assert f"<@{player_id}>: 600 -> 550 (-50) | Games this month: 15; Platinum -> Gold" in pri_embed.description
+    assert "**File export log:**" in pri_embed.description
+    assert "**File export log:**" not in sec_embed.description
+
+    # Verify DB was NOT modified.
+    with elo_db.db_connection(primary_id) as (_conn, cursor):
+        cursor.execute("SELECT elo FROM players WHERE id=?", (player_id,))
+        assert cursor.fetchone()[0] == 550
+    assert elo_db.get_season_month(primary_id) == (5, 2)
