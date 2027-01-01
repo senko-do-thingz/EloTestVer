@@ -1163,6 +1163,29 @@ _register_many(
         summary="View a player's match history in another server",
     ),
     _cmd(
+        "decay_preview",
+        description=(
+            "Run a read-only preview of monthly Elo decay routing, channel "
+            "permissions, and player Elo/league changes for any server or "
+            "server group (resolving linked secondary IDs to their Primary). "
+            "Defaults to a dry run of the upcoming decay; pass `last` to "
+            "reconstruct the previous month from archived `lb/` snapshots."
+        ),
+        syntax="-decay_preview <server_id> [last]",
+        slash_syntax="Not available as a slash command.",
+        permission="Elo Bot Manager",
+        examples=(
+            "-decay_preview 123456789012345678",
+            "-decay_preview 123456789012345678 last",
+        ),
+        admin=True,
+        private=True,
+        is_slash=False,
+        category="private",
+        scope="private",
+        summary="Read-only preview of monthly decay routing and changes",
+    ),
+    _cmd(
         "hpbd",
         description="Send a happy-birthday message to a user in another server's #general channel.",
         syntax="-hpbd <@user> <server_id>",

@@ -270,7 +270,7 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
     # Mode 1: default ("next") invoked with Secondary ID -> resolves to Primary.
     _run(cog.decay_preview.callback(cog, ctx, secondary_id))
 
-    assert ctx.send.await_count >= 4
+    assert ctx.send.await_count >= 3
     for call in ctx.send.await_args_list:
         am = call.kwargs.get("allowed_mentions")
         assert am is not None and am.users is False and am.everyone is False
@@ -283,14 +283,18 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
     report_embed = ctx.send.await_args_list[0].kwargs["embed"]
     assert str(primary_id) in report_embed.description
     assert str(secondary_id) in report_embed.description
+    assert "1 registered player(s) | 1 decayed | 1 league change(s)" in report_embed.description
 
     all_contents = [
         (call.kwargs.get("content") or "") for call in ctx.send.await_args_list
     ]
     assert any("[Preview -> Primary #primary-decay (9101)]" in c for c in all_contents)
     assert any("[Preview -> Secondary: #secondary-decay (9102)]" in c for c in all_contents)
-    assert any("[Preview -> League announce: #league-news (9201)]" in c for c in all_contents)
-    assert any("Platinum -> Gold" in c for c in all_contents)
+    assert not any("[Preview -> League announce:" in c for c in all_contents)
+
+    primary_next_embed = ctx.send.await_args_list[1].kwargs["embed"]
+    assert "Alice 600->550 (-50, 15 games); Platinum -> Gold" in primary_next_embed.description
+    assert f"<@{player_id}>" not in primary_next_embed.description
 
     # Verify DB was NOT modified by dry-run preview.
     with elo_db.db_connection(primary_id) as (_conn, cursor):
@@ -327,7 +331,8 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
 
     primary_preview_embed = ctx.send.await_args_list[1].kwargs["embed"]
     assert "Season 5, Month 1 -> Season 5, Month 2" in primary_preview_embed.description
-    assert f"<@{player_id}>: 700 -> 600 (-100)" in primary_preview_embed.description
+    assert "Alice 700->600 (-100, 15 games)" in primary_preview_embed.description
+    assert f"<@{player_id}>" not in primary_preview_embed.description
 
     # Unknown server ID must report an error without creating a new DB file.
     missing_id = 999999999999999999

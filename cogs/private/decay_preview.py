@@ -32,7 +32,6 @@ from utils import PRIVATE_GUILD_ID, is_admin
 from utils.elo_decay import (
     _step_back_one_month,
     apply_elo_decay_in_transaction,
-    build_decay_summary_lines,
     calculate_decayed_elo,
     chunk_decay_summary,
     season_end_notice,
@@ -42,7 +41,7 @@ from utils.lb_archive import get_lb_root, read_leaderboard_rows
 from utils.league import (
     _announce_migrated_key,
     _league_sort_key,
-    compute_decay_league_change_lines,
+    pick_league_name_for_elo,
 )
 from utils.private_guard import is_private_allowed
 
@@ -198,24 +197,47 @@ def _read_announce_channel_ids_readonly(guild_id: int) -> list[int]:
     return []
 
 
-def _chunk_league_change_messages(
-    lines: list[str], *, max_len: int = 1900
-) -> list[str]:
-    """Build consolidated League changes message chunks matching production."""
-    if not lines:
-        return []
-    header = "League changes:"
-    chunks: list[str] = []
-    current = header
-    for line in lines:
-        candidate = f"{current}\n{line}"
-        if len(candidate) > max_len and current != header:
-            chunks.append(current)
-            current = f"{header} (cont.)\n{line}"
-        else:
-            current = candidate
-    chunks.append(current)
-    return chunks
+def _build_preview_change_lines(
+    changes: list[tuple[str, int, int, int]],
+    player_info: dict[str, tuple[str, int]],
+    leagues: list[tuple],
+) -> tuple[list[str], int]:
+    """Build preview lines using real player names, real numbers, and merged
+    league transitions, e.g.:
+        Senko 600->550 (-50, 15 games); Platinum -> Gold
+
+    Returns (lines, league_change_count).
+    """
+    lines: list[str] = []
+    league_change_count = 0
+    for player_id_raw, old_elo, new_elo, games_played in changes:
+        pid = str(player_id_raw)
+        info = player_info.get(pid)
+        raw_name = info[0] if info is not None else pid
+        total_games = int(info[1]) if info is not None else int(games_played)
+        safe_name = discord.utils.escape_markdown(str(raw_name))
+
+        delta = int(new_elo) - int(old_elo)
+        delta_text = f"+{delta}" if delta >= 0 else str(delta)
+        games_label = "game" if int(games_played) == 1 else "games"
+        line = (
+            f"{safe_name} {int(old_elo)}->{int(new_elo)} "
+            f"({delta_text}, {int(games_played)} {games_label})"
+        )
+
+        if leagues and total_games > 0:
+            old_league = pick_league_name_for_elo(leagues, int(old_elo))
+            new_league = pick_league_name_for_elo(leagues, int(new_elo))
+            if (
+                old_league is not None
+                and new_league is not None
+                and old_league.casefold() != new_league.casefold()
+            ):
+                league_change_count += 1
+                line = f"{line}; {old_league} -> {new_league}"
+
+        lines.append(line)
+    return lines, league_change_count
 
 
 def _format_file_size(path: str) -> str:
@@ -493,7 +515,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             primary_embed: discord.Embed | None = None
             secondary_embed: discord.Embed | None = None
             cont_embeds: list[discord.Embed] = []
-            league_change_lines: list[str] = []
+            league_change_count = 0
             cross_check_lines: list[str] = []
 
             lb_root = get_lb_root(canonical_id)
@@ -508,7 +530,8 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                     lb_root, f"Season {season}", f"Month {month}"
                 )
                 month_log_line = (
-                    f"Would export standings snapshot into `{month_dir}/`."
+                    f"Would export standings snapshot ({len(db_players)} player(s)) "
+                    f"into `{month_dir}/`."
                 )
 
                 purge_target = two_months_before(
@@ -573,7 +596,9 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                         pid: (info[0], info[2])
                         for pid, info in db_players.items()
                     }
-                    summary_lines = build_decay_summary_lines(changes)
+                    summary_lines, league_change_count = _build_preview_change_lines(
+                        changes, player_info, leagues
+                    )
                     summary_chunks = chunk_decay_summary(summary_lines)
                     primary_embed = discord.Embed(
                         title="Elo Decay Applied (automatic)",
@@ -581,7 +606,9 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                             "Elo decay has been applied automatically, and monthly stats "
                             "have been reset.\n\n"
                             f"**Season/Month transition:** Season {season}, Month {month} "
-                            f"-> Season {new_season}, Month {new_month}\n\n"
+                            f"-> Season {new_season}, Month {new_month}\n"
+                            f"**Stats:** {len(changes)} decayed player(s), "
+                            f"{league_change_count} league change(s)\n\n"
                             f"**File export log:**\n- {month_log_line}\n- {purge_log_line}\n\n"
                             f"{summary_chunks[0]}"
                         ),
@@ -593,7 +620,9 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                             "Elo decay has been applied automatically, and monthly stats "
                             "have been reset.\n\n"
                             f"**Season/Month transition:** Season {season}, Month {month} "
-                            f"-> Season {new_season}, Month {new_month}\n\n"
+                            f"-> Season {new_season}, Month {new_month}\n"
+                            f"**Stats:** {len(changes)} decayed player(s), "
+                            f"{league_change_count} league change(s)\n\n"
                             f"{summary_chunks[0]}"
                         ),
                         color=discord.Color.green(),
@@ -606,9 +635,6 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                                 color=discord.Color.green(),
                             )
                         )
-                    league_change_lines = compute_decay_league_change_lines(
-                        canonical_id, changes, player_info, leagues=leagues
-                    )
             else:
                 prev = _step_back_one_month(season, month, max_month)
                 if prev is None:
@@ -709,7 +735,9 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                             f"- Sample Elo diffs (expected if new matches were played): {sample}{extra}"
                         )
 
-                    summary_lines = build_decay_summary_lines(changes)
+                    summary_lines, league_change_count = _build_preview_change_lines(
+                        changes, player_info, leagues
+                    )
                     summary_chunks = chunk_decay_summary(summary_lines)
                     primary_embed = discord.Embed(
                         title="Elo Decay Applied (automatic)",
@@ -717,7 +745,9 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                             "Elo decay has been applied automatically, and monthly stats "
                             "have been reset.\n\n"
                             f"**Season/Month transition:** Season {prev_season}, Month {prev_month} "
-                            f"-> Season {season}, Month {month}\n\n"
+                            f"-> Season {season}, Month {month}\n"
+                            f"**Stats:** {len(changes)} decayed player(s), "
+                            f"{league_change_count} league change(s)\n\n"
                             f"**File export log:**\n- Reconstructed from `{month_dir}/`\n\n"
                             f"{summary_chunks[0]}"
                         ),
@@ -729,7 +759,9 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                             "Elo decay has been applied automatically, and monthly stats "
                             "have been reset.\n\n"
                             f"**Season/Month transition:** Season {prev_season}, Month {prev_month} "
-                            f"-> Season {season}, Month {month}\n\n"
+                            f"-> Season {season}, Month {month}\n"
+                            f"**Stats:** {len(changes)} decayed player(s), "
+                            f"{league_change_count} league change(s)\n\n"
                             f"{summary_chunks[0]}"
                         ),
                         color=discord.Color.green(),
@@ -742,9 +774,6 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                                 color=discord.Color.green(),
                             )
                         )
-                    league_change_lines = compute_decay_league_change_lines(
-                        canonical_id, changes, player_info, leagues=leagues
-                    )
 
         # Routing & permission checks across all active servers in the group.
         primary_decay_check: _ChannelCheck | None = None
@@ -843,7 +872,9 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             title=f"Decay Preview Report ({mode_norm})",
             description=(
                 f"**Input server:** `{server_id}` -> **Canonical Primary:** `{canonical_id}`\n"
-                f"**Database:** `{db_path}` ({backup_size})\n\n"
+                f"**Database:** `{db_path}` ({backup_size})\n"
+                f"**Summary:** {len(db_players)} registered player(s) | "
+                f"{len(changes)} decayed | {league_change_count} league change(s)\n\n"
                 f"**Group servers:**\n" + "\n".join(group_status_lines)
             ),
             color=discord.Color.blurple(),
@@ -922,27 +953,6 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 await ctx.send(
                     content=f"[Preview -> Primary & Secondary (cont. {idx}/{len(cont_embeds)}): {cont_target_text}]",
                     embed=cont_embed,
-                    allowed_mentions=_NO_MENTIONS,
-                )
-
-        if league_change_lines:
-            announce_labels = (
-                ", ".join(
-                    _format_channel_label(chk.channel, chk.channel_id)
-                    for chk in announce_checks
-                )
-                if announce_checks
-                else "no configured -lannounce channel"
-            )
-            prefix = f"[Preview -> League announce: {announce_labels}]\n"
-            if len(prefix) > 400:
-                prefix = f"[Preview -> League announce: {announce_labels[:340]}...]\n"
-            chunk_max_len = min(1900, 1990 - len(prefix))
-            for chunk in _chunk_league_change_messages(
-                league_change_lines, max_len=chunk_max_len
-            ):
-                await ctx.send(
-                    content=f"{prefix}{chunk}",
                     allowed_mentions=_NO_MENTIONS,
                 )
 
