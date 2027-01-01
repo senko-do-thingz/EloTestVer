@@ -163,7 +163,8 @@ def test_post_decay_log_and_purge_log_errors_via_bot_log(isolated_env, monkeypat
     assert mock_bot_log.await_count == 1
     assert mock_bot_log.await_args.kwargs["level"] == "ERROR"
 
-    # 3) purge_old_match_history: fetch_channel and send failures log ERROR
+    # 3) purge_old_match_history: private log channel send failure logs ERROR
+    elo_db.set_log_channel_id(PRIVATE_GUILD_ID, 8001)
     elo_db.set_max_month(guild_id, 3)
     with elo_db.db_connection(guild_id) as (conn, cursor):
         cursor.execute(
@@ -293,7 +294,7 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
     assert not any("[Preview -> League announce:" in c for c in all_contents)
 
     primary_next_embed = ctx.send.await_args_list[1].kwargs["embed"]
-    assert "Alice 600->550 (-50, 15 games); Platinum -> Gold" in primary_next_embed.description
+    assert "1. Alice 600->550 (-50, 15 games); Platinum -> Gold" in primary_next_embed.description
     assert f"<@{player_id}>" not in primary_next_embed.description
 
     # Verify DB was NOT modified by dry-run preview.
@@ -331,7 +332,7 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
 
     primary_preview_embed = ctx.send.await_args_list[1].kwargs["embed"]
     assert "Season 5, Month 1 -> Season 5, Month 2" in primary_preview_embed.description
-    assert "Alice 700->600 (-100, 15 games)" in primary_preview_embed.description
+    assert "1. Alice 700->600 (-100, 15 games)" in primary_preview_embed.description
     assert f"<@{player_id}>" not in primary_preview_embed.description
 
     # Unknown server ID must report an error without creating a new DB file.
@@ -343,7 +344,29 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
     assert err_embed.title == "Database Not Found"
 
 
-def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated_env):
+def test_build_decay_summary_lines_merges_league_changes(isolated_env):
+    guild_id = 500000000000000009
+    with elo_db.db_connection(guild_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Gold", 500, 599, "n", "n"),
+        )
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Platinum", 600, 9999, "n", "h"),
+        )
+        conn.commit()
+
+    lines = elo_decay.build_decay_summary_lines(
+        [("111", 600, 550, 15), ("222", 540, 520, 15)],
+        guild_id=guild_id,
+        player_info={"111": ("Senko", 20), "222": ("Bob", 20)},
+    )
+    assert lines[0] == "1. <@111>: 600 -> 550 (-50) | Games this month: 15; Platinum -> Gold"
+    assert lines[1] == "2. <@222>: 540 -> 520 (-20) | Games this month: 15"
+
+
+def test_private_decay_preview_perms_and_chunk_limit(isolated_env):
     _tmp, db_root = isolated_env
     primary_id = 500000000000000001
 
@@ -354,12 +377,6 @@ def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated
     scdb.set_server_active(primary_id, True)
     elo_db.set_season_month(primary_id, 3, 2)
     with elo_db.db_connection(primary_id) as (conn, cursor):
-        # Legacy announce channel remains in settings, but migration already ran
-        # and all local announce channels were cleared via -lrannounce.
-        cursor.execute(
-            "UPDATE settings SET league_announce_channel_id = ? WHERE guild_id = ?",
-            (9901, primary_id),
-        )
         cursor.execute(
             "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
             ("Gold", 500, 599, "n", "n"),
@@ -376,11 +393,9 @@ def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated
             )
         conn.commit()
 
-    scdb.set_meta(f"announce_migrated:{primary_id}", "1")
-    assert decay_preview._read_announce_channel_ids_readonly(primary_id) == []
-
-    # Primary decay channel without attach_files must flag MISSING PERMS in last mode too.
+    # Primary decay channel does NOT require attach_files (decay files go to private -log only).
     scdb.set_local_decay_log_channel_id(primary_id, 9301)
+    elo_db.set_log_channel_id(PRIVATE_GUILD_ID, 9501)
     no_attach_perms = SimpleNamespace(
         view_channel=True,
         send_messages=True,
@@ -394,30 +409,14 @@ def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated
         permissions_for=lambda _me: no_attach_perms,
         send=AsyncMock(),
     )
-    # Announce channel without embed_links should still report OK (plain text only).
-    no_embed_perms = SimpleNamespace(
-        view_channel=True,
-        send_messages=True,
-        embed_links=False,
-        attach_files=False,
-    )
-    ch_announce_1 = SimpleNamespace(
-        id=9401,
-        name="league-announce-one",
+    ch_priv_log = SimpleNamespace(
+        id=9501,
+        name="private-log",
         guild=SimpleNamespace(me=object()),
-        permissions_for=lambda _me: no_embed_perms,
+        permissions_for=lambda _me: no_attach_perms,
         send=AsyncMock(),
     )
-    ch_announce_2 = SimpleNamespace(
-        id=9402,
-        name="league-announce-two",
-        guild=SimpleNamespace(me=object()),
-        permissions_for=lambda _me: no_embed_perms,
-        send=AsyncMock(),
-    )
-    scdb.add_local_announce_channel_id(primary_id, 9401)
-    scdb.add_local_announce_channel_id(primary_id, 9402)
-    ch_map = {9301: ch_primary, 9401: ch_announce_1, 9402: ch_announce_2}
+    ch_map = {9301: ch_primary, 9501: ch_priv_log}
 
     bot = SimpleNamespace(
         get_channel=lambda cid: ch_map.get(cid),
@@ -439,12 +438,160 @@ def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated
 
     report = ctx.send.await_args_list[0].kwargs["embed"]
     fields = {f.name: f.value for f in report.fields}
-    assert "MISSING PERMS: attach_files" in fields["Decay Log Channels (-decay_setup)"]
-    assert "MISSING PERMS" not in fields["League Announce Channels (-lannounce)"]
+    assert "MISSING PERMS" not in fields["Decay Log Channels (-decay_setup)"]
+    assert "League Announce Channels (-lannounce)" not in fields
+    assert "MISSING PERMS: attach_files" in fields["DB Backup & Decay Files (-log on private server)"]
 
-    # In last mode, Primary -decay_setup must still check attach_files.
+    # In last mode, Primary -decay_setup also does not require attach_files.
     ctx.send.reset_mock()
     _run(cog.decay_preview.callback(cog, ctx, primary_id, "last"))
     report_last = ctx.send.await_args_list[0].kwargs["embed"]
     fields_last = {f.name: f.value for f in report_last.fields}
-    assert "MISSING PERMS: attach_files" in fields_last["Decay Log Channels (-decay_setup)"]
+    assert "MISSING PERMS" not in fields_last["Decay Log Channels (-decay_setup)"]
+    assert "MISSING PERMS: attach_files" in fields_last["DB Backup & Decay Files (-log on private server)"]
+
+
+def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isolated_env, monkeypatch):
+    tmp_path, db_root = isolated_env
+    primary_id = 600000000000000001
+    secondary_id = 600000000000000002
+    player_id = "910000000000000001"
+
+    sub_dir = db_root / f"{primary_id}_QS"
+    sub_dir.mkdir()
+    (sub_dir / f"{primary_id}.db").touch()
+
+    _setup_group(primary_id, secondary_id, primary_active=True)
+    elo_db.set_max_month(primary_id, 3)
+    elo_db.set_season_month(primary_id, 5, 2)
+    elo_db.set_nickname(primary_id, "QS")
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO players (id, name, elo, games_won, games_lost, games_played_this_month) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (player_id, "Senko", 550, 10, 5, 0),
+        )
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Gold", 500, 599, "n", "n"),
+        )
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Platinum", 600, 9999, "n", "h"),
+        )
+        conn.commit()
+
+    inactive_id = "910000000000000002"
+    month_dir = tmp_path / "lb" / f"{primary_id}_QS" / "Season 5" / "Month 1"
+    month_dir.mkdir(parents=True)
+    (month_dir / "data.txt").write_text(
+        f"Elo Leaderboard\nSenko 600 {player_id}\nCharlie 500 {inactive_id}\n",
+        encoding="utf-8",
+    )
+    (month_dir / "games.txt").write_text(
+        f"Games Leaderboard\nSenko 15 {player_id}\nCharlie 0 {inactive_id}\n",
+        encoding="utf-8",
+    )
+    (month_dir / "w.txt").write_text(
+        f"Wins Leaderboard\nSenko 10 {player_id}\nCharlie 0 {inactive_id}\n",
+        encoding="utf-8",
+    )
+    (month_dir / "l.txt").write_text(
+        f"Losses Leaderboard\nSenko 5 {player_id}\nCharlie 0 {inactive_id}\n",
+        encoding="utf-8",
+    )
+
+    scdb.set_local_decay_log_channel_id(primary_id, 9701)
+    scdb.set_local_decay_log_channel_id(secondary_id, 9702)
+    ch_primary = _make_fake_channel(9701, "primary-decay")
+    ch_secondary = _make_fake_channel(9702, "secondary-decay")
+    ch_map = {9701: ch_primary, 9702: ch_secondary}
+
+    author = SimpleNamespace(id=42, mention="<@42>")
+    sent_message = SimpleNamespace(
+        id=55555,
+        add_reaction=AsyncMock(),
+        edit=AsyncMock(),
+    )
+
+    async def _fake_wait_for(event, *, timeout, check):
+        assert event == "reaction_add"
+        assert timeout == 300.0
+        # Before reaction confirms, nothing has been sent to real channels.
+        ch_primary.send.assert_not_awaited()
+        ch_secondary.send.assert_not_awaited()
+        reaction = SimpleNamespace(
+            emoji=decay_preview.YES_EMOJI,
+            message=sent_message,
+        )
+        assert check(reaction, author) is True
+        return reaction, author
+
+    bot = SimpleNamespace(
+        get_channel=lambda cid: ch_map.get(cid),
+        fetch_channel=AsyncMock(side_effect=RuntimeError("not found")),
+        get_guild=lambda gid: SimpleNamespace(name=f"Guild-{gid}"),
+        wait_for=_fake_wait_for,
+    )
+    monkeypatch.setattr(decay_preview, "bot_log", AsyncMock())
+
+    cog = decay_preview.PrivateDecayPreviewCog(bot)
+    ctx = SimpleNamespace(
+        guild=SimpleNamespace(id=PRIVATE_GUILD_ID),
+        author=author,
+        send=AsyncMock(return_value=sent_message),
+    )
+
+    _run(cog.decay_resend.callback(cog, ctx, secondary_id))
+
+    # Plain-text preview (changed + separate inactive message) & confirmation (no embeds), each <= 2000 chars.
+    assert ctx.send.await_count >= 3
+    for call in ctx.send.await_args_list:
+        assert "embed" not in call.kwargs
+        content = call.kwargs.get("content") or ""
+        assert 0 < len(content) <= 2000
+
+    preview_msg = ctx.send.await_args_list[0].kwargs["content"]
+    assert "**Content to be sent:**" in preview_msg
+    assert "**Elo Decay Applied (automatic)**" in preview_msg
+    assert "Elo decay has been applied automatically" in preview_msg
+    assert "**Season/Month transition:** Season 5, Month 1 -> Season 5, Month 2" in preview_msg
+    assert "1. Senko 600->550 (-50, 15 games); Platinum -> Gold" in preview_msg
+    assert "Charlie" not in preview_msg
+
+    inactive_msg = ctx.send.await_args_list[1].kwargs["content"]
+    assert "Unchanged Players (Inactive" in inactive_msg
+    assert "1. Charlie 500" in inactive_msg
+    assert "unchanged - inactive" not in inactive_msg
+
+    confirm_msg = ctx.send.await_args_list[-1].kwargs["content"]
+    assert "I will send" in confirm_msg
+    assert "#primary-decay (9701)" in confirm_msg
+    assert "#secondary-decay (9702)" in confirm_msg
+    assert f"of server **QS** (`{primary_id}`)" in confirm_msg
+    assert "within 5 minutes" in confirm_msg
+    sent_message.add_reaction.assert_any_await(decay_preview.YES_EMOJI)
+    sent_message.add_reaction.assert_any_await(decay_preview.NO_EMOJI)
+
+    # Changed embed + separate inactive embed posted to both Primary and Secondary.
+    assert ch_primary.send.await_count == 2
+    assert ch_secondary.send.await_count == 2
+    pri_embed = ch_primary.send.await_args_list[0].kwargs["embed"]
+    sec_embed = ch_secondary.send.await_args_list[0].kwargs["embed"]
+    assert f"1. <@{player_id}>: 600 -> 550 (-50) | Games this month: 15; Platinum -> Gold" in pri_embed.description
+    assert "**File export log:**" not in pri_embed.description
+    assert "**File export log:**" not in sec_embed.description
+    assert "File export log" not in preview_msg
+
+    pri_inactive_embed = ch_primary.send.await_args_list[1].kwargs["embed"]
+    sec_inactive_embed = ch_secondary.send.await_args_list[1].kwargs["embed"]
+    assert pri_inactive_embed.title == "Unchanged Players (Inactive)"
+    assert f"1. <@{inactive_id}>: 500" in pri_inactive_embed.description
+    assert "unchanged - inactive" not in pri_inactive_embed.description
+    assert sec_inactive_embed.title == "Unchanged Players (Inactive)"
+
+    # Verify DB was NOT modified.
+    with elo_db.db_connection(primary_id) as (_conn, cursor):
+        cursor.execute("SELECT elo FROM players WHERE id=?", (player_id,))
+        assert cursor.fetchone()[0] == 550
+    assert elo_db.get_season_month(primary_id) == (5, 2)

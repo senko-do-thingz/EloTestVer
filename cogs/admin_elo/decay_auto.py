@@ -44,15 +44,12 @@ from db.elo_db import (
     list_all_guild_ids,
 )
 from db.server_control_db import get_group_guild_ids, get_server_state
-from utils import (
-    sync_league_roles_for_group,
-    write_decay_league_changes_file,
-)
+from utils import sync_league_roles_for_group
 from utils.elo_decay import (
     DECAY_AUTO_RUN_TIME_UTC,
-    announce_decay_league_changes_for_group,
     apply_elo_decay_in_transaction,
     build_decay_summary_lines,
+    build_inactive_decay_embeds,
     chunk_decay_summary,
     export_month_snapshot,
     export_season_overall,
@@ -127,22 +124,11 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
             description=(
                 f"{season_end_notice(old_season, auto_clear_registrations=True)}\n\n"
                 f"**Season/Month transition:** Season {old_season}, Month {old_month} "
-                f"-> Season {new_season}, Month {new_month}\n\n"
-                f"**File export log:**\n- {month_log_line}\n- {overall_log_line}\n"
-                f"- {purge_log_line}\n- {c_reg_log_line}"
-            ),
-            color=discord.Color.blue(),
-        )
-        secondary_embed = discord.Embed(
-            title="Season Complete - Elo Decay Skipped",
-            description=(
-                f"{season_end_notice(old_season, auto_clear_registrations=True)}\n\n"
-                f"**Season/Month transition:** Season {old_season}, Month {old_month} "
                 f"-> Season {new_season}, Month {new_month}"
             ),
             color=discord.Color.blue(),
         )
-        await post_decay_log(bot, guild_id, embed, secondary_embed=secondary_embed)
+        await post_decay_log(bot, guild_id, embed)
         await bot_log(
             bot,
             guild_id,
@@ -152,6 +138,7 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
                 "Season/Month": f"{old_season}/{old_month} -> {new_season}/{new_month}",
                 "Month export": month_log_line,
                 "Overall export": overall_log_line,
+                "History purge": purge_log_line,
                 "Registration cleanup": c_reg_log_line,
             },
         )
@@ -160,11 +147,19 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
     # 2b. Regular month: apply Elo decay + reset monthly counts, exactly
     # like a manual -decay confirmation would, just without the prompt.
     with db_connection(guild_id) as (conn, cursor):
-        cursor.execute("SELECT id, name, games_won, games_lost FROM players")
+        cursor.execute(
+            "SELECT id, name, elo, games_won, games_lost, games_played_this_month FROM players"
+        )
+        rows = cursor.fetchall()
         player_info = {
             str(pid): (name, int(gw) + int(gl))
-            for pid, name, gw, gl in cursor.fetchall()
+            for pid, name, _elo, gw, gl, _gpm in rows
         }
+        inactive_players = [
+            (str(pid), int(elo))
+            for pid, _name, elo, _gw, _gl, gpm in rows
+            if not gpm
+        ]
         changes = apply_elo_decay_in_transaction(cursor)
         cursor.execute("UPDATE players SET games_played_this_month=0")
         old_season, old_month, new_season, new_month = advance_season_month_cursor(
@@ -174,22 +169,17 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
 
     lb_cache_invalidate(guild_id)
 
-    import tempfile as _tempfile
-    tmp_fd, league_changes_file = _tempfile.mkstemp(suffix=".txt", prefix="league_changes_")
-    os.close(tmp_fd)
-    write_decay_league_changes_file(
-        guild_id, changes, player_info, league_changes_file
-    )
     if guild is not None:
         lb_cache_rebuild(bot, guild_id)
         await sync_league_roles_for_group(
             bot, guild, silent=True, include_inactive_report_guild=True
         )
-    await announce_decay_league_changes_for_group(bot, guild_id, league_changes_file)
 
     purge_log_line = await purge_old_match_history(bot, guild_id, new_season, new_month)
 
-    summary_lines = build_decay_summary_lines(changes)
+    summary_lines = build_decay_summary_lines(
+        changes, guild_id=guild_id, player_info=player_info
+    )
     summary_chunks = chunk_decay_summary(summary_lines)
 
     embed = discord.Embed(
@@ -199,23 +189,11 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
             "have been reset.\n\n"
             f"**Season/Month transition:** Season {old_season}, Month {old_month} "
             f"-> Season {new_season}, Month {new_month}\n\n"
-            f"**File export log:**\n- {month_log_line}\n- {purge_log_line}\n\n"
             f"{summary_chunks[0]}"
         ),
         color=discord.Color.green(),
     )
-    secondary_embed = discord.Embed(
-        title="Elo Decay Applied (automatic)",
-        description=(
-            "Elo decay has been applied automatically, and monthly stats "
-            "have been reset.\n\n"
-            f"**Season/Month transition:** Season {old_season}, Month {old_month} "
-            f"-> Season {new_season}, Month {new_month}\n\n"
-            f"{summary_chunks[0]}"
-        ),
-        color=discord.Color.green(),
-    )
-    await post_decay_log(bot, guild_id, embed, secondary_embed=secondary_embed)
+    await post_decay_log(bot, guild_id, embed)
     for chunk in summary_chunks[1:]:
         await post_decay_log(
             bot,
@@ -226,6 +204,8 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
                 color=discord.Color.green(),
             ),
         )
+    for inactive_embed in build_inactive_decay_embeds(inactive_players):
+        await post_decay_log(bot, guild_id, inactive_embed)
 
     await bot_log(
         bot,
@@ -235,7 +215,9 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
         fields={
             "Season/Month": f"{old_season}/{old_month} -> {new_season}/{new_month}",
             "Players affected": str(len(changes)),
+            "Inactive players": str(len(inactive_players)),
             "Month export": month_log_line,
+            "History purge": purge_log_line,
         },
     )
 

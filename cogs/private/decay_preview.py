@@ -9,7 +9,7 @@ Never mutates any database and never sends messages outside ctx.channel.
 
 from __future__ import annotations
 
-import json
+import asyncio
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -18,31 +18,33 @@ from dataclasses import dataclass
 import discord
 from discord.ext import commands
 
+from config import NO_EMOJI, YES_EMOJI
 from db.elo_db import find_physical_db_path
 from db.server_control_db import (
+    get_group_decay_log_targets,
     get_group_guild_ids,
-    get_local_announce_channel_ids,
     get_local_decay_log_channel_info,
-    get_meta,
     get_server_state,
-    is_linked_secondary,
     resolve_canonical_guild_id,
 )
 from utils import PRIVATE_GUILD_ID, is_admin
 from utils.elo_decay import (
     _step_back_one_month,
     apply_elo_decay_in_transaction,
+    build_decay_summary_lines,
+    build_inactive_decay_embeds,
     calculate_decayed_elo,
     chunk_decay_summary,
+    post_decay_log,
     season_end_notice,
     two_months_before,
 )
 from utils.lb_archive import get_lb_root, read_leaderboard_rows
 from utils.league import (
-    _announce_migrated_key,
     _league_sort_key,
     pick_league_name_for_elo,
 )
+from utils.logger import bot_log
 from utils.private_guard import is_private_allowed
 
 _NO_MENTIONS = discord.AllowedMentions.none()
@@ -150,51 +152,29 @@ def _read_private_log_channel_id_readonly() -> int | None:
         return None
 
 
-def _read_announce_channel_ids_readonly(guild_id: int) -> list[int]:
-    """Read a guild's -lannounce channel IDs without triggering DB migrations."""
-    gid = int(guild_id)
-    local_ids = get_local_announce_channel_ids(gid)
-    if local_ids:
-        return local_ids
-    if is_linked_secondary(gid):
+def _chunk_plain_text(text: str, *, max_len: int = 1950) -> list[str]:
+    """Split a plain-text message cleanly on line boundaries within Discord's 2000-char limit."""
+    if not text:
         return []
-    if get_meta(_announce_migrated_key(gid)) == "1":
-        return []
-    db_path = find_physical_db_path(gid)
-    if not db_path or not os.path.isfile(db_path):
-        return []
-    try:
-        with _readonly_sqlite(db_path) as (_conn, cursor):
-            if not _table_exists(cursor, "settings"):
-                return []
-            cols = _table_columns(cursor, "settings")
-            ids_col = (
-                "league_announce_channel_ids"
-                if "league_announce_channel_ids" in cols
-                else "NULL"
-            )
-            legacy_col = (
-                "league_announce_channel_id"
-                if "league_announce_channel_id" in cols
-                else "NULL"
-            )
-            cursor.execute(
-                f"SELECT {ids_col}, {legacy_col} FROM settings WHERE guild_id=?",
-                (gid,),
-            )
-            row = cursor.fetchone()
-            if not row:
-                return []
-            if row[0]:
-                try:
-                    return [int(x) for x in json.loads(row[0])]
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    return []
-            if row[1] is not None:
-                return [int(row[1])]
-    except sqlite3.Error:
-        return []
-    return []
+    chunks: list[str] = []
+    current = ""
+    for line in text.splitlines():
+        while len(line) > max_len:
+            part = line[:max_len]
+            line = line[max_len:]
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(part)
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > max_len:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def _build_preview_change_lines(
@@ -210,7 +190,9 @@ def _build_preview_change_lines(
     """
     lines: list[str] = []
     league_change_count = 0
-    for player_id_raw, old_elo, new_elo, games_played in changes:
+    for idx, (player_id_raw, old_elo, new_elo, games_played) in enumerate(
+        changes, start=1
+    ):
         pid = str(player_id_raw)
         info = player_info.get(pid)
         raw_name = info[0] if info is not None else pid
@@ -221,7 +203,7 @@ def _build_preview_change_lines(
         delta_text = f"+{delta}" if delta >= 0 else str(delta)
         games_label = "game" if int(games_played) == 1 else "games"
         line = (
-            f"{safe_name} {int(old_elo)}->{int(new_elo)} "
+            f"{idx}. {safe_name} {int(old_elo)}->{int(new_elo)} "
             f"({delta_text}, {int(games_played)} {games_label})"
         )
 
@@ -238,6 +220,16 @@ def _build_preview_change_lines(
 
         lines.append(line)
     return lines, league_change_count
+
+
+def _build_preview_inactive_lines(
+    inactive_players: list[tuple[str, str, int]],
+) -> list[str]:
+    """Build numbered preview lines for inactive players (0 games this month)."""
+    return [
+        f"{idx}. {discord.utils.escape_markdown(str(name))} {int(elo)}"
+        for idx, (_pid, name, elo) in enumerate(inactive_players, start=1)
+    ]
 
 
 def _format_file_size(path: str) -> str:
@@ -349,11 +341,14 @@ def _reconstruct_last_month_changes(
 ) -> tuple[
     list[tuple[str, int, int, int]],
     dict[str, tuple[str, int]],
+    list[tuple[str, str, int]],
     str | None,
 ]:
     """Reconstruct decay changes from lb/<id>/Season <S>/Month <M>/ files.
 
-    Returns (changes, player_info, warning_note).
+    Returns (changes, player_info, inactive_players, warning_note) where
+    inactive_players is a list of (player_id, name, elo) for players with
+    0 games played that month.
     """
     data_path = os.path.join(month_dir, "data.txt")
     games_path = os.path.join(month_dir, "games.txt")
@@ -361,7 +356,7 @@ def _reconstruct_last_month_changes(
     losses_path = os.path.join(month_dir, "l.txt")
 
     if not os.path.isdir(month_dir):
-        return [], {}, f"Snapshot folder not found: `{month_dir}/`."
+        return [], {}, [], f"Snapshot folder not found: `{month_dir}/`."
 
     data_rows = read_leaderboard_rows(data_path)
     games_rows = read_leaderboard_rows(games_path)
@@ -372,6 +367,7 @@ def _reconstruct_last_month_changes(
         return (
             [],
             {},
+            [],
             f"Missing or empty `data.txt` / `games.txt` in `{month_dir}/`.",
         )
 
@@ -400,9 +396,11 @@ def _reconstruct_last_month_changes(
 
     changes: list[tuple[str, int, int, int]] = []
     player_info: dict[str, tuple[str, int]] = {}
+    inactive_players: list[tuple[str, str, int]] = []
     for pid, (name, old_elo) in elo_by_id.items():
         games_played = games_by_id.get(pid, 0)
         if games_played <= 0:
+            inactive_players.append((pid, name, old_elo))
             continue
         new_elo = calculate_decayed_elo(old_elo, games_played)
         changes.append((pid, old_elo, new_elo, games_played))
@@ -420,7 +418,7 @@ def _reconstruct_last_month_changes(
         warning = (
             f"Skipped {skipped_without_id} archive row(s) without Discord IDs."
         )
-    return changes, player_info, warning
+    return changes, player_info, inactive_players, warning
 
 
 class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
@@ -512,9 +510,11 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
 
             changes: list[tuple[str, int, int, int]] = []
             player_info: dict[str, tuple[str, int]] = {}
+            inactive_players: list[tuple[str, str, int]] = []
             primary_embed: discord.Embed | None = None
             secondary_embed: discord.Embed | None = None
             cont_embeds: list[discord.Embed] = []
+            inactive_preview_embeds: list[discord.Embed] = []
             league_change_count = 0
             cross_check_lines: list[str] = []
 
@@ -572,26 +572,31 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                         description=(
                             f"{season_end_notice(season, auto_clear_registrations=True)}\n\n"
                             f"**Season/Month transition:** Season {season}, Month {month} "
-                            f"-> Season {new_season}, Month {new_month}\n\n"
-                            f"**File export log:**\n- {month_log_line}\n"
-                            f"- {overall_log_line}\n- {purge_log_line}\n- {c_reg_log_line}"
-                        ),
-                        color=discord.Color.blue(),
-                    )
-                    secondary_embed = discord.Embed(
-                        title="Season Complete - Elo Decay Skipped",
-                        description=(
-                            f"{season_end_notice(season, auto_clear_registrations=True)}\n\n"
-                            f"**Season/Month transition:** Season {season}, Month {month} "
                             f"-> Season {new_season}, Month {new_month}"
                         ),
                         color=discord.Color.blue(),
+                    )
+                    secondary_embed = primary_embed
+                    cross_check_lines.extend(
+                        [
+                            f"- {month_log_line}",
+                            f"- {overall_log_line}",
+                            f"- {purge_log_line}",
+                            f"- {c_reg_log_line}",
+                        ]
                     )
                 else:
                     if _table_exists(cursor, "players"):
                         changes = apply_elo_decay_in_transaction(
                             cursor, apply=False
                         )
+                        cursor.execute(
+                            "SELECT id, name, elo FROM players WHERE games_played_this_month = 0"
+                        )
+                        inactive_players = [
+                            (str(pid), str(pname), int(elo))
+                            for pid, pname, elo in cursor.fetchall()
+                        ]
                     player_info = {
                         pid: (info[0], info[2])
                         for pid, info in db_players.items()
@@ -609,23 +614,13 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                             f"-> Season {new_season}, Month {new_month}\n"
                             f"**Stats:** {len(changes)} decayed player(s), "
                             f"{league_change_count} league change(s)\n\n"
-                            f"**File export log:**\n- {month_log_line}\n- {purge_log_line}\n\n"
                             f"{summary_chunks[0]}"
                         ),
                         color=discord.Color.green(),
                     )
-                    secondary_embed = discord.Embed(
-                        title="Elo Decay Applied (automatic)",
-                        description=(
-                            "Elo decay has been applied automatically, and monthly stats "
-                            "have been reset.\n\n"
-                            f"**Season/Month transition:** Season {season}, Month {month} "
-                            f"-> Season {new_season}, Month {new_month}\n"
-                            f"**Stats:** {len(changes)} decayed player(s), "
-                            f"{league_change_count} league change(s)\n\n"
-                            f"{summary_chunks[0]}"
-                        ),
-                        color=discord.Color.green(),
+                    secondary_embed = primary_embed
+                    cross_check_lines.extend(
+                        [f"- {month_log_line}", f"- {purge_log_line}"]
                     )
                     for chunk in summary_chunks[1:]:
                         cont_embeds.append(
@@ -635,6 +630,24 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                                 color=discord.Color.green(),
                             )
                         )
+                    if inactive_players:
+                        inactive_lines = _build_preview_inactive_lines(inactive_players)
+                        for idx, ichunk in enumerate(chunk_decay_summary(inactive_lines, max_len=3500)):
+                            inactive_preview_embeds.append(
+                                discord.Embed(
+                                    title="Unchanged Players (Inactive)"
+                                    if idx == 0
+                                    else "Unchanged Players (Inactive, cont.)",
+                                    description=(
+                                        f"The following {len(inactive_players)} "
+                                        f"{'player' if len(inactive_players) == 1 else 'players'} "
+                                        f"had 0 games played this month, so their Elo remained unchanged:\n\n{ichunk}"
+                                        if idx == 0
+                                        else ichunk
+                                    ),
+                                    color=discord.Color.light_grey(),
+                                )
+                            )
             else:
                 prev = _step_back_one_month(season, month, max_month)
                 if prev is None:
@@ -683,25 +696,14 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                         description=(
                             f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
                             f"**Season/Month transition:** Season {prev_season}, Month {prev_month} "
-                            f"-> Season {season}, Month {month}\n\n"
-                            f"**File export log:**\n"
-                            f"- Snapshot folder `{month_dir}/` (exists: {month_exists})\n"
-                            f"- Overall folder `{overall_dir}/` (exists: {overall_exists})"
-                        ),
-                        color=discord.Color.blue(),
-                    )
-                    secondary_embed = discord.Embed(
-                        title="Season Complete - Elo Decay Skipped",
-                        description=(
-                            f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
-                            f"**Season/Month transition:** Season {prev_season}, Month {prev_month} "
                             f"-> Season {season}, Month {month}"
                         ),
                         color=discord.Color.blue(),
                     )
+                    secondary_embed = primary_embed
                 else:
-                    changes, player_info, warning = _reconstruct_last_month_changes(
-                        month_dir, db_players
+                    changes, player_info, inactive_players, warning = (
+                        _reconstruct_last_month_changes(month_dir, db_players)
                     )
                     if warning:
                         cross_check_lines.append(f"- Warning: {warning}")
@@ -748,24 +750,11 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                             f"-> Season {season}, Month {month}\n"
                             f"**Stats:** {len(changes)} decayed player(s), "
                             f"{league_change_count} league change(s)\n\n"
-                            f"**File export log:**\n- Reconstructed from `{month_dir}/`\n\n"
                             f"{summary_chunks[0]}"
                         ),
                         color=discord.Color.green(),
                     )
-                    secondary_embed = discord.Embed(
-                        title="Elo Decay Applied (automatic)",
-                        description=(
-                            "Elo decay has been applied automatically, and monthly stats "
-                            "have been reset.\n\n"
-                            f"**Season/Month transition:** Season {prev_season}, Month {prev_month} "
-                            f"-> Season {season}, Month {month}\n"
-                            f"**Stats:** {len(changes)} decayed player(s), "
-                            f"{league_change_count} league change(s)\n\n"
-                            f"{summary_chunks[0]}"
-                        ),
-                        color=discord.Color.green(),
-                    )
+                    secondary_embed = primary_embed
                     for chunk in summary_chunks[1:]:
                         cont_embeds.append(
                             discord.Embed(
@@ -774,6 +763,24 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                                 color=discord.Color.green(),
                             )
                         )
+                    if inactive_players:
+                        inactive_lines = _build_preview_inactive_lines(inactive_players)
+                        for idx, ichunk in enumerate(chunk_decay_summary(inactive_lines, max_len=3500)):
+                            inactive_preview_embeds.append(
+                                discord.Embed(
+                                    title="Unchanged Players (Inactive)"
+                                    if idx == 0
+                                    else "Unchanged Players (Inactive, cont.)",
+                                    description=(
+                                        f"The following {len(inactive_players)} "
+                                        f"{'player' if len(inactive_players) == 1 else 'players'} "
+                                        f"had 0 games played this month, so their Elo remained unchanged:\n\n{ichunk}"
+                                        if idx == 0
+                                        else ichunk
+                                    ),
+                                    color=discord.Color.light_grey(),
+                                )
+                            )
 
         # Routing & permission checks across all active servers in the group.
         primary_decay_check: _ChannelCheck | None = None
@@ -795,30 +802,12 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 else "Secondary -decay_setup",
                 source=source,
                 require_embed_links=True,
-                require_attach_files=is_primary,
+                require_attach_files=False,
             )
             if is_primary:
                 primary_decay_check = check
             else:
                 secondary_decay_checks.append(check)
-
-        announce_checks: list[_ChannelCheck] = []
-        seen_announce_cids: set[int] = set()
-        for gid in active_guild_ids:
-            for cid in _read_announce_channel_ids_readonly(gid):
-                if cid in seen_announce_cids:
-                    continue
-                seen_announce_cids.add(cid)
-                announce_checks.append(
-                    await _resolve_and_check_channel(
-                        self.bot,
-                        gid,
-                        cid,
-                        role_label=f"-lannounce (guild {gid})",
-                        require_embed_links=False,
-                        require_attach_files=False,
-                    )
-                )
 
         backup_cid = _read_private_log_channel_id_readonly()
         backup_check = await _resolve_and_check_channel(
@@ -853,15 +842,6 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 f"[source: {src_text}] - {chk.status}"
             )
 
-        if announce_checks:
-            announce_route_lines = [
-                f"- Guild `{chk.guild_id}`: "
-                f"{_format_channel_label(chk.channel, chk.channel_id)} - {chk.status}"
-                for chk in announce_checks
-            ]
-        else:
-            announce_route_lines = ["- No active `-lannounce` channels configured."]
-
         backup_line = (
             f"- {_format_channel_label(backup_check.channel, backup_check.channel_id)} "
             f"- {backup_check.status}\n"
@@ -885,12 +865,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             inline=False,
         )
         report_embed.add_field(
-            name="League Announce Channels (-lannounce)",
-            value="\n".join(announce_route_lines)[:1024],
-            inline=False,
-        )
-        report_embed.add_field(
-            name="DB Backup (-log on private server)",
+            name="DB Backup & Decay Files (-log on private server)",
             value=backup_line[:1024],
             inline=False,
         )
@@ -931,7 +906,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 allowed_mentions=_NO_MENTIONS,
             )
 
-        if cont_embeds:
+        if cont_embeds or inactive_preview_embeds:
             all_decay_labels = []
             if primary_decay_check and primary_decay_check.channel_id is not None:
                 all_decay_labels.append(
@@ -955,6 +930,350 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                     embed=cont_embed,
                     allowed_mentions=_NO_MENTIONS,
                 )
+            for idx, inactive_embed in enumerate(inactive_preview_embeds, start=1):
+                await ctx.send(
+                    content=f"[Preview -> Primary & Secondary (inactive {idx}/{len(inactive_preview_embeds)}): {cont_target_text}]",
+                    embed=inactive_embed,
+                    allowed_mentions=_NO_MENTIONS,
+                )
+
+    @commands.command(
+        name="decay_resend",
+        hidden=True,
+        help="Reconstruct and resend the last monthly decay log without modifying any DB/Elo data (private server only).",
+        usage="-decay_resend <server_id>",
+    )
+    @commands.check(is_admin)
+    async def decay_resend(
+        self,
+        ctx: commands.Context,
+        server_id: int,
+    ) -> None:
+        if not is_private_allowed(ctx.guild):
+            return
+
+        canonical_id = resolve_canonical_guild_id(server_id)
+        db_path = find_physical_db_path(canonical_id)
+        if not db_path or not os.path.isfile(db_path):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Database Not Found",
+                    description=(
+                        f"No database file was found for server `{server_id}` "
+                        f"(canonical Primary `{canonical_id}`)."
+                    ),
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+            return
+
+        targets = get_group_decay_log_targets(canonical_id)
+        if not targets:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="No Decay Log Channels Configured",
+                    description=(
+                        f"No active `-decay_setup` channels were found for server "
+                        f"`{server_id}` (canonical Primary `{canonical_id}`)."
+                    ),
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+            return
+
+        with _readonly_sqlite(db_path) as (_conn, cursor):
+            season, month, max_month, nickname = _read_settings_readonly(
+                cursor, canonical_id
+            )
+            leagues = _read_leagues_readonly(cursor)
+            db_players: dict[str, tuple[str, int, int]] = {}
+            if _table_exists(cursor, "players"):
+                cursor.execute(
+                    "SELECT id, name, elo, games_won, games_lost FROM players"
+                )
+                for pid, pname, elo, gw, gl in cursor.fetchall():
+                    db_players[str(pid)] = (
+                        str(pname),
+                        int(elo),
+                        int(gw) + int(gl),
+                    )
+
+        prev = _step_back_one_month(season, month, max_month)
+        if prev is None:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Cannot Resolve Previous Month",
+                    description=(
+                        f"Current cursor is Season {season}, Month {month} "
+                        f"(max_month={max_month}). Could not step back one month."
+                    ),
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+            return
+
+        prev_season, prev_month = prev
+        lb_root = get_lb_root(canonical_id)
+        month_dir = os.path.join(
+            lb_root, f"Season {prev_season}", f"Month {prev_month}"
+        )
+        overall_dir = os.path.join(lb_root, f"Season {prev_season}", "Overall")
+        was_last_month = (
+            max_month is not None and prev_month >= max_month
+        ) or os.path.isdir(overall_dir)
+
+        transition_label = (
+            f"Season {prev_season}, Month {prev_month} -> Season {season}, Month {month}"
+        )
+        cont_embeds: list[discord.Embed] = []
+        inactive_embeds: list[discord.Embed] = []
+        inactive_preview_text: str | None = None
+        affected_count = 0
+        inactive_count = 0
+
+        if was_last_month:
+            primary_embed = discord.Embed(
+                title="Season Complete - Elo Decay Skipped",
+                description=(
+                    f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
+                    f"**Season/Month transition:** {transition_label}"
+                ),
+                color=discord.Color.blue(),
+            )
+            secondary_embed = primary_embed
+            preview_text = (
+                "**Content to be sent:**\n"
+                "**Season Complete - Elo Decay Skipped**\n"
+                f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
+                f"**Season/Month transition:** {transition_label}"
+            )
+        else:
+            changes, player_info, inactive_players, warning = (
+                _reconstruct_last_month_changes(month_dir, db_players)
+            )
+            if not changes and not inactive_players and warning:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Snapshot Not Available",
+                        description=warning,
+                        color=discord.Color.red(),
+                    ),
+                    allowed_mentions=_NO_MENTIONS,
+                )
+                return
+
+            affected_count = len(changes)
+            inactive_count = len(inactive_players)
+            summary_lines = build_decay_summary_lines(
+                changes, player_info=player_info, leagues=leagues
+            )
+            summary_chunks = chunk_decay_summary(summary_lines, max_len=3400)
+            primary_embed = discord.Embed(
+                title="Elo Decay Applied (automatic)",
+                description=(
+                    "Elo decay has been applied automatically, and monthly stats "
+                    "have been reset.\n\n"
+                    f"**Season/Month transition:** {transition_label}\n\n"
+                    f"{summary_chunks[0]}"
+                ),
+                color=discord.Color.green(),
+            )
+            secondary_embed = primary_embed
+            for chunk in summary_chunks[1:]:
+                cont_embeds.append(
+                    discord.Embed(
+                        title="Elo Decay Applied (automatic, cont.)",
+                        description=chunk,
+                        color=discord.Color.green(),
+                    )
+                )
+            inactive_embeds = build_inactive_decay_embeds(
+                [(pid, elo) for pid, _name, elo in inactive_players]
+            )
+
+            preview_lines, _league_count = _build_preview_change_lines(
+                changes, player_info, leagues
+            )
+            changes_block = (
+                "\n".join(preview_lines)
+                if preview_lines
+                else "No player had games played this month, so no Elo was decayed."
+            )
+            preview_text = (
+                "**Content to be sent:**\n"
+                "**Elo Decay Applied (automatic)**\n"
+                "Elo decay has been applied automatically, and monthly stats "
+                "have been reset.\n\n"
+                f"**Season/Month transition:** {transition_label}\n\n"
+                f"**Elo & League changes ({affected_count} "
+                f"{'player' if affected_count == 1 else 'players'}):**\n"
+                f"{changes_block}"
+            )
+            if inactive_players:
+                inactive_preview_lines = _build_preview_inactive_lines(inactive_players)
+                inactive_preview_text = (
+                    f"**Unchanged Players (Inactive - 0 games this month, {inactive_count} "
+                    f"{'player' if inactive_count == 1 else 'players'}):**\n"
+                    + "\n".join(inactive_preview_lines)
+                )
+
+        target_lines: list[str] = []
+        channel_labels: list[str] = []
+        for target_gid, cid, is_primary in targets:
+            ch = self.bot.get_channel(cid)
+            ch_label = _format_channel_label(ch, cid)
+            channel_labels.append(ch_label)
+            role_tag = "Primary" if is_primary else "Secondary"
+            target_guild = self.bot.get_guild(target_gid)
+            gname = (
+                nickname
+                if (is_primary and nickname)
+                else (target_guild.name if target_guild is not None else str(target_gid))
+            )
+            target_lines.append(
+                f"- {role_tag} **{gname}** (`{target_gid}`): {ch_label}"
+            )
+        target_summary = "\n".join(target_lines)
+
+        primary_guild = self.bot.get_guild(canonical_id)
+        display_nickname = (
+            nickname
+            or (primary_guild.name if primary_guild is not None else str(canonical_id))
+        )
+        total_embeds = 1 + len(cont_embeds) + len(inactive_embeds)
+        if was_last_month:
+            payload_desc = (
+                f"the Season {prev_season} completion notice "
+                f"({total_embeds} {'embed' if total_embeds == 1 else 'embeds'})"
+            )
+        else:
+            inactive_part = (
+                f", {inactive_count} inactive"
+                if inactive_count > 0
+                else ""
+            )
+            payload_desc = (
+                f"the Season {prev_season}, Month {prev_month} decay log "
+                f"({affected_count} decayed{inactive_part}, "
+                f"{total_embeds} {'embed' if total_embeds == 1 else 'embeds'})"
+            )
+        channels_text = ", ".join(channel_labels)
+
+        # Send detailed content preview as plain text messages (auto-chunked
+        # within Discord's 2000-char limit) instead of embeds. Inactive players
+        # are sent in a separate message right after the last changed player.
+        for chunk in _chunk_plain_text(preview_text, max_len=1950):
+            await ctx.send(content=chunk, allowed_mentions=_NO_MENTIONS)
+        if inactive_preview_text:
+            for chunk in _chunk_plain_text(inactive_preview_text, max_len=1950):
+                await ctx.send(content=chunk, allowed_mentions=_NO_MENTIONS)
+
+        confirm_text = (
+            f"I will send **{payload_desc}** to **{channels_text}** "
+            f"of server **{display_nickname}** (`{canonical_id}`).\n"
+            f"Please react with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel "
+            "within 5 minutes.\n\n"
+            f"**Target `-decay_setup` channels:**\n{target_summary}\n\n"
+            "This action is strictly read-only on the database and will NOT "
+            "modify Elo or stats."
+        )
+        confirm_chunks = _chunk_plain_text(confirm_text, max_len=1950)
+        for extra_confirm in confirm_chunks[:-1]:
+            await ctx.send(content=extra_confirm, allowed_mentions=_NO_MENTIONS)
+        message = await ctx.send(
+            content=confirm_chunks[-1],
+            allowed_mentions=_NO_MENTIONS,
+        )
+        await message.add_reaction(YES_EMOJI)
+        await message.add_reaction(NO_EMOJI)
+
+        def check(reaction, user):
+            return (
+                user == ctx.author
+                and str(reaction.emoji) in [YES_EMOJI, NO_EMOJI]
+                and reaction.message.id == message.id
+            )
+
+        try:
+            reaction, _ = await self.bot.wait_for(
+                "reaction_add", timeout=300.0, check=check
+            )
+            if str(reaction.emoji) == YES_EMOJI:
+                await post_decay_log(
+                    self.bot,
+                    canonical_id,
+                    primary_embed,
+                    secondary_embed=secondary_embed,
+                )
+                for cont_embed in cont_embeds:
+                    await post_decay_log(self.bot, canonical_id, cont_embed)
+                for inactive_embed in inactive_embeds:
+                    await post_decay_log(self.bot, canonical_id, inactive_embed)
+
+                await message.edit(
+                    content=(
+                        f"**Decay Log Resent**\n"
+                        f"Sent {total_embeds} decay log embed(s) for "
+                        f"**{transition_label}** to **{channels_text}** "
+                        f"of server **{display_nickname}** (`{canonical_id}`). "
+                        "No database or Elo data was modified."
+                    ),
+                    allowed_mentions=_NO_MENTIONS,
+                )
+                await bot_log(
+                    self.bot,
+                    canonical_id,
+                    "Command used: -decay_resend",
+                    level="WARNING",
+                    fields={
+                        "User": f"{ctx.author.mention} ({ctx.author.id})",
+                        "Transition": transition_label,
+                        "Embeds sent": str(total_embeds),
+                    },
+                )
+            else:
+                await message.edit(
+                    content="**Decay Resend Canceled**\nNo messages were sent.",
+                    allowed_mentions=_NO_MENTIONS,
+                )
+        except asyncio.TimeoutError:
+            await message.edit(
+                content=(
+                    "**Decay Resend Timed Out**\n"
+                    "Confirmation timed out after 5 minutes. No messages were sent."
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+
+    @decay_resend.error
+    async def decay_resend_error(
+        self, ctx: commands.Context, error: commands.CommandError
+    ) -> None:
+        if isinstance(error, commands.CheckFailure):
+            return
+        if not is_private_allowed(ctx.guild):
+            return
+        if isinstance(error, commands.MissingRequiredArgument):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Missing Argument",
+                    description="Usage: `-decay_resend <server_id>`.",
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
+        elif isinstance(error, commands.BadArgument):
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Bad Argument",
+                    description="Server ID must be a valid integer.",
+                    color=discord.Color.red(),
+                ),
+                allowed_mentions=_NO_MENTIONS,
+            )
 
     @decay_preview.error
     async def decay_preview_error(

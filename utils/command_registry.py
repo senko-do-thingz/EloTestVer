@@ -1186,6 +1186,25 @@ _register_many(
         summary="Read-only preview of monthly decay routing and changes",
     ),
     _cmd(
+        "decay_resend",
+        description=(
+            "Reconstruct the most recent monthly decay log from archived `lb/` "
+            "snapshots and resend the embed(s) to every active `-decay_setup` "
+            "channel in the server's group after confirmation. Never modifies "
+            "any database or Elo values."
+        ),
+        syntax="-decay_resend <server_id>",
+        slash_syntax="Not available as a slash command.",
+        permission="Elo Bot Manager",
+        examples=("-decay_resend 123456789012345678",),
+        admin=True,
+        private=True,
+        is_slash=False,
+        category="private",
+        scope="private",
+        summary="Resend the last monthly decay log after confirmation",
+    ),
+    _cmd(
         "hpbd",
         description="Send a happy-birthday message to a user in another server's #general channel.",
         syntax="-hpbd <@user> <server_id>",
