@@ -539,17 +539,26 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
 
     _run(cog.decay_resend.callback(cog, ctx, secondary_id))
 
-    confirm_embed = ctx.send.await_args.kwargs["embed"]
-    assert "I will send" in confirm_embed.description
-    assert "#primary-decay (9701)" in confirm_embed.description
-    assert "#secondary-decay (9702)" in confirm_embed.description
-    assert f"of server **QS** (`{primary_id}`)" in confirm_embed.description
-    assert "within 5 minutes" in confirm_embed.description
-    assert "**Content to be sent:**" in confirm_embed.description
-    assert "**Title:** Elo Decay Applied (automatic)" in confirm_embed.description
-    assert "Elo decay has been applied automatically" in confirm_embed.description
-    assert "**Season/Month transition:** Season 5, Month 1 -> Season 5, Month 2" in confirm_embed.description
-    assert "Senko 600->550 (-50, 15 games); Platinum -> Gold" in confirm_embed.description
+    # Plain-text preview & confirmation messages (no embeds), each <= 2000 chars.
+    assert ctx.send.await_count >= 2
+    for call in ctx.send.await_args_list:
+        assert "embed" not in call.kwargs
+        content = call.kwargs.get("content") or ""
+        assert 0 < len(content) <= 2000
+
+    preview_msg = ctx.send.await_args_list[0].kwargs["content"]
+    assert "**Content to be sent:**" in preview_msg
+    assert "**Elo Decay Applied (automatic)**" in preview_msg
+    assert "Elo decay has been applied automatically" in preview_msg
+    assert "**Season/Month transition:** Season 5, Month 1 -> Season 5, Month 2" in preview_msg
+    assert "Senko 600->550 (-50, 15 games); Platinum -> Gold" in preview_msg
+
+    confirm_msg = ctx.send.await_args_list[-1].kwargs["content"]
+    assert "I will send" in confirm_msg
+    assert "#primary-decay (9701)" in confirm_msg
+    assert "#secondary-decay (9702)" in confirm_msg
+    assert f"of server **QS** (`{primary_id}`)" in confirm_msg
+    assert "within 5 minutes" in confirm_msg
     sent_message.add_reaction.assert_any_await(decay_preview.YES_EMOJI)
     sent_message.add_reaction.assert_any_await(decay_preview.NO_EMOJI)
 

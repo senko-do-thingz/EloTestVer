@@ -151,6 +151,31 @@ def _read_private_log_channel_id_readonly() -> int | None:
         return None
 
 
+def _chunk_plain_text(text: str, *, max_len: int = 1950) -> list[str]:
+    """Split a plain-text message cleanly on line boundaries within Discord's 2000-char limit."""
+    if not text:
+        return []
+    chunks: list[str] = []
+    current = ""
+    for line in text.splitlines():
+        while len(line) > max_len:
+            part = line[:max_len]
+            line = line[max_len:]
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(part)
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > max_len:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def _build_preview_change_lines(
     changes: list[tuple[str, int, int, int]],
     player_info: dict[str, tuple[str, int]],
@@ -970,7 +995,6 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             f"Season {prev_season}, Month {prev_month} -> Season {season}, Month {month}"
         )
         cont_embeds: list[discord.Embed] = []
-        preview_chunks: list[str] = []
         affected_count = 0
 
         if was_last_month:
@@ -991,9 +1015,13 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 ),
                 color=discord.Color.blue(),
             )
-            preview_chunks = [
-                f"**Title:** Season Complete - Elo Decay Skipped\n{primary_embed.description}"
-            ]
+            preview_text = (
+                "**Content to be sent:**\n"
+                "**Season Complete - Elo Decay Skipped**\n"
+                f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
+                f"**Season/Month transition:** {transition_label}\n\n"
+                f"**File export log (Primary only):**\n- Exported `{month_dir}/` and `{overall_dir}/`"
+            )
         else:
             changes, player_info, warning = _reconstruct_last_month_changes(
                 month_dir, db_players
@@ -1013,7 +1041,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             summary_lines = build_decay_summary_lines(
                 changes, player_info=player_info, leagues=leagues
             )
-            summary_chunks = chunk_decay_summary(summary_lines)
+            summary_chunks = chunk_decay_summary(summary_lines, max_len=3400)
             primary_embed = discord.Embed(
                 title="Elo Decay Applied (automatic)",
                 description=(
@@ -1047,20 +1075,22 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             preview_lines, _league_count = _build_preview_change_lines(
                 changes, player_info, leagues
             )
-            raw_preview_chunks = chunk_decay_summary(preview_lines, max_len=2400)
-            preview_body_header = (
-                "**Title:** Elo Decay Applied (automatic)\n"
+            changes_block = (
+                "\n".join(preview_lines)
+                if preview_lines
+                else "No player had games played this month, so no Elo was decayed."
+            )
+            preview_text = (
+                "**Content to be sent:**\n"
+                "**Elo Decay Applied (automatic)**\n"
                 "Elo decay has been applied automatically, and monthly stats "
                 "have been reset.\n\n"
                 f"**Season/Month transition:** {transition_label}\n\n"
                 f"**File export log (Primary only):**\n- Archived standings in `{month_dir}/`\n\n"
                 f"**Elo & League changes ({affected_count} "
                 f"{'player' if affected_count == 1 else 'players'}):**\n"
+                f"{changes_block}"
             )
-            preview_chunks = [
-                f"{preview_body_header}{raw_preview_chunks[0]}",
-                *raw_preview_chunks[1:],
-            ]
 
         target_lines: list[str] = []
         channel_labels: list[str] = []
@@ -1099,35 +1129,25 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             )
         channels_text = ", ".join(channel_labels)
 
-        # Send any overflow preview chunks first so the reactable confirmation
-        # embed remains the most recent message.
-        for idx, extra_chunk in enumerate(preview_chunks[1:], start=2):
-            await ctx.send(
-                embed=discord.Embed(
-                    title=f"Decay Resend Content Preview ({idx}/{len(preview_chunks)})",
-                    description=extra_chunk,
-                    color=discord.Color.orange(),
-                ),
-                allowed_mentions=_NO_MENTIONS,
-            )
+        # Send detailed content preview as plain text messages (auto-chunked
+        # within Discord's 2000-char limit) instead of embeds.
+        for chunk in _chunk_plain_text(preview_text, max_len=1950):
+            await ctx.send(content=chunk, allowed_mentions=_NO_MENTIONS)
 
-        confirm_embed = discord.Embed(
-            title="Confirm Decay Log Resend",
-            description=(
-                f"I will send **{payload_desc}** to **{channels_text}** "
-                f"of server **{display_nickname}** (`{canonical_id}`).\n"
-                f"Please react with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel "
-                "within 5 minutes.\n\n"
-                f"**Transition:** {transition_label}\n"
-                f"**Target `-decay_setup` channels:**\n{target_summary}\n\n"
-                f"**Content to be sent:**\n{preview_chunks[0]}\n\n"
-                "This action is strictly read-only on the database and will NOT "
-                "modify Elo or stats."
-            ),
-            color=discord.Color.orange(),
+        confirm_text = (
+            f"I will send **{payload_desc}** to **{channels_text}** "
+            f"of server **{display_nickname}** (`{canonical_id}`).\n"
+            f"Please react with {YES_EMOJI} to confirm or {NO_EMOJI} to cancel "
+            "within 5 minutes.\n\n"
+            f"**Target `-decay_setup` channels:**\n{target_summary}\n\n"
+            "This action is strictly read-only on the database and will NOT "
+            "modify Elo or stats."
         )
+        confirm_chunks = _chunk_plain_text(confirm_text, max_len=1950)
+        for extra_confirm in confirm_chunks[:-1]:
+            await ctx.send(content=extra_confirm, allowed_mentions=_NO_MENTIONS)
         message = await ctx.send(
-            embed=confirm_embed,
+            content=confirm_chunks[-1],
             allowed_mentions=_NO_MENTIONS,
         )
         await message.add_reaction(YES_EMOJI)
@@ -1155,17 +1175,14 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                     await post_decay_log(self.bot, canonical_id, cont_embed)
 
                 await message.edit(
-                    embed=discord.Embed(
-                        title="Decay Log Resent",
-                        description=(
-                            f"Sent {total_embeds} decay log embed(s) for "
-                            f"**{transition_label}** to **{channels_text}** "
-                            f"of server **{display_nickname}** (`{canonical_id}`). "
-                            "No database or Elo data was modified.\n\n"
-                            f"**Targets:**\n{target_summary}"
-                        ),
-                        color=discord.Color.green(),
-                    )
+                    content=(
+                        f"**Decay Log Resent**\n"
+                        f"Sent {total_embeds} decay log embed(s) for "
+                        f"**{transition_label}** to **{channels_text}** "
+                        f"of server **{display_nickname}** (`{canonical_id}`). "
+                        "No database or Elo data was modified."
+                    ),
+                    allowed_mentions=_NO_MENTIONS,
                 )
                 await bot_log(
                     self.bot,
@@ -1180,19 +1197,16 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 )
             else:
                 await message.edit(
-                    embed=discord.Embed(
-                        title="Decay Resend Canceled",
-                        description="No messages were sent.",
-                        color=discord.Color.orange(),
-                    )
+                    content="**Decay Resend Canceled**\nNo messages were sent.",
+                    allowed_mentions=_NO_MENTIONS,
                 )
         except asyncio.TimeoutError:
             await message.edit(
-                embed=discord.Embed(
-                    title="Decay Resend Timed Out",
-                    description="Confirmation timed out after 5 minutes. No messages were sent.",
-                    color=discord.Color.orange(),
-                )
+                content=(
+                    "**Decay Resend Timed Out**\n"
+                    "Confirmation timed out after 5 minutes. No messages were sent."
+                ),
+                allowed_mentions=_NO_MENTIONS,
             )
 
     @decay_resend.error
