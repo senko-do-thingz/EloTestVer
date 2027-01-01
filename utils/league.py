@@ -1467,22 +1467,16 @@ async def sync_league_roles_for_group(
             conn.commit()
 
 
-def write_decay_league_changes_file(
+def compute_decay_league_change_lines(
     guild_id: int,
     changes: list[tuple[str, int, int, int]],
     player_info: dict[str, tuple[str, int]],
-    league_changes_file: str,
-) -> int:
-    """Compute pre-decay vs. post-decay league changes across the entire shared DB.
-
-    Unlike member-cached role sync (which skips players not in Primary's guild),
-    this ensures Secondary-only players on the shared leaderboard appear in the
-    consolidated monthly decay league-changes summary.
-    Returns the number of league transitions written.
-    """
+) -> list[str]:
+    """Compute formatted pre-decay vs. post-decay league change lines across
+    the shared DB without writing to disk."""
     leagues = get_leagues(guild_id)
     if not leagues or not changes:
-        return 0
+        return []
 
     lines: list[str] = []
     for player_id_raw, old_elo, new_elo, _games_this_month in changes:
@@ -1501,9 +1495,26 @@ def write_decay_league_changes_file(
         ):
             continue
         safe_name = discord.utils.escape_markdown(str(pname))
-        lines.append(f"**{safe_name}**: {old_league} -> {new_league}\n")
+        lines.append(f"**{safe_name}**: {old_league} -> {new_league}")
 
+    return lines
+
+
+def write_decay_league_changes_file(
+    guild_id: int,
+    changes: list[tuple[str, int, int, int]],
+    player_info: dict[str, tuple[str, int]],
+    league_changes_file: str,
+) -> int:
+    """Compute pre-decay vs. post-decay league changes across the entire shared DB.
+
+    Unlike member-cached role sync (which skips players not in Primary's guild),
+    this ensures Secondary-only players on the shared leaderboard appear in the
+    consolidated monthly decay league-changes summary.
+    Returns the number of league transitions written.
+    """
+    lines = compute_decay_league_change_lines(guild_id, changes, player_info)
     if lines:
         with open(league_changes_file, "a", encoding="utf-8") as f:
-            f.writelines(lines)
+            f.writelines(f"{line}\n" for line in lines)
     return len(lines)

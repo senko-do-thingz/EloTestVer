@@ -18,7 +18,6 @@ from discord.ext import commands
 from db.elo_db import (
     db_connection,
     get_db_path,
-    get_decay_log_channel_id,
     get_log_channel_id,
     get_max_month,
     get_nickname,
@@ -77,28 +76,46 @@ async def post_decay_log(
     export logs) while the primary server receives the full ``embed``.
     """
     from db.server_control_db import get_group_decay_log_targets
+    from utils.logger import bot_log
 
     targets = get_group_decay_log_targets(guild_id)
     if not targets:
-        fallback_cid = get_decay_log_channel_id(guild_id)
-        if fallback_cid is not None:
-            targets = [(int(guild_id), fallback_cid, True)]
-        else:
-            return
+        return
 
-    for _gid, channel_id, is_primary in targets:
+    for target_gid, channel_id, is_primary in targets:
         channel = bot.get_channel(channel_id)
         if channel is None:
             try:
                 channel = await bot.fetch_channel(channel_id)
-            except Exception:
+            except Exception as exc:
+                await bot_log(
+                    bot,
+                    target_gid,
+                    "Decay log skipped: channel could not be fetched",
+                    level="ERROR",
+                    fields={
+                        "Channel ID": str(channel_id),
+                        "Is primary": str(is_primary),
+                    },
+                    exc=exc,
+                )
                 continue
 
         payload = embed if (is_primary or secondary_embed is None) else secondary_embed
         try:
             await channel.send(embed=payload)
-        except Exception:
-            pass
+        except Exception as exc:
+            await bot_log(
+                bot,
+                target_gid,
+                "Decay log delivery failed",
+                level="ERROR",
+                fields={
+                    "Channel ID": str(channel_id),
+                    "Is primary": str(is_primary),
+                },
+                exc=exc,
+            )
 
 
 def season_end_notice(season: int, *, auto_clear_registrations: bool = False) -> str:
@@ -261,6 +278,20 @@ async def send_decay_db_backup(
         )
 
 
+def calculate_decayed_elo(elo: int, games_played_this_month: int) -> int:
+    """Compute post-decay Elo for a player who played at least 1 game this month."""
+    diff = elo - 500
+    if abs(diff) % 2 == 1:
+        decayed = 500 + math.ceil(diff / 2)
+    else:
+        decayed = 500 + diff // 2
+
+    if games_played_this_month < 15:
+        decayed -= (15 - games_played_this_month) * 2
+
+    return max(decayed, 0)
+
+
 def apply_elo_decay_in_transaction(
     cursor, *, apply: bool = True
 ) -> list[tuple[str, int, int, int]]:
@@ -268,8 +299,8 @@ def apply_elo_decay_in_transaction(
     inside an already-open transaction (no commit).
 
     Returns a list of (player_id, old_elo, new_elo, games_played_this_month)
-    for every player whose Elo actually changed, so callers (e.g. -decay's
-    preview/summary embeds) can report the exact per-player deltas.
+    for every player who played at least one game this month, so callers
+    (e.g. -decay's preview/summary embeds) can report the exact per-player deltas.
 
     With ``apply=False`` this is a pure dry run: the UPDATE is skipped, so
     it's safe to call for a preview without mutating any player data
@@ -284,16 +315,7 @@ def apply_elo_decay_in_transaction(
             continue
 
         old_elo = elo
-        diff = elo - 500
-        if abs(diff) % 2 == 1:
-            elo = 500 + math.ceil(diff / 2)
-        else:
-            elo = 500 + diff // 2
-
-        if games_played_this_month < 15:
-            elo -= (15 - games_played_this_month) * 2
-
-        new_elo = max(elo, 0)
+        new_elo = calculate_decayed_elo(elo, games_played_this_month)
         if apply:
             cursor.execute(
                 "UPDATE players SET elo = ? WHERE id = ?",
@@ -426,6 +448,8 @@ async def announce_decay_league_changes_for_group(
             current = candidate
     chunks.append(current)
 
+    from utils.logger import bot_log
+
     for gid in get_group_guild_ids(guild_id):
         if not is_server_active(gid):
             continue
@@ -439,8 +463,15 @@ async def announce_decay_league_changes_for_group(
             try:
                 for chunk in chunks:
                     await ch.send(chunk)
-            except Exception:
-                pass
+            except Exception as exc:
+                await bot_log(
+                    bot,
+                    gid,
+                    "Decay league changes announcement failed",
+                    level="ERROR",
+                    fields={"Channel ID": str(getattr(ch, "id", "unknown"))},
+                    exc=exc,
+                )
 
 
 
@@ -532,6 +563,7 @@ async def purge_old_match_history(
             get_server_state,
             resolve_canonical_guild_id,
         )
+        from utils.logger import bot_log
 
         # Archive files are uploaded only to the primary server's decay log
         # channel; linked secondary servers only receive player change logs.
@@ -545,30 +577,57 @@ async def purge_old_match_history(
         channel_id = (
             get_local_decay_log_channel_id(canonical_id) if primary_active else None
         )
-        if channel_id is None and primary_active:
-            channel_id = get_decay_log_channel_id(canonical_id)
 
         if channel_id is not None:
             channel = bot.get_channel(channel_id)
             if channel is None:
                 try:
                     channel = await bot.fetch_channel(channel_id)
-                except Exception:
+                except Exception as exc:
+                    await bot_log(
+                        bot,
+                        canonical_id,
+                        "Decay archive upload skipped: channel could not be fetched",
+                        level="ERROR",
+                        fields={"Channel ID": str(channel_id)},
+                        exc=exc,
+                    )
                     channel = None
             if channel is not None:
                 filename = f"S{target_season}M{target_month}_archive.xlsx"
-                await channel.send(
-                    content=(
-                        f"Archiving Season {target_season}, Month "
-                        f"{target_month} history before deletion "
-                        f"({len(rows)} row(s))."
-                    ),
-                    file=discord.File(io.BytesIO(raw_bytes), filename=filename),
-                )
-    except Exception:
+                try:
+                    await channel.send(
+                        content=(
+                            f"Archiving Season {target_season}, Month "
+                            f"{target_month} history before deletion "
+                            f"({len(rows)} row(s))."
+                        ),
+                        file=discord.File(io.BytesIO(raw_bytes), filename=filename),
+                    )
+                except Exception as exc:
+                    await bot_log(
+                        bot,
+                        canonical_id,
+                        "Decay archive upload failed",
+                        level="ERROR",
+                        fields={
+                            "Channel ID": str(channel_id),
+                            "Filename": filename,
+                        },
+                        exc=exc,
+                    )
+    except Exception as exc:
         # A failed archive upload must not block the purge from running -
         # the change log line below still records exactly what happened.
-        pass
+        from utils.logger import bot_log
+
+        await bot_log(
+            bot,
+            guild_id,
+            "Decay archive generation failed",
+            level="ERROR",
+            exc=exc,
+        )
 
     with db_connection(guild_id) as (conn, cursor):
         deleted = delete_match_history_by_season_month(cursor, target_season, target_month)
