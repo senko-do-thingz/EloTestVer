@@ -336,3 +336,110 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
     assert elo_db.find_physical_db_path(missing_id) is None
     err_embed = ctx.send.await_args_list[0].kwargs["embed"]
     assert err_embed.title == "Database Not Found"
+
+
+def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated_env):
+    _tmp, db_root = isolated_env
+    primary_id = 500000000000000001
+
+    sub_dir = db_root / f"{primary_id}_Mig"
+    sub_dir.mkdir()
+    (sub_dir / f"{primary_id}.db").touch()
+
+    scdb.set_server_active(primary_id, True)
+    elo_db.set_season_month(primary_id, 3, 2)
+    with elo_db.db_connection(primary_id) as (conn, cursor):
+        # Legacy announce channel remains in settings, but migration already ran
+        # and all local announce channels were cleared via -lrannounce.
+        cursor.execute(
+            "UPDATE settings SET league_announce_channel_id = ? WHERE guild_id = ?",
+            (9901, primary_id),
+        )
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Gold", 500, 599, "n", "n"),
+        )
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Platinum", 600, 9999, "n", "h"),
+        )
+        for idx in range(70):
+            cursor.execute(
+                "INSERT INTO players (id, name, elo, games_won, games_lost, games_played_this_month) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (f"80000000000000{idx:04d}", f"VeryLongPlayerName_{idx:03d}", 600, 10, 5, 15),
+            )
+        conn.commit()
+
+    scdb.set_meta(f"announce_migrated:{primary_id}", "1")
+    assert decay_preview._read_announce_channel_ids_readonly(primary_id) == []
+
+    # Primary decay channel without attach_files must flag MISSING PERMS in last mode too.
+    scdb.set_local_decay_log_channel_id(primary_id, 9301)
+    no_attach_perms = SimpleNamespace(
+        view_channel=True,
+        send_messages=True,
+        embed_links=True,
+        attach_files=False,
+    )
+    ch_primary = SimpleNamespace(
+        id=9301,
+        name="primary-decay",
+        guild=SimpleNamespace(me=object()),
+        permissions_for=lambda _me: no_attach_perms,
+        send=AsyncMock(),
+    )
+    # Announce channel without embed_links should still report OK (plain text only).
+    no_embed_perms = SimpleNamespace(
+        view_channel=True,
+        send_messages=True,
+        embed_links=False,
+        attach_files=False,
+    )
+    ch_announce_1 = SimpleNamespace(
+        id=9401,
+        name="league-announce-one",
+        guild=SimpleNamespace(me=object()),
+        permissions_for=lambda _me: no_embed_perms,
+        send=AsyncMock(),
+    )
+    ch_announce_2 = SimpleNamespace(
+        id=9402,
+        name="league-announce-two",
+        guild=SimpleNamespace(me=object()),
+        permissions_for=lambda _me: no_embed_perms,
+        send=AsyncMock(),
+    )
+    scdb.add_local_announce_channel_id(primary_id, 9401)
+    scdb.add_local_announce_channel_id(primary_id, 9402)
+    ch_map = {9301: ch_primary, 9401: ch_announce_1, 9402: ch_announce_2}
+
+    bot = SimpleNamespace(
+        get_channel=lambda cid: ch_map.get(cid),
+        fetch_channel=AsyncMock(side_effect=RuntimeError("not found")),
+        get_guild=lambda gid: SimpleNamespace(name=f"Guild-{gid}"),
+    )
+    cog = decay_preview.PrivateDecayPreviewCog(bot)
+    ctx = SimpleNamespace(
+        guild=SimpleNamespace(id=PRIVATE_GUILD_ID),
+        send=AsyncMock(),
+    )
+
+    _run(cog.decay_preview.callback(cog, ctx, primary_id, "next"))
+
+    # Every preview message content must stay strictly within Discord's 2000-char limit.
+    for call in ctx.send.await_args_list:
+        content = call.kwargs.get("content") or ""
+        assert len(content) <= 2000
+
+    report = ctx.send.await_args_list[0].kwargs["embed"]
+    fields = {f.name: f.value for f in report.fields}
+    assert "MISSING PERMS: attach_files" in fields["Decay Log Channels (-decay_setup)"]
+    assert "MISSING PERMS" not in fields["League Announce Channels (-lannounce)"]
+
+    # In last mode, Primary -decay_setup must still check attach_files.
+    ctx.send.reset_mock()
+    _run(cog.decay_preview.callback(cog, ctx, primary_id, "last"))
+    report_last = ctx.send.await_args_list[0].kwargs["embed"]
+    fields_last = {f.name: f.value for f in report_last.fields}
+    assert "MISSING PERMS: attach_files" in fields_last["Decay Log Channels (-decay_setup)"]

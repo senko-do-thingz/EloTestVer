@@ -1471,11 +1471,13 @@ def compute_decay_league_change_lines(
     guild_id: int,
     changes: list[tuple[str, int, int, int]],
     player_info: dict[str, tuple[str, int]],
+    *,
+    leagues: list[tuple] | None = None,
 ) -> list[str]:
     """Compute formatted pre-decay vs. post-decay league change lines across
     the shared DB without writing to disk."""
-    leagues = get_leagues(guild_id)
-    if not leagues or not changes:
+    resolved_leagues = get_leagues(guild_id) if leagues is None else leagues
+    if not resolved_leagues or not changes:
         return []
 
     lines: list[str] = []
@@ -1486,8 +1488,8 @@ def compute_decay_league_change_lines(
         pname, total_games = info
         if int(total_games) <= 0:
             continue
-        old_league = pick_league_name_for_elo(leagues, int(old_elo))
-        new_league = pick_league_name_for_elo(leagues, int(new_elo))
+        old_league = pick_league_name_for_elo(resolved_leagues, int(old_elo))
+        new_league = pick_league_name_for_elo(resolved_leagues, int(new_elo))
         if (
             old_league is None
             or new_league is None

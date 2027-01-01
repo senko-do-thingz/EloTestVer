@@ -39,7 +39,11 @@ from utils.elo_decay import (
     two_months_before,
 )
 from utils.lb_archive import get_lb_root, read_leaderboard_rows
-from utils.league import _league_sort_key, pick_league_name_for_elo
+from utils.league import (
+    _announce_migrated_key,
+    _league_sort_key,
+    compute_decay_league_change_lines,
+)
 from utils.private_guard import is_private_allowed
 
 _NO_MENTIONS = discord.AllowedMentions.none()
@@ -155,7 +159,7 @@ def _read_announce_channel_ids_readonly(guild_id: int) -> list[int]:
         return local_ids
     if is_linked_secondary(gid):
         return []
-    if get_meta(f"announce_migrated_{gid}") == "1":
+    if get_meta(_announce_migrated_key(gid)) == "1":
         return []
     db_path = find_physical_db_path(gid)
     if not db_path or not os.path.isfile(db_path):
@@ -194,36 +198,9 @@ def _read_announce_channel_ids_readonly(guild_id: int) -> list[int]:
     return []
 
 
-def _compute_league_change_lines_from_leagues(
-    leagues: list[tuple],
-    changes: list[tuple[str, int, int, int]],
-    player_info: dict[str, tuple[str, int]],
+def _chunk_league_change_messages(
+    lines: list[str], *, max_len: int = 1900
 ) -> list[str]:
-    """Compute formatted league transitions using pre-loaded leagues."""
-    if not leagues or not changes:
-        return []
-    lines: list[str] = []
-    for player_id_raw, old_elo, new_elo, _games_this_month in changes:
-        info = player_info.get(str(player_id_raw))
-        if info is None:
-            continue
-        pname, total_games = info
-        if total_games <= 0:
-            continue
-        old_league = pick_league_name_for_elo(leagues, int(old_elo))
-        new_league = pick_league_name_for_elo(leagues, int(new_elo))
-        if (
-            old_league is None
-            or new_league is None
-            or old_league.casefold() == new_league.casefold()
-        ):
-            continue
-        safe_name = discord.utils.escape_markdown(str(pname))
-        lines.append(f"**{safe_name}**: {old_league} -> {new_league}")
-    return lines
-
-
-def _chunk_league_change_messages(lines: list[str]) -> list[str]:
     """Build consolidated League changes message chunks matching production."""
     if not lines:
         return []
@@ -232,7 +209,7 @@ def _chunk_league_change_messages(lines: list[str]) -> list[str]:
     current = header
     for line in lines:
         candidate = f"{current}\n{line}"
-        if len(candidate) > 1900:
+        if len(candidate) > max_len and current != header:
             chunks.append(current)
             current = f"{header} (cont.)\n{line}"
         else:
@@ -271,6 +248,7 @@ async def _resolve_and_check_channel(
     *,
     role_label: str,
     source: str | None = None,
+    require_embed_links: bool = True,
     require_attach_files: bool = False,
 ) -> _ChannelCheck:
     if channel_id is None:
@@ -306,7 +284,7 @@ async def _resolve_and_check_channel(
             missing.append("view_channel")
         if not getattr(perms, "send_messages", True):
             missing.append("send_messages")
-        if not getattr(perms, "embed_links", True):
+        if require_embed_links and not getattr(perms, "embed_links", True):
             missing.append("embed_links")
         if require_attach_files and not getattr(perms, "attach_files", True):
             missing.append("attach_files")
@@ -517,7 +495,6 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             cont_embeds: list[discord.Embed] = []
             league_change_lines: list[str] = []
             cross_check_lines: list[str] = []
-            needs_archive_upload = False
 
             lb_root = get_lb_root(canonical_id)
 
@@ -546,7 +523,6 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                     ts, tm = purge_target
                     purge_count = _count_match_history_rows(cursor, ts, tm)
                     if purge_count > 0:
-                        needs_archive_upload = True
                         purge_log_line = (
                             f"Would archive `S{ts}M{tm}_archive.xlsx` and purge "
                             f"{purge_count} match_history row(s) from Season {ts}, Month {tm}."
@@ -630,8 +606,8 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                                 color=discord.Color.green(),
                             )
                         )
-                    league_change_lines = _compute_league_change_lines_from_leagues(
-                        leagues, changes, player_info
+                    league_change_lines = compute_decay_league_change_lines(
+                        canonical_id, changes, player_info, leagues=leagues
                     )
             else:
                 prev = _step_back_one_month(season, month, max_month)
@@ -766,8 +742,8 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                                 color=discord.Color.green(),
                             )
                         )
-                    league_change_lines = _compute_league_change_lines_from_leagues(
-                        leagues, changes, player_info
+                    league_change_lines = compute_decay_league_change_lines(
+                        canonical_id, changes, player_info, leagues=leagues
                     )
 
         # Routing & permission checks across all active servers in the group.
@@ -789,7 +765,8 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 if is_primary
                 else "Secondary -decay_setup",
                 source=source,
-                require_attach_files=is_primary and needs_archive_upload,
+                require_embed_links=True,
+                require_attach_files=is_primary,
             )
             if is_primary:
                 primary_decay_check = check
@@ -809,6 +786,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                         gid,
                         cid,
                         role_label=f"-lannounce (guild {gid})",
+                        require_embed_links=False,
                         require_attach_files=False,
                     )
                 )
@@ -819,6 +797,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             PRIVATE_GUILD_ID,
             backup_cid,
             role_label="Private -log backup",
+            require_embed_links=False,
             require_attach_files=True,
         )
         backup_name = f"{nickname or canonical_id}_S{backup_season}M{backup_month}.db"
@@ -955,9 +934,15 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 if announce_checks
                 else "no configured -lannounce channel"
             )
-            for chunk in _chunk_league_change_messages(league_change_lines):
+            prefix = f"[Preview -> League announce: {announce_labels}]\n"
+            if len(prefix) > 400:
+                prefix = f"[Preview -> League announce: {announce_labels[:340]}...]\n"
+            chunk_max_len = min(1900, 1990 - len(prefix))
+            for chunk in _chunk_league_change_messages(
+                league_change_lines, max_len=chunk_max_len
+            ):
                 await ctx.send(
-                    content=f"[Preview -> League announce: {announce_labels}]\n{chunk}",
+                    content=f"{prefix}{chunk}",
                     allowed_mentions=_NO_MENTIONS,
                 )
 
