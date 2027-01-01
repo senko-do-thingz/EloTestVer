@@ -572,20 +572,18 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                         description=(
                             f"{season_end_notice(season, auto_clear_registrations=True)}\n\n"
                             f"**Season/Month transition:** Season {season}, Month {month} "
-                            f"-> Season {new_season}, Month {new_month}\n\n"
-                            f"**File export log:**\n- {month_log_line}\n"
-                            f"- {overall_log_line}\n- {purge_log_line}\n- {c_reg_log_line}"
-                        ),
-                        color=discord.Color.blue(),
-                    )
-                    secondary_embed = discord.Embed(
-                        title="Season Complete - Elo Decay Skipped",
-                        description=(
-                            f"{season_end_notice(season, auto_clear_registrations=True)}\n\n"
-                            f"**Season/Month transition:** Season {season}, Month {month} "
                             f"-> Season {new_season}, Month {new_month}"
                         ),
                         color=discord.Color.blue(),
+                    )
+                    secondary_embed = primary_embed
+                    cross_check_lines.extend(
+                        [
+                            f"- {month_log_line}",
+                            f"- {overall_log_line}",
+                            f"- {purge_log_line}",
+                            f"- {c_reg_log_line}",
+                        ]
                     )
                 else:
                     if _table_exists(cursor, "players"):
@@ -616,23 +614,13 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                             f"-> Season {new_season}, Month {new_month}\n"
                             f"**Stats:** {len(changes)} decayed player(s), "
                             f"{league_change_count} league change(s)\n\n"
-                            f"**File export log:**\n- {month_log_line}\n- {purge_log_line}\n\n"
                             f"{summary_chunks[0]}"
                         ),
                         color=discord.Color.green(),
                     )
-                    secondary_embed = discord.Embed(
-                        title="Elo Decay Applied (automatic)",
-                        description=(
-                            "Elo decay has been applied automatically, and monthly stats "
-                            "have been reset.\n\n"
-                            f"**Season/Month transition:** Season {season}, Month {month} "
-                            f"-> Season {new_season}, Month {new_month}\n"
-                            f"**Stats:** {len(changes)} decayed player(s), "
-                            f"{league_change_count} league change(s)\n\n"
-                            f"{summary_chunks[0]}"
-                        ),
-                        color=discord.Color.green(),
+                    secondary_embed = primary_embed
+                    cross_check_lines.extend(
+                        [f"- {month_log_line}", f"- {purge_log_line}"]
                     )
                     for chunk in summary_chunks[1:]:
                         cont_embeds.append(
@@ -708,22 +696,11 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                         description=(
                             f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
                             f"**Season/Month transition:** Season {prev_season}, Month {prev_month} "
-                            f"-> Season {season}, Month {month}\n\n"
-                            f"**File export log:**\n"
-                            f"- Snapshot folder `{month_dir}/` (exists: {month_exists})\n"
-                            f"- Overall folder `{overall_dir}/` (exists: {overall_exists})"
-                        ),
-                        color=discord.Color.blue(),
-                    )
-                    secondary_embed = discord.Embed(
-                        title="Season Complete - Elo Decay Skipped",
-                        description=(
-                            f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
-                            f"**Season/Month transition:** Season {prev_season}, Month {prev_month} "
                             f"-> Season {season}, Month {month}"
                         ),
                         color=discord.Color.blue(),
                     )
+                    secondary_embed = primary_embed
                 else:
                     changes, player_info, inactive_players, warning = (
                         _reconstruct_last_month_changes(month_dir, db_players)
@@ -773,24 +750,11 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                             f"-> Season {season}, Month {month}\n"
                             f"**Stats:** {len(changes)} decayed player(s), "
                             f"{league_change_count} league change(s)\n\n"
-                            f"**File export log:**\n- Reconstructed from `{month_dir}/`\n\n"
                             f"{summary_chunks[0]}"
                         ),
                         color=discord.Color.green(),
                     )
-                    secondary_embed = discord.Embed(
-                        title="Elo Decay Applied (automatic)",
-                        description=(
-                            "Elo decay has been applied automatically, and monthly stats "
-                            "have been reset.\n\n"
-                            f"**Season/Month transition:** Season {prev_season}, Month {prev_month} "
-                            f"-> Season {season}, Month {month}\n"
-                            f"**Stats:** {len(changes)} decayed player(s), "
-                            f"{league_change_count} league change(s)\n\n"
-                            f"{summary_chunks[0]}"
-                        ),
-                        color=discord.Color.green(),
-                    )
+                    secondary_embed = primary_embed
                     for chunk in summary_chunks[1:]:
                         cont_embeds.append(
                             discord.Embed(
@@ -1075,25 +1039,16 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 title="Season Complete - Elo Decay Skipped",
                 description=(
                     f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
-                    f"**Season/Month transition:** {transition_label}\n\n"
-                    f"**File export log:**\n- Exported `{month_dir}/` and `{overall_dir}/`"
-                ),
-                color=discord.Color.blue(),
-            )
-            secondary_embed = discord.Embed(
-                title="Season Complete - Elo Decay Skipped",
-                description=(
-                    f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
                     f"**Season/Month transition:** {transition_label}"
                 ),
                 color=discord.Color.blue(),
             )
+            secondary_embed = primary_embed
             preview_text = (
                 "**Content to be sent:**\n"
                 "**Season Complete - Elo Decay Skipped**\n"
                 f"{season_end_notice(prev_season, auto_clear_registrations=True)}\n\n"
-                f"**Season/Month transition:** {transition_label}\n\n"
-                f"**File export log (Primary only):**\n- Exported `{month_dir}/` and `{overall_dir}/`"
+                f"**Season/Month transition:** {transition_label}"
             )
         else:
             changes, player_info, inactive_players, warning = (
@@ -1122,21 +1077,11 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                     "Elo decay has been applied automatically, and monthly stats "
                     "have been reset.\n\n"
                     f"**Season/Month transition:** {transition_label}\n\n"
-                    f"**File export log:**\n- Archived standings in `{month_dir}/`\n\n"
                     f"{summary_chunks[0]}"
                 ),
                 color=discord.Color.green(),
             )
-            secondary_embed = discord.Embed(
-                title="Elo Decay Applied (automatic)",
-                description=(
-                    "Elo decay has been applied automatically, and monthly stats "
-                    "have been reset.\n\n"
-                    f"**Season/Month transition:** {transition_label}\n\n"
-                    f"{summary_chunks[0]}"
-                ),
-                color=discord.Color.green(),
-            )
+            secondary_embed = primary_embed
             for chunk in summary_chunks[1:]:
                 cont_embeds.append(
                     discord.Embed(
@@ -1163,7 +1108,6 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 "Elo decay has been applied automatically, and monthly stats "
                 "have been reset.\n\n"
                 f"**Season/Month transition:** {transition_label}\n\n"
-                f"**File export log (Primary only):**\n- Archived standings in `{month_dir}/`\n\n"
                 f"**Elo & League changes ({affected_count} "
                 f"{'player' if affected_count == 1 else 'players'}):**\n"
                 f"{changes_block}"

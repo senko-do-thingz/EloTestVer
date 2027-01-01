@@ -95,9 +95,12 @@ def test_final_month_exports_before_clear_and_rolls_over(gid, monkeypatch):
     assert count(gid) == 0
     assert db.get_season_month(gid) == (5, 1)
     description = decay.post_decay_log.await_args.args[2].description
-    assert "2 registered players" in description
-    assert "Month saved" in description
-    assert "Overall saved" in description
+    assert "**File export log:**" not in description
+    assert "Season 4, Month 3 -> Season 5, Month 1" in description
+    bot_log_fields = decay.bot_log.await_args.kwargs["fields"]
+    assert "2 registered players" in bot_log_fields["Registration cleanup"]
+    assert bot_log_fields["Month export"] == "Month saved"
+    assert bot_log_fields["Overall export"] == "Overall saved"
 
 
 def test_regular_month_does_not_call_c_reg(gid, monkeypatch):
@@ -142,7 +145,7 @@ def test_empty_final_month_advances_without_errors(gid, monkeypatch):
     run(decay.run_monthly_decay_for_guild(bot_without_guild(), gid))
     assert db.get_season_month(gid) == (3, 1)
     assert "no registered players to clear" in (
-        decay.post_decay_log.await_args.args[2].description
+        decay.bot_log.await_args.kwargs["fields"]["Registration cleanup"]
     )
 
 

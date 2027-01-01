@@ -578,8 +578,9 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
     pri_embed = ch_primary.send.await_args_list[0].kwargs["embed"]
     sec_embed = ch_secondary.send.await_args_list[0].kwargs["embed"]
     assert f"1. <@{player_id}>: 600 -> 550 (-50) | Games this month: 15; Platinum -> Gold" in pri_embed.description
-    assert "**File export log:**" in pri_embed.description
+    assert "**File export log:**" not in pri_embed.description
     assert "**File export log:**" not in sec_embed.description
+    assert "File export log" not in preview_msg
 
     pri_inactive_embed = ch_primary.send.await_args_list[1].kwargs["embed"]
     sec_inactive_embed = ch_secondary.send.await_args_list[1].kwargs["embed"]

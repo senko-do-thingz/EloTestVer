@@ -124,22 +124,11 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
             description=(
                 f"{season_end_notice(old_season, auto_clear_registrations=True)}\n\n"
                 f"**Season/Month transition:** Season {old_season}, Month {old_month} "
-                f"-> Season {new_season}, Month {new_month}\n\n"
-                f"**File export log:**\n- {month_log_line}\n- {overall_log_line}\n"
-                f"- {purge_log_line}\n- {c_reg_log_line}"
-            ),
-            color=discord.Color.blue(),
-        )
-        secondary_embed = discord.Embed(
-            title="Season Complete - Elo Decay Skipped",
-            description=(
-                f"{season_end_notice(old_season, auto_clear_registrations=True)}\n\n"
-                f"**Season/Month transition:** Season {old_season}, Month {old_month} "
                 f"-> Season {new_season}, Month {new_month}"
             ),
             color=discord.Color.blue(),
         )
-        await post_decay_log(bot, guild_id, embed, secondary_embed=secondary_embed)
+        await post_decay_log(bot, guild_id, embed)
         await bot_log(
             bot,
             guild_id,
@@ -149,6 +138,7 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
                 "Season/Month": f"{old_season}/{old_month} -> {new_season}/{new_month}",
                 "Month export": month_log_line,
                 "Overall export": overall_log_line,
+                "History purge": purge_log_line,
                 "Registration cleanup": c_reg_log_line,
             },
         )
@@ -199,23 +189,11 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
             "have been reset.\n\n"
             f"**Season/Month transition:** Season {old_season}, Month {old_month} "
             f"-> Season {new_season}, Month {new_month}\n\n"
-            f"**File export log:**\n- {month_log_line}\n- {purge_log_line}\n\n"
             f"{summary_chunks[0]}"
         ),
         color=discord.Color.green(),
     )
-    secondary_embed = discord.Embed(
-        title="Elo Decay Applied (automatic)",
-        description=(
-            "Elo decay has been applied automatically, and monthly stats "
-            "have been reset.\n\n"
-            f"**Season/Month transition:** Season {old_season}, Month {old_month} "
-            f"-> Season {new_season}, Month {new_month}\n\n"
-            f"{summary_chunks[0]}"
-        ),
-        color=discord.Color.green(),
-    )
-    await post_decay_log(bot, guild_id, embed, secondary_embed=secondary_embed)
+    await post_decay_log(bot, guild_id, embed)
     for chunk in summary_chunks[1:]:
         await post_decay_log(
             bot,
@@ -237,7 +215,9 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
         fields={
             "Season/Month": f"{old_season}/{old_month} -> {new_season}/{new_month}",
             "Players affected": str(len(changes)),
+            "Inactive players": str(len(inactive_players)),
             "Month export": month_log_line,
+            "History purge": purge_log_line,
         },
     )
 
