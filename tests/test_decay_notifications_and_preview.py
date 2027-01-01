@@ -546,6 +546,9 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
     assert f"of server **QS** (`{primary_id}`)" in confirm_embed.description
     assert "within 5 minutes" in confirm_embed.description
     assert "**Content to be sent:**" in confirm_embed.description
+    assert "**Title:** Elo Decay Applied (automatic)" in confirm_embed.description
+    assert "Elo decay has been applied automatically" in confirm_embed.description
+    assert "**Season/Month transition:** Season 5, Month 1 -> Season 5, Month 2" in confirm_embed.description
     assert "Senko 600->550 (-50, 15 games); Platinum -> Gold" in confirm_embed.description
     sent_message.add_reaction.assert_any_await(decay_preview.YES_EMOJI)
     sent_message.add_reaction.assert_any_await(decay_preview.NO_EMOJI)

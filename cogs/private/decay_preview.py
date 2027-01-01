@@ -991,7 +991,9 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 ),
                 color=discord.Color.blue(),
             )
-            preview_chunks = [primary_embed.description]
+            preview_chunks = [
+                f"**Title:** Season Complete - Elo Decay Skipped\n{primary_embed.description}"
+            ]
         else:
             changes, player_info, warning = _reconstruct_last_month_changes(
                 month_dir, db_players
@@ -1045,7 +1047,20 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             preview_lines, _league_count = _build_preview_change_lines(
                 changes, player_info, leagues
             )
-            preview_chunks = chunk_decay_summary(preview_lines, max_len=2800)
+            raw_preview_chunks = chunk_decay_summary(preview_lines, max_len=2400)
+            preview_body_header = (
+                "**Title:** Elo Decay Applied (automatic)\n"
+                "Elo decay has been applied automatically, and monthly stats "
+                "have been reset.\n\n"
+                f"**Season/Month transition:** {transition_label}\n\n"
+                f"**File export log (Primary only):**\n- Archived standings in `{month_dir}/`\n\n"
+                f"**Elo & League changes ({affected_count} "
+                f"{'player' if affected_count == 1 else 'players'}):**\n"
+            )
+            preview_chunks = [
+                f"{preview_body_header}{raw_preview_chunks[0]}",
+                *raw_preview_chunks[1:],
+            ]
 
         target_lines: list[str] = []
         channel_labels: list[str] = []
