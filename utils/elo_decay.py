@@ -350,11 +350,13 @@ def build_decay_summary_lines(
         pick_league = pick_league_name_for_elo
 
     lines: list[str] = []
-    for player_id, old_elo, new_elo, games_played_this_month in changes:
+    for idx, (player_id, old_elo, new_elo, games_played_this_month) in enumerate(
+        changes, start=1
+    ):
         delta = new_elo - old_elo
         delta_text = f"+{delta}" if delta >= 0 else str(delta)
         line = (
-            f"<@{player_id}>: {old_elo} -> {new_elo} ({delta_text}) | "
+            f"{idx}. <@{player_id}>: {old_elo} -> {new_elo} ({delta_text}) | "
             f"Games this month: {games_played_this_month}"
         )
         if pick_league is not None and resolved_leagues:
@@ -374,6 +376,46 @@ def build_decay_summary_lines(
                     line = f"{line}; {old_league} -> {new_league}"
         lines.append(line)
     return lines
+
+
+def build_inactive_decay_summary_lines(
+    inactive_players: list[tuple[str, int]],
+) -> list[str]:
+    """Build numbered lines for inactive players (0 games played this month)."""
+    return [
+        f"{idx}. <@{player_id}>: {int(elo)} (unchanged - inactive, 0 games)"
+        for idx, (player_id, elo) in enumerate(inactive_players, start=1)
+    ]
+
+
+def build_inactive_decay_embeds(
+    inactive_players: list[tuple[str, int]],
+) -> list[discord.Embed]:
+    """Build separate embed(s) for players unchanged due to inactivity."""
+    if not inactive_players:
+        return []
+    lines = build_inactive_decay_summary_lines(inactive_players)
+    chunks = chunk_decay_summary(lines, max_len=3500)
+    embeds: list[discord.Embed] = []
+    for idx, chunk in enumerate(chunks):
+        if idx == 0:
+            title = "Unchanged Players (Inactive)"
+            desc = (
+                f"The following {len(inactive_players)} "
+                f"{'player' if len(inactive_players) == 1 else 'players'} had 0 games "
+                f"played this month, so their Elo remained unchanged:\n\n{chunk}"
+            )
+        else:
+            title = "Unchanged Players (Inactive, cont.)"
+            desc = chunk
+        embeds.append(
+            discord.Embed(
+                title=title,
+                description=desc,
+                color=discord.Color.light_grey(),
+            )
+        )
+    return embeds
 
 
 def chunk_decay_summary(lines: list[str], *, max_len: int = 3800) -> list[str]:

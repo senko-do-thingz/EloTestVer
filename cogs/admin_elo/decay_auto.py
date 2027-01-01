@@ -49,6 +49,7 @@ from utils.elo_decay import (
     DECAY_AUTO_RUN_TIME_UTC,
     apply_elo_decay_in_transaction,
     build_decay_summary_lines,
+    build_inactive_decay_embeds,
     chunk_decay_summary,
     export_month_snapshot,
     export_season_overall,
@@ -156,11 +157,19 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
     # 2b. Regular month: apply Elo decay + reset monthly counts, exactly
     # like a manual -decay confirmation would, just without the prompt.
     with db_connection(guild_id) as (conn, cursor):
-        cursor.execute("SELECT id, name, games_won, games_lost FROM players")
+        cursor.execute(
+            "SELECT id, name, elo, games_won, games_lost, games_played_this_month FROM players"
+        )
+        rows = cursor.fetchall()
         player_info = {
             str(pid): (name, int(gw) + int(gl))
-            for pid, name, gw, gl in cursor.fetchall()
+            for pid, name, _elo, gw, gl, _gpm in rows
         }
+        inactive_players = [
+            (str(pid), int(elo))
+            for pid, _name, elo, _gw, _gl, gpm in rows
+            if not gpm
+        ]
         changes = apply_elo_decay_in_transaction(cursor)
         cursor.execute("UPDATE players SET games_played_this_month=0")
         old_season, old_month, new_season, new_month = advance_season_month_cursor(
@@ -217,6 +226,8 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
                 color=discord.Color.green(),
             ),
         )
+    for inactive_embed in build_inactive_decay_embeds(inactive_players):
+        await post_decay_log(bot, guild_id, inactive_embed)
 
     await bot_log(
         bot,

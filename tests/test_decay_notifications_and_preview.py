@@ -294,7 +294,7 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
     assert not any("[Preview -> League announce:" in c for c in all_contents)
 
     primary_next_embed = ctx.send.await_args_list[1].kwargs["embed"]
-    assert "Alice 600->550 (-50, 15 games); Platinum -> Gold" in primary_next_embed.description
+    assert "1. Alice 600->550 (-50, 15 games); Platinum -> Gold" in primary_next_embed.description
     assert f"<@{player_id}>" not in primary_next_embed.description
 
     # Verify DB was NOT modified by dry-run preview.
@@ -332,7 +332,7 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
 
     primary_preview_embed = ctx.send.await_args_list[1].kwargs["embed"]
     assert "Season 5, Month 1 -> Season 5, Month 2" in primary_preview_embed.description
-    assert "Alice 700->600 (-100, 15 games)" in primary_preview_embed.description
+    assert "1. Alice 700->600 (-100, 15 games)" in primary_preview_embed.description
     assert f"<@{player_id}>" not in primary_preview_embed.description
 
     # Unknown server ID must report an error without creating a new DB file.
@@ -362,8 +362,8 @@ def test_build_decay_summary_lines_merges_league_changes(isolated_env):
         guild_id=guild_id,
         player_info={"111": ("Senko", 20), "222": ("Bob", 20)},
     )
-    assert lines[0] == "<@111>: 600 -> 550 (-50) | Games this month: 15; Platinum -> Gold"
-    assert lines[1] == "<@222>: 540 -> 520 (-20) | Games this month: 15"
+    assert lines[0] == "1. <@111>: 600 -> 550 (-50) | Games this month: 15; Platinum -> Gold"
+    assert lines[1] == "2. <@222>: 540 -> 520 (-20) | Games this month: 15"
 
 
 def test_private_decay_preview_perms_and_chunk_limit(isolated_env):
@@ -481,19 +481,24 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
         )
         conn.commit()
 
+    inactive_id = "910000000000000002"
     month_dir = tmp_path / "lb" / f"{primary_id}_QS" / "Season 5" / "Month 1"
     month_dir.mkdir(parents=True)
     (month_dir / "data.txt").write_text(
-        f"Elo Leaderboard\nSenko 600 {player_id}\n", encoding="utf-8"
+        f"Elo Leaderboard\nSenko 600 {player_id}\nCharlie 500 {inactive_id}\n",
+        encoding="utf-8",
     )
     (month_dir / "games.txt").write_text(
-        f"Games Leaderboard\nSenko 15 {player_id}\n", encoding="utf-8"
+        f"Games Leaderboard\nSenko 15 {player_id}\nCharlie 0 {inactive_id}\n",
+        encoding="utf-8",
     )
     (month_dir / "w.txt").write_text(
-        f"Wins Leaderboard\nSenko 10 {player_id}\n", encoding="utf-8"
+        f"Wins Leaderboard\nSenko 10 {player_id}\nCharlie 0 {inactive_id}\n",
+        encoding="utf-8",
     )
     (month_dir / "l.txt").write_text(
-        f"Losses Leaderboard\nSenko 5 {player_id}\n", encoding="utf-8"
+        f"Losses Leaderboard\nSenko 5 {player_id}\nCharlie 0 {inactive_id}\n",
+        encoding="utf-8",
     )
 
     scdb.set_local_decay_log_channel_id(primary_id, 9701)
@@ -539,8 +544,8 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
 
     _run(cog.decay_resend.callback(cog, ctx, secondary_id))
 
-    # Plain-text preview & confirmation messages (no embeds), each <= 2000 chars.
-    assert ctx.send.await_count >= 2
+    # Plain-text preview (changed + separate inactive message) & confirmation (no embeds), each <= 2000 chars.
+    assert ctx.send.await_count >= 3
     for call in ctx.send.await_args_list:
         assert "embed" not in call.kwargs
         content = call.kwargs.get("content") or ""
@@ -551,7 +556,12 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
     assert "**Elo Decay Applied (automatic)**" in preview_msg
     assert "Elo decay has been applied automatically" in preview_msg
     assert "**Season/Month transition:** Season 5, Month 1 -> Season 5, Month 2" in preview_msg
-    assert "Senko 600->550 (-50, 15 games); Platinum -> Gold" in preview_msg
+    assert "1. Senko 600->550 (-50, 15 games); Platinum -> Gold" in preview_msg
+    assert "Charlie" not in preview_msg
+
+    inactive_msg = ctx.send.await_args_list[1].kwargs["content"]
+    assert "Unchanged Players (Inactive" in inactive_msg
+    assert "1. Charlie 500 (unchanged - inactive, 0 games)" in inactive_msg
 
     confirm_msg = ctx.send.await_args_list[-1].kwargs["content"]
     assert "I will send" in confirm_msg
@@ -562,13 +572,20 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
     sent_message.add_reaction.assert_any_await(decay_preview.YES_EMOJI)
     sent_message.add_reaction.assert_any_await(decay_preview.NO_EMOJI)
 
-    ch_primary.send.assert_awaited_once()
-    ch_secondary.send.assert_awaited_once()
-    pri_embed = ch_primary.send.await_args.kwargs["embed"]
-    sec_embed = ch_secondary.send.await_args.kwargs["embed"]
-    assert f"<@{player_id}>: 600 -> 550 (-50) | Games this month: 15; Platinum -> Gold" in pri_embed.description
+    # Changed embed + separate inactive embed posted to both Primary and Secondary.
+    assert ch_primary.send.await_count == 2
+    assert ch_secondary.send.await_count == 2
+    pri_embed = ch_primary.send.await_args_list[0].kwargs["embed"]
+    sec_embed = ch_secondary.send.await_args_list[0].kwargs["embed"]
+    assert f"1. <@{player_id}>: 600 -> 550 (-50) | Games this month: 15; Platinum -> Gold" in pri_embed.description
     assert "**File export log:**" in pri_embed.description
     assert "**File export log:**" not in sec_embed.description
+
+    pri_inactive_embed = ch_primary.send.await_args_list[1].kwargs["embed"]
+    sec_inactive_embed = ch_secondary.send.await_args_list[1].kwargs["embed"]
+    assert pri_inactive_embed.title == "Unchanged Players (Inactive)"
+    assert f"1. <@{inactive_id}>: 500 (unchanged - inactive, 0 games)" in pri_inactive_embed.description
+    assert sec_inactive_embed.title == "Unchanged Players (Inactive)"
 
     # Verify DB was NOT modified.
     with elo_db.db_connection(primary_id) as (_conn, cursor):
