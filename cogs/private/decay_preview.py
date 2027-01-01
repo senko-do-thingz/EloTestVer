@@ -227,7 +227,7 @@ def _build_preview_inactive_lines(
 ) -> list[str]:
     """Build numbered preview lines for inactive players (0 games this month)."""
     return [
-        f"{idx}. {discord.utils.escape_markdown(str(name))} {int(elo)} (unchanged - inactive, 0 games)"
+        f"{idx}. {discord.utils.escape_markdown(str(name))} {int(elo)}"
         for idx, (_pid, name, elo) in enumerate(inactive_players, start=1)
     ]
 

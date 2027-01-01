@@ -383,7 +383,7 @@ def build_inactive_decay_summary_lines(
 ) -> list[str]:
     """Build numbered lines for inactive players (0 games played this month)."""
     return [
-        f"{idx}. <@{player_id}>: {int(elo)} (unchanged - inactive, 0 games)"
+        f"{idx}. <@{player_id}>: {int(elo)}"
         for idx, (player_id, elo) in enumerate(inactive_players, start=1)
     ]
 

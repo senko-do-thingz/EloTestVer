@@ -561,7 +561,8 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
 
     inactive_msg = ctx.send.await_args_list[1].kwargs["content"]
     assert "Unchanged Players (Inactive" in inactive_msg
-    assert "1. Charlie 500 (unchanged - inactive, 0 games)" in inactive_msg
+    assert "1. Charlie 500" in inactive_msg
+    assert "unchanged - inactive" not in inactive_msg
 
     confirm_msg = ctx.send.await_args_list[-1].kwargs["content"]
     assert "I will send" in confirm_msg
@@ -585,7 +586,8 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
     pri_inactive_embed = ch_primary.send.await_args_list[1].kwargs["embed"]
     sec_inactive_embed = ch_secondary.send.await_args_list[1].kwargs["embed"]
     assert pri_inactive_embed.title == "Unchanged Players (Inactive)"
-    assert f"1. <@{inactive_id}>: 500 (unchanged - inactive, 0 games)" in pri_inactive_embed.description
+    assert f"1. <@{inactive_id}>: 500" in pri_inactive_embed.description
+    assert "unchanged - inactive" not in pri_inactive_embed.description
     assert sec_inactive_embed.title == "Unchanged Players (Inactive)"
 
     # Verify DB was NOT modified.
