@@ -9,7 +9,6 @@ Never mutates any database and never sends messages outside ctx.channel.
 
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -21,11 +20,8 @@ from discord.ext import commands
 from db.elo_db import find_physical_db_path
 from db.server_control_db import (
     get_group_guild_ids,
-    get_local_announce_channel_ids,
     get_local_decay_log_channel_info,
-    get_meta,
     get_server_state,
-    is_linked_secondary,
     resolve_canonical_guild_id,
 )
 from utils import PRIVATE_GUILD_ID, is_admin
@@ -39,7 +35,6 @@ from utils.elo_decay import (
 )
 from utils.lb_archive import get_lb_root, read_leaderboard_rows
 from utils.league import (
-    _announce_migrated_key,
     _league_sort_key,
     pick_league_name_for_elo,
 )
@@ -148,53 +143,6 @@ def _read_private_log_channel_id_readonly() -> int | None:
             return int(row[0]) if row and row[0] is not None else None
     except sqlite3.Error:
         return None
-
-
-def _read_announce_channel_ids_readonly(guild_id: int) -> list[int]:
-    """Read a guild's -lannounce channel IDs without triggering DB migrations."""
-    gid = int(guild_id)
-    local_ids = get_local_announce_channel_ids(gid)
-    if local_ids:
-        return local_ids
-    if is_linked_secondary(gid):
-        return []
-    if get_meta(_announce_migrated_key(gid)) == "1":
-        return []
-    db_path = find_physical_db_path(gid)
-    if not db_path or not os.path.isfile(db_path):
-        return []
-    try:
-        with _readonly_sqlite(db_path) as (_conn, cursor):
-            if not _table_exists(cursor, "settings"):
-                return []
-            cols = _table_columns(cursor, "settings")
-            ids_col = (
-                "league_announce_channel_ids"
-                if "league_announce_channel_ids" in cols
-                else "NULL"
-            )
-            legacy_col = (
-                "league_announce_channel_id"
-                if "league_announce_channel_id" in cols
-                else "NULL"
-            )
-            cursor.execute(
-                f"SELECT {ids_col}, {legacy_col} FROM settings WHERE guild_id=?",
-                (gid,),
-            )
-            row = cursor.fetchone()
-            if not row:
-                return []
-            if row[0]:
-                try:
-                    return [int(x) for x in json.loads(row[0])]
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    return []
-            if row[1] is not None:
-                return [int(row[1])]
-    except sqlite3.Error:
-        return []
-    return []
 
 
 def _build_preview_change_lines(
@@ -795,30 +743,12 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 else "Secondary -decay_setup",
                 source=source,
                 require_embed_links=True,
-                require_attach_files=is_primary,
+                require_attach_files=False,
             )
             if is_primary:
                 primary_decay_check = check
             else:
                 secondary_decay_checks.append(check)
-
-        announce_checks: list[_ChannelCheck] = []
-        seen_announce_cids: set[int] = set()
-        for gid in active_guild_ids:
-            for cid in _read_announce_channel_ids_readonly(gid):
-                if cid in seen_announce_cids:
-                    continue
-                seen_announce_cids.add(cid)
-                announce_checks.append(
-                    await _resolve_and_check_channel(
-                        self.bot,
-                        gid,
-                        cid,
-                        role_label=f"-lannounce (guild {gid})",
-                        require_embed_links=False,
-                        require_attach_files=False,
-                    )
-                )
 
         backup_cid = _read_private_log_channel_id_readonly()
         backup_check = await _resolve_and_check_channel(
@@ -853,15 +783,6 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 f"[source: {src_text}] - {chk.status}"
             )
 
-        if announce_checks:
-            announce_route_lines = [
-                f"- Guild `{chk.guild_id}`: "
-                f"{_format_channel_label(chk.channel, chk.channel_id)} - {chk.status}"
-                for chk in announce_checks
-            ]
-        else:
-            announce_route_lines = ["- No active `-lannounce` channels configured."]
-
         backup_line = (
             f"- {_format_channel_label(backup_check.channel, backup_check.channel_id)} "
             f"- {backup_check.status}\n"
@@ -885,12 +806,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             inline=False,
         )
         report_embed.add_field(
-            name="League Announce Channels (-lannounce)",
-            value="\n".join(announce_route_lines)[:1024],
-            inline=False,
-        )
-        report_embed.add_field(
-            name="DB Backup (-log on private server)",
+            name="DB Backup & Decay Files (-log on private server)",
             value=backup_line[:1024],
             inline=False,
         )

@@ -44,13 +44,9 @@ from db.elo_db import (
     list_all_guild_ids,
 )
 from db.server_control_db import get_group_guild_ids, get_server_state
-from utils import (
-    sync_league_roles_for_group,
-    write_decay_league_changes_file,
-)
+from utils import sync_league_roles_for_group
 from utils.elo_decay import (
     DECAY_AUTO_RUN_TIME_UTC,
-    announce_decay_league_changes_for_group,
     apply_elo_decay_in_transaction,
     build_decay_summary_lines,
     chunk_decay_summary,
@@ -174,22 +170,17 @@ async def run_monthly_decay_for_guild(bot: commands.Bot, guild_id: int) -> None:
 
     lb_cache_invalidate(guild_id)
 
-    import tempfile as _tempfile
-    tmp_fd, league_changes_file = _tempfile.mkstemp(suffix=".txt", prefix="league_changes_")
-    os.close(tmp_fd)
-    write_decay_league_changes_file(
-        guild_id, changes, player_info, league_changes_file
-    )
     if guild is not None:
         lb_cache_rebuild(bot, guild_id)
         await sync_league_roles_for_group(
             bot, guild, silent=True, include_inactive_report_guild=True
         )
-    await announce_decay_league_changes_for_group(bot, guild_id, league_changes_file)
 
     purge_log_line = await purge_old_match_history(bot, guild_id, new_season, new_month)
 
-    summary_lines = build_decay_summary_lines(changes)
+    summary_lines = build_decay_summary_lines(
+        changes, guild_id=guild_id, player_info=player_info
+    )
     summary_chunks = chunk_decay_summary(summary_lines)
 
     embed = discord.Embed(

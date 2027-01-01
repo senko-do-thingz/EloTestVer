@@ -326,17 +326,53 @@ def apply_elo_decay_in_transaction(
     return changes
 
 
-def build_decay_summary_lines(changes: list[tuple[str, int, int, int]]) -> list[str]:
+def build_decay_summary_lines(
+    changes: list[tuple[str, int, int, int]],
+    *,
+    guild_id: int | None = None,
+    player_info: dict[str, tuple[str, int]] | None = None,
+    leagues: list[tuple] | None = None,
+) -> list[str]:
     """Build one detail line per player (mention, no ping when sent in an
-    embed): "<@id>: 550 -> 525 (-25) | Games this month: 10"."""
+    embed): "<@id>: 550 -> 525 (-25) | Games this month: 10", appending
+    "; <old_league> -> <new_league>" when league info is provided and the
+    player changed league."""
+    resolved_leagues = leagues
+    if resolved_leagues is None and guild_id is not None:
+        from utils.league import get_leagues
+
+        resolved_leagues = get_leagues(guild_id)
+
+    pick_league = None
+    if resolved_leagues:
+        from utils.league import pick_league_name_for_elo
+
+        pick_league = pick_league_name_for_elo
+
     lines: list[str] = []
     for player_id, old_elo, new_elo, games_played_this_month in changes:
         delta = new_elo - old_elo
         delta_text = f"+{delta}" if delta >= 0 else str(delta)
-        lines.append(
+        line = (
             f"<@{player_id}>: {old_elo} -> {new_elo} ({delta_text}) | "
             f"Games this month: {games_played_this_month}"
         )
+        if pick_league is not None and resolved_leagues:
+            total_games = games_played_this_month
+            if player_info is not None:
+                info = player_info.get(str(player_id))
+                if info is not None:
+                    total_games = int(info[1])
+            if total_games > 0:
+                old_league = pick_league(resolved_leagues, int(old_elo))
+                new_league = pick_league(resolved_leagues, int(new_elo))
+                if (
+                    old_league is not None
+                    and new_league is not None
+                    and old_league.casefold() != new_league.casefold()
+                ):
+                    line = f"{line}; {old_league} -> {new_league}"
+        lines.append(line)
     return lines
 
 
@@ -517,8 +553,9 @@ async def purge_old_match_history(
     (new_season, new_month), the season/month -decay just moved into.
 
     The archive (every player's matches for that season/month, same
-    win/green - loss/red layout as -match_ids) is sent to the channel
-    configured via -decay_setup, if any, BEFORE anything is deleted.
+    win/green - loss/red layout as -match_ids) is sent ONLY to the private
+    management server's -log channel (never to Primary/Secondary servers),
+    if configured, BEFORE anything is deleted.
     Never raises - a purge issue must never block -decay from completing.
     Returns a one-line summary for the decay change-log embed.
     """
@@ -547,36 +584,24 @@ async def purge_old_match_history(
         name_lookup = {str(pid): name for pid, name in cursor.fetchall()}
 
     try:
+        canonical_id = resolve_canonical_guild_id(guild_id)
+        nickname = get_nickname(canonical_id) or str(canonical_id)
         workbook = build_match_listing_workbook(
             rows,
             name_lookup,
             sheet_title=f"S{target_season}M{target_month}",
             header_text=(
-                f"Server {guild_id} - Season {target_season} Month "
+                f"Server {canonical_id} ({nickname}) - Season {target_season} Month "
                 f"{target_month} Archive (purged by -decay)"
             ),
         )
         buf = workbook_to_file_bytes(workbook)
         raw_bytes = buf.getvalue()
-        from db.server_control_db import (
-            get_local_decay_log_channel_id,
-            get_server_state,
-            resolve_canonical_guild_id,
-        )
         from utils.logger import bot_log
 
-        # Archive files are uploaded only to the primary server's decay log
-        # channel; linked secondary servers only receive player change logs.
-        canonical_id = resolve_canonical_guild_id(guild_id)
-        pri_state = get_server_state(canonical_id)
-        primary_active = (
-            canonical_id == PRIVATE_GUILD_ID
-            or pri_state is None
-            or bool(pri_state["is_active"])
-        )
-        channel_id = (
-            get_local_decay_log_channel_id(canonical_id) if primary_active else None
-        )
+        # All decay files (DB backups and history archives) are uploaded only
+        # to the private management server's -log channel.
+        channel_id = get_log_channel_id(PRIVATE_GUILD_ID)
 
         if channel_id is not None:
             channel = bot.get_channel(channel_id)
@@ -587,20 +612,20 @@ async def purge_old_match_history(
                     await bot_log(
                         bot,
                         canonical_id,
-                        "Decay archive upload skipped: channel could not be fetched",
+                        "Decay archive upload skipped: private log channel could not be fetched",
                         level="ERROR",
                         fields={"Channel ID": str(channel_id)},
                         exc=exc,
                     )
                     channel = None
             if channel is not None:
-                filename = f"S{target_season}M{target_month}_archive.xlsx"
+                filename = f"{nickname}_S{target_season}M{target_month}_archive.xlsx"
                 try:
                     await channel.send(
                         content=(
-                            f"Archiving Season {target_season}, Month "
-                            f"{target_month} history before deletion "
-                            f"({len(rows)} row(s))."
+                            f"Decay archive - Server `{canonical_id}` "
+                            f"(Season {target_season}, Month {target_month}) "
+                            f"before deletion ({len(rows)} row(s))."
                         ),
                         file=discord.File(io.BytesIO(raw_bytes), filename=filename),
                     )
@@ -635,5 +660,5 @@ async def purge_old_match_history(
 
     return (
         f"Purged {deleted} match_history row(s) from Season {target_season}, "
-        f"Month {target_month} (archived to decay log channel first, if configured)."
+        f"Month {target_month} (archived to private log channel first, if configured)."
     )

@@ -163,7 +163,8 @@ def test_post_decay_log_and_purge_log_errors_via_bot_log(isolated_env, monkeypat
     assert mock_bot_log.await_count == 1
     assert mock_bot_log.await_args.kwargs["level"] == "ERROR"
 
-    # 3) purge_old_match_history: fetch_channel and send failures log ERROR
+    # 3) purge_old_match_history: private log channel send failure logs ERROR
+    elo_db.set_log_channel_id(PRIVATE_GUILD_ID, 8001)
     elo_db.set_max_month(guild_id, 3)
     with elo_db.db_connection(guild_id) as (conn, cursor):
         cursor.execute(
@@ -343,7 +344,29 @@ def test_private_decay_preview_resolves_secondary_both_modes_readonly(isolated_e
     assert err_embed.title == "Database Not Found"
 
 
-def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated_env):
+def test_build_decay_summary_lines_merges_league_changes(isolated_env):
+    guild_id = 500000000000000009
+    with elo_db.db_connection(guild_id) as (conn, cursor):
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Gold", 500, 599, "n", "n"),
+        )
+        cursor.execute(
+            "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
+            ("Platinum", 600, 9999, "n", "h"),
+        )
+        conn.commit()
+
+    lines = elo_decay.build_decay_summary_lines(
+        [("111", 600, 550, 15), ("222", 540, 520, 15)],
+        guild_id=guild_id,
+        player_info={"111": ("Senko", 20), "222": ("Bob", 20)},
+    )
+    assert lines[0] == "<@111>: 600 -> 550 (-50) | Games this month: 15; Platinum -> Gold"
+    assert lines[1] == "<@222>: 540 -> 520 (-20) | Games this month: 15"
+
+
+def test_private_decay_preview_perms_and_chunk_limit(isolated_env):
     _tmp, db_root = isolated_env
     primary_id = 500000000000000001
 
@@ -354,12 +377,6 @@ def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated
     scdb.set_server_active(primary_id, True)
     elo_db.set_season_month(primary_id, 3, 2)
     with elo_db.db_connection(primary_id) as (conn, cursor):
-        # Legacy announce channel remains in settings, but migration already ran
-        # and all local announce channels were cleared via -lrannounce.
-        cursor.execute(
-            "UPDATE settings SET league_announce_channel_id = ? WHERE guild_id = ?",
-            (9901, primary_id),
-        )
         cursor.execute(
             "INSERT INTO leagues (name, min_elo, max_elo, min_kind, max_kind) VALUES (?, ?, ?, ?, ?)",
             ("Gold", 500, 599, "n", "n"),
@@ -376,11 +393,9 @@ def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated
             )
         conn.commit()
 
-    scdb.set_meta(f"announce_migrated:{primary_id}", "1")
-    assert decay_preview._read_announce_channel_ids_readonly(primary_id) == []
-
-    # Primary decay channel without attach_files must flag MISSING PERMS in last mode too.
+    # Primary decay channel does NOT require attach_files (decay files go to private -log only).
     scdb.set_local_decay_log_channel_id(primary_id, 9301)
+    elo_db.set_log_channel_id(PRIVATE_GUILD_ID, 9501)
     no_attach_perms = SimpleNamespace(
         view_channel=True,
         send_messages=True,
@@ -394,30 +409,14 @@ def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated
         permissions_for=lambda _me: no_attach_perms,
         send=AsyncMock(),
     )
-    # Announce channel without embed_links should still report OK (plain text only).
-    no_embed_perms = SimpleNamespace(
-        view_channel=True,
-        send_messages=True,
-        embed_links=False,
-        attach_files=False,
-    )
-    ch_announce_1 = SimpleNamespace(
-        id=9401,
-        name="league-announce-one",
+    ch_priv_log = SimpleNamespace(
+        id=9501,
+        name="private-log",
         guild=SimpleNamespace(me=object()),
-        permissions_for=lambda _me: no_embed_perms,
+        permissions_for=lambda _me: no_attach_perms,
         send=AsyncMock(),
     )
-    ch_announce_2 = SimpleNamespace(
-        id=9402,
-        name="league-announce-two",
-        guild=SimpleNamespace(me=object()),
-        permissions_for=lambda _me: no_embed_perms,
-        send=AsyncMock(),
-    )
-    scdb.add_local_announce_channel_id(primary_id, 9401)
-    scdb.add_local_announce_channel_id(primary_id, 9402)
-    ch_map = {9301: ch_primary, 9401: ch_announce_1, 9402: ch_announce_2}
+    ch_map = {9301: ch_primary, 9501: ch_priv_log}
 
     bot = SimpleNamespace(
         get_channel=lambda cid: ch_map.get(cid),
@@ -439,12 +438,14 @@ def test_private_decay_preview_announce_migration_perms_and_chunk_limit(isolated
 
     report = ctx.send.await_args_list[0].kwargs["embed"]
     fields = {f.name: f.value for f in report.fields}
-    assert "MISSING PERMS: attach_files" in fields["Decay Log Channels (-decay_setup)"]
-    assert "MISSING PERMS" not in fields["League Announce Channels (-lannounce)"]
+    assert "MISSING PERMS" not in fields["Decay Log Channels (-decay_setup)"]
+    assert "League Announce Channels (-lannounce)" not in fields
+    assert "MISSING PERMS: attach_files" in fields["DB Backup & Decay Files (-log on private server)"]
 
-    # In last mode, Primary -decay_setup must still check attach_files.
+    # In last mode, Primary -decay_setup also does not require attach_files.
     ctx.send.reset_mock()
     _run(cog.decay_preview.callback(cog, ctx, primary_id, "last"))
     report_last = ctx.send.await_args_list[0].kwargs["embed"]
     fields_last = {f.name: f.value for f in report_last.fields}
-    assert "MISSING PERMS: attach_files" in fields_last["Decay Log Channels (-decay_setup)"]
+    assert "MISSING PERMS" not in fields_last["Decay Log Channels (-decay_setup)"]
+    assert "MISSING PERMS: attach_files" in fields_last["DB Backup & Decay Files (-log on private server)"]

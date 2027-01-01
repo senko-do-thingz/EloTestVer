@@ -267,12 +267,14 @@ def test_post_decay_log_broadcasts_to_all_active_group_servers_including_prelink
     ch_off.send.assert_not_awaited()
 
 
-def test_purge_old_match_history_sends_archive_file_only_to_primary(isolated_env):
+def test_purge_old_match_history_sends_archive_file_only_to_private_log(isolated_env):
+    from config import PRIVATE_GUILD_ID
     from db.match_history_db import add_match_history_row
     from utils.elo_decay import purge_old_match_history
 
     primary_id, linked_id = 6101, 6202
     elo_db.set_decay_log_channel_id(primary_id, 9611)
+    elo_db.set_log_channel_id(PRIVATE_GUILD_ID, 9699)
     scdb.create_group(primary_id, "ArchiveGroup", 9600)
     scdb.link_guild_to_group(linked_id, primary_id)
     scdb.set_server_active(primary_id, True)
@@ -298,14 +300,16 @@ def test_purge_old_match_history_sends_archive_file_only_to_primary(isolated_env
 
     ch_pri = SimpleNamespace(id=9611, send=AsyncMock())
     ch_sec = SimpleNamespace(id=9622, send=AsyncMock())
+    ch_priv_log = SimpleNamespace(id=9699, send=AsyncMock())
     bot = SimpleNamespace(
-        get_channel=lambda cid: {9611: ch_pri, 9622: ch_sec}.get(cid)
+        get_channel=lambda cid: {9611: ch_pri, 9622: ch_sec, 9699: ch_priv_log}.get(cid)
     )
 
     # New cursor is Season 1, Month 3 -> 2 months behind is Season 1, Month 1.
     run(purge_old_match_history(bot, primary_id, 1, 3))
-    ch_pri.send.assert_awaited_once()
-    assert ch_pri.send.await_args.kwargs.get("file") is not None
+    ch_priv_log.send.assert_awaited_once()
+    assert ch_priv_log.send.await_args.kwargs.get("file") is not None
+    ch_pri.send.assert_not_awaited()
     ch_sec.send.assert_not_awaited()
 
 

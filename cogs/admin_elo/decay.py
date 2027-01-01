@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import tempfile as _tempfile
 
 import discord
 from discord.ext import commands
@@ -34,10 +33,8 @@ from utils import (
     is_local_admin,
     is_primary_admin,
     sync_league_roles_for_group,
-    write_decay_league_changes_file,
 )
 from utils.elo_decay import (
-    announce_decay_league_changes_for_group,
     apply_elo_decay_in_transaction,
     build_decay_summary_lines,
     chunk_decay_summary,
@@ -109,9 +106,14 @@ class AdminEloDecayCog(AdminEloBaseCog):
 
     @staticmethod
     def _build_decay_summary_lines(
-        changes: list[tuple[str, int, int, int]]
+        changes: list[tuple[str, int, int, int]],
+        *,
+        guild_id: int | None = None,
+        player_info: dict[str, tuple[str, int]] | None = None,
     ) -> list[str]:
-        return build_decay_summary_lines(changes)
+        return build_decay_summary_lines(
+            changes, guild_id=guild_id, player_info=player_info
+        )
 
     @staticmethod
     def _chunk_decay_summary(lines: list[str], *, max_len: int = 3800) -> list[str]:
@@ -290,11 +292,20 @@ class AdminEloDecayCog(AdminEloBaseCog):
             # anything to the DB, so the admin can see the exact per-player Elo
             # changes and the Season/Month transition before confirming.
             with db_connection(ctx.guild.id) as (_conn, cursor):
+                cursor.execute("SELECT id, name, games_won, games_lost FROM players")
+                preview_player_info = {
+                    str(pid): (name, int(gw) + int(gl))
+                    for pid, name, gw, gl in cursor.fetchall()
+                }
                 preview_changes = self._apply_elo_decay_in_transaction(
                     cursor, apply=False
                 )
 
-            preview_lines = self._build_decay_summary_lines(preview_changes)
+            preview_lines = self._build_decay_summary_lines(
+                preview_changes,
+                guild_id=ctx.guild.id,
+                player_info=preview_player_info,
+            )
             preview_chunks = self._chunk_decay_summary(preview_lines)
 
             header = (
@@ -496,33 +507,20 @@ class AdminEloDecayCog(AdminEloBaseCog):
             conn.commit()
         lb_cache_invalidate(ctx.guild.id)
         lb_cache_rebuild(self.bot, ctx.guild.id)
-        fd, league_changes_file = _tempfile.mkstemp(suffix=".txt", prefix="league_changes_")
-        os.close(fd)
         canonical_id = resolve_canonical_guild_id(ctx.guild.id)
-        try:
-            write_decay_league_changes_file(
-                canonical_id, changes, player_info, league_changes_file
-            )
-            await sync_league_roles_for_group(
-                self.bot,
-                ctx.guild,
-                silent=True,
-            )
-            await announce_decay_league_changes_for_group(
-                self.bot, canonical_id, league_changes_file
-            )
-        finally:
-            try:
-                if os.path.exists(league_changes_file):
-                    os.remove(league_changes_file)
-            except OSError:
-                pass
+        await sync_league_roles_for_group(
+            self.bot,
+            ctx.guild,
+            silent=True,
+        )
 
         purge_log_line = await purge_old_match_history(
             self.bot, canonical_id, new_season, new_month
         )
 
-        summary_lines = self._build_decay_summary_lines(changes)
+        summary_lines = self._build_decay_summary_lines(
+            changes, guild_id=canonical_id, player_info=player_info
+        )
         summary_chunks = self._chunk_decay_summary(summary_lines)
 
         embed.title = "Elo Decay Applied"
