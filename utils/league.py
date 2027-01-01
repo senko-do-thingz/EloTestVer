@@ -1467,6 +1467,41 @@ async def sync_league_roles_for_group(
             conn.commit()
 
 
+def compute_decay_league_change_lines(
+    guild_id: int,
+    changes: list[tuple[str, int, int, int]],
+    player_info: dict[str, tuple[str, int]],
+    *,
+    leagues: list[tuple] | None = None,
+) -> list[str]:
+    """Compute formatted pre-decay vs. post-decay league change lines across
+    the shared DB without writing to disk."""
+    resolved_leagues = get_leagues(guild_id) if leagues is None else leagues
+    if not resolved_leagues or not changes:
+        return []
+
+    lines: list[str] = []
+    for player_id_raw, old_elo, new_elo, _games_this_month in changes:
+        info = player_info.get(str(player_id_raw))
+        if not info:
+            continue
+        pname, total_games = info
+        if int(total_games) <= 0:
+            continue
+        old_league = pick_league_name_for_elo(resolved_leagues, int(old_elo))
+        new_league = pick_league_name_for_elo(resolved_leagues, int(new_elo))
+        if (
+            old_league is None
+            or new_league is None
+            or old_league.casefold() == new_league.casefold()
+        ):
+            continue
+        safe_name = discord.utils.escape_markdown(str(pname))
+        lines.append(f"**{safe_name}**: {old_league} -> {new_league}")
+
+    return lines
+
+
 def write_decay_league_changes_file(
     guild_id: int,
     changes: list[tuple[str, int, int, int]],
@@ -1480,30 +1515,8 @@ def write_decay_league_changes_file(
     consolidated monthly decay league-changes summary.
     Returns the number of league transitions written.
     """
-    leagues = get_leagues(guild_id)
-    if not leagues or not changes:
-        return 0
-
-    lines: list[str] = []
-    for player_id_raw, old_elo, new_elo, _games_this_month in changes:
-        info = player_info.get(str(player_id_raw))
-        if not info:
-            continue
-        pname, total_games = info
-        if int(total_games) <= 0:
-            continue
-        old_league = pick_league_name_for_elo(leagues, int(old_elo))
-        new_league = pick_league_name_for_elo(leagues, int(new_elo))
-        if (
-            old_league is None
-            or new_league is None
-            or old_league.casefold() == new_league.casefold()
-        ):
-            continue
-        safe_name = discord.utils.escape_markdown(str(pname))
-        lines.append(f"**{safe_name}**: {old_league} -> {new_league}\n")
-
+    lines = compute_decay_league_change_lines(guild_id, changes, player_info)
     if lines:
         with open(league_changes_file, "a", encoding="utf-8") as f:
-            f.writelines(lines)
+            f.writelines(f"{line}\n" for line in lines)
     return len(lines)

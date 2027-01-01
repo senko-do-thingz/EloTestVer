@@ -1474,8 +1474,8 @@ def _read_physical_db_decay_log_channel_id(guild_id: int) -> int | None:
     own SQLite file (without canonical primary redirection). This preserves
     decay channels configured on a standalone or pre-link secondary server."""
     gid = int(guild_id)
-    db_path = os.path.join(_elo_db.DB_FOLDER, f"{gid}.db")
-    if not os.path.isfile(db_path):
+    db_path = _elo_db.find_physical_db_path(gid)
+    if not db_path or not os.path.isfile(db_path):
         return None
     conn = sqlite3.connect(db_path)
     try:
@@ -1496,8 +1496,8 @@ def _clear_physical_db_decay_log_channel_id(guild_id: int) -> None:
     """Clear settings.decay_log_channel_id in the physical guild's own DB
     file if it exists, so a cleared channel is not resurrected by fallback."""
     gid = int(guild_id)
-    db_path = os.path.join(_elo_db.DB_FOLDER, f"{gid}.db")
-    if not os.path.isfile(db_path):
+    db_path = _elo_db.find_physical_db_path(gid)
+    if not db_path or not os.path.isfile(db_path):
         return
     conn = sqlite3.connect(db_path)
     try:
@@ -1513,9 +1513,9 @@ def _clear_physical_db_decay_log_channel_id(guild_id: int) -> None:
         conn.close()
 
 
-def get_local_decay_log_channel_id(guild_id: int) -> int | None:
-    """Return the monthly decay log channel configured for this physical
-    guild, falling back to its legacy per-guild Elo DB setting if present."""
+def get_local_decay_log_channel_info(guild_id: int) -> tuple[int | None, str | None]:
+    """Return (channel_id, source) for this physical guild's monthly decay log
+    channel, where source is 'server_control', 'physical_db', or None."""
     gid = int(guild_id)
     with server_control_connection() as (_conn, cursor):
         cursor.execute(
@@ -1524,8 +1524,18 @@ def get_local_decay_log_channel_id(guild_id: int) -> int | None:
         )
         row = cursor.fetchone()
     if row is not None and row[0] is not None:
-        return int(row[0])
-    return _read_physical_db_decay_log_channel_id(gid)
+        return int(row[0]), "server_control"
+    legacy_cid = _read_physical_db_decay_log_channel_id(gid)
+    if legacy_cid is not None:
+        return legacy_cid, "physical_db"
+    return None, None
+
+
+def get_local_decay_log_channel_id(guild_id: int) -> int | None:
+    """Return the monthly decay log channel configured for this physical
+    guild, falling back to its legacy per-guild Elo DB setting if present."""
+    cid, _source = get_local_decay_log_channel_info(guild_id)
+    return cid
 
 
 def set_local_decay_log_channel_id(guild_id: int, channel_id: int | None) -> None:

@@ -53,6 +53,50 @@ def _is_ignored_elo_db_filename(filename: str) -> bool:
     )
 
 
+def find_physical_db_path(guild_id: int | str) -> str | None:
+    """Find an existing SQLite Elo database file for the physical guild_id
+    (without canonical Primary redirection).
+
+    Supports:
+    - ``databases/<guild_id>/*.db`` (excluding ``c_*.db`` and ``server_control.db``)
+    - ``databases/<guild_id>.db``
+    - any ``databases/*`` Elo file or subfolder whose name starts with ``guild_id``
+
+    Returns ``None`` if no matching file exists on disk.
+    """
+    gid_str = str(guild_id)
+
+    subdir = os.path.join(DB_FOLDER, gid_str)
+    if os.path.isdir(subdir):
+        for name in sorted(os.listdir(subdir)):
+            if not _is_ignored_elo_db_filename(name):
+                path = os.path.join(subdir, name)
+                if os.path.isfile(path):
+                    return path
+
+    direct = os.path.join(DB_FOLDER, f"{gid_str}.db")
+    if os.path.isfile(direct):
+        return direct
+
+    if os.path.isdir(DB_FOLDER):
+        for entry in sorted(os.listdir(DB_FOLDER)):
+            full = os.path.join(DB_FOLDER, entry)
+            if os.path.isfile(full) and not _is_ignored_elo_db_filename(entry):
+                match = re.match(r"^(\d+)", entry)
+                if match and match.group(1) == gid_str:
+                    return full
+            if os.path.isdir(full):
+                match = re.match(r"^(\d+)", entry)
+                if match and match.group(1) == gid_str:
+                    for name in sorted(os.listdir(full)):
+                        if not _is_ignored_elo_db_filename(name):
+                            path = os.path.join(full, name)
+                            if os.path.isfile(path):
+                                return path
+
+    return None
+
+
 def get_db_path(guild_id: int | str) -> str:
     """
     Resolve the SQLite database path for a guild/server (via canonical Primary ID).
@@ -69,35 +113,11 @@ def get_db_path(guild_id: int | str) -> str:
     except (TypeError, ValueError):
         canonical_str = str(guild_id)
 
-    subdir = os.path.join(DB_FOLDER, canonical_str)
-    if os.path.isdir(subdir):
-        for name in sorted(os.listdir(subdir)):
-            if not _is_ignored_elo_db_filename(name):
-                path = os.path.join(subdir, name)
-                if os.path.isfile(path):
-                    return path
+    found = find_physical_db_path(canonical_str)
+    if found is not None:
+        return found
 
-    direct = os.path.join(DB_FOLDER, f"{canonical_str}.db")
-    if os.path.isfile(direct):
-        return direct
-
-    if os.path.isdir(DB_FOLDER):
-        for entry in sorted(os.listdir(DB_FOLDER)):
-            full = os.path.join(DB_FOLDER, entry)
-            if os.path.isfile(full) and not _is_ignored_elo_db_filename(entry):
-                match = re.match(r"^(\d+)", entry)
-                if match and match.group(1) == canonical_str:
-                    return full
-            if os.path.isdir(full):
-                match = re.match(r"^(\d+)", entry)
-                if match and match.group(1) == canonical_str:
-                    for name in sorted(os.listdir(full)):
-                        if not _is_ignored_elo_db_filename(name):
-                            path = os.path.join(full, name)
-                            if os.path.isfile(path):
-                                return path
-
-    return direct
+    return os.path.join(DB_FOLDER, f"{canonical_str}.db")
 
 
 def list_all_db_paths() -> list[str]:
