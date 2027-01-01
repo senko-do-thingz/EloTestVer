@@ -464,6 +464,7 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
     _setup_group(primary_id, secondary_id, primary_active=True)
     elo_db.set_max_month(primary_id, 3)
     elo_db.set_season_month(primary_id, 5, 2)
+    elo_db.set_nickname(primary_id, "QS")
     with elo_db.db_connection(primary_id) as (conn, cursor):
         cursor.execute(
             "INSERT INTO players (id, name, elo, games_won, games_lost, games_played_this_month) "
@@ -521,6 +522,12 @@ def test_private_decay_resend_confirms_and_posts_reconstructed_log_readonly(isol
         # Before confirmation, nothing is sent to real channels.
         ch_primary.send.assert_not_awaited()
         ch_secondary.send.assert_not_awaited()
+
+        confirm_embed = ctx.send.await_args.kwargs["embed"]
+        assert "I will send" in confirm_embed.description
+        assert "#primary-decay (9701)" in confirm_embed.description
+        assert "#secondary-decay (9702)" in confirm_embed.description
+        assert f"of server **QS** (`{primary_id}`)" in confirm_embed.description
 
         view = ctx.send.await_args.kwargs["view"]
         interaction = SimpleNamespace(

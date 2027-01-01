@@ -1034,7 +1034,7 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
             return
 
         with _readonly_sqlite(db_path) as (_conn, cursor):
-            season, month, max_month, _nickname = _read_settings_readonly(
+            season, month, max_month, nickname = _read_settings_readonly(
                 cursor, canonical_id
             )
             leagues = _read_leagues_readonly(cursor)
@@ -1150,24 +1150,52 @@ class PrivateDecayPreviewCog(commands.Cog, name="PrivateDecayPreview"):
                 )
 
         target_lines: list[str] = []
+        channel_labels: list[str] = []
         for target_gid, cid, is_primary in targets:
             ch = self.bot.get_channel(cid)
+            ch_label = _format_channel_label(ch, cid)
+            channel_labels.append(ch_label)
             role_tag = "Primary" if is_primary else "Secondary"
+            target_guild = self.bot.get_guild(target_gid)
+            gname = (
+                nickname
+                if (is_primary and nickname)
+                else (target_guild.name if target_guild is not None else str(target_gid))
+            )
             target_lines.append(
-                f"- {role_tag} `{target_gid}`: {_format_channel_label(ch, cid)}"
+                f"- {role_tag} **{gname}** (`{target_gid}`): {ch_label}"
             )
         target_summary = "\n".join(target_lines)
+
+        primary_guild = self.bot.get_guild(canonical_id)
+        display_nickname = (
+            nickname
+            or (primary_guild.name if primary_guild is not None else str(canonical_id))
+        )
+        total_embeds = 1 + len(cont_embeds)
+        if was_last_month:
+            payload_desc = (
+                f"the Season {prev_season} completion notice "
+                f"({total_embeds} {'embed' if total_embeds == 1 else 'embeds'})"
+            )
+        else:
+            payload_desc = (
+                f"the Season {prev_season}, Month {prev_month} decay log "
+                f"({affected_count} {'player' if affected_count == 1 else 'players'}, "
+                f"{total_embeds} {'embed' if total_embeds == 1 else 'embeds'})"
+            )
+        channels_text = ", ".join(channel_labels)
 
         confirm_embed = discord.Embed(
             title="Confirm Decay Log Resend",
             description=(
-                f"**Input server:** `{server_id}` -> **Canonical Primary:** `{canonical_id}`\n"
+                f"I will send **{payload_desc}** to **{channels_text}** "
+                f"of server **{display_nickname}** (`{canonical_id}`). "
+                "Do you want to proceed?\n\n"
                 f"**Transition:** {transition_label}\n"
-                f"**Players in log:** {affected_count} | **Embeds:** {1 + len(cont_embeds)}\n\n"
                 f"**Target `-decay_setup` channels:**\n{target_summary}\n\n"
                 "This action is strictly read-only on the database and will NOT "
-                "modify Elo or stats. Click **Confirm Send** to post the reconstructed "
-                "decay log to the target channel(s) above."
+                "modify Elo or stats."
             ),
             color=discord.Color.orange(),
         )
